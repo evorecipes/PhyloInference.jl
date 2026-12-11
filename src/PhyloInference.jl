@@ -96,6 +96,17 @@ export AbstractAlphabet,
        pairwise_distances,
        neighbor_joining,
        upgma,
+       DistanceEstimate,
+       BitPackedDNA,
+       bitpacked_pair_counts,
+       bitpacked_distance,
+       bitpacked_distance_matrix,
+       SparseDistanceOracle,
+       patristic_distance_matrix,
+       query_distance!,
+       adaptive_placement_tree,
+       landmark_spectral_tree,
+       date_unrooted_tree,
        bipartitions,
        rf_distance,
 
@@ -191,6 +202,9 @@ export AbstractAlphabet,
        AbstractLikelihoodCache,
        AbstractLikelihoodBackend,
        NativeBackend,
+       ExactRepeatBackend,
+       SiteRepeatLikelihoodCache,
+       repeat_compression_stats,
        BeagleBackend,
        BeagleTreeLikelihoodCache,
        beagle_available,
@@ -209,6 +223,14 @@ export AbstractAlphabet,
        loglikelihood_and_full_adjoint,
        FullLikelihoodAdjoint,
        clock_rate_gradient,
+       transition_012!,
+       edge_loglik_and_derivs,
+       optimize_edge_newton,
+       populate_all_up_messages!,
+       compute_path_up_message!,
+       directional_branch_and_nni_sweep!,
+       DirectionalScratch,
+       score_narrow_exchange_directional!,
        simulate_alignment,
 
 # Phase 4: RevBayes-Style Graphical Model DSL, Bijectors & Compiler
@@ -346,6 +368,7 @@ include("alignments/io.jl")
 include("trees/trees.jl")
 include("trees/newick.jl")
 include("trees/builders.jl")
+include("trees/sparse_init.jl")
 
 include("models/substitution/reversible.jl")
 include("models/substitution/nucleotide.jl")
@@ -359,6 +382,7 @@ include("models/treepriors/collapsed_coalescent.jl")
 include("models/treepriors/structured_coalescent.jl")
 
 include("likelihood/pruning.jl")
+include("likelihood/site_repeats.jl")
 include("likelihood/beagle.jl")
 include("likelihood/gradients.jl")
 include("likelihood/simulator.jl")
@@ -366,6 +390,7 @@ include("likelihood/simulator.jl")
 include("dag/bijectors.jl")
 include("dag/dag.jl")
 include("dag/dsl.jl")
+include("likelihood/directional_local.jl")
 
 include("inference/operators.jl")
 include("inference/bactrian_operators.jl")

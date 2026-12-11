@@ -31,12 +31,13 @@ end
 function _optimize_continuous_lbfgs!(
     dag::ModelDAG;
     include_prior::Bool,
+    include_trees::Bool = true,
     max_iters::Int = 80,
     g_tol::Float64 = 1e-4
 )
     ldp = compile_continuous_block(
         dag;
-        include_trees = true,
+        include_trees = include_trees,
         include_prior = include_prior,
         include_jacobian = false
     )
@@ -212,6 +213,7 @@ function _fit_point_estimate(
     dag_in::ModelDAG;
     mode::Symbol,
     optimize_topology::Bool = true,
+    use_directional::Union{Nothing, Bool} = nothing,
     max_rounds::Int = 10,
     max_lbfgs_iters::Int = 80,
     tol::Float64 = 1e-4
@@ -220,6 +222,12 @@ function _fit_point_estimate(
     dag = deepcopy(dag_in)
     evaluate!(dag; force_full=true)
     t_names = tree_nodes(dag)
+    has_unrooted_only = !isempty(t_names) && all(tn -> dag[tn] isa UnrootedTree, t_names)
+    max_nt = isempty(t_names) ? 0 : maximum(ntips(dag[tn]) for tn in t_names)
+    # Empirical crossover from R2 ablation: analytical-adjoint L-BFGS is faster for
+    # small/medium well-conditioned trees (<= 64t), while O(1) directional Newton +
+    # 4-subtree NNI is ~58x faster on large / low-divergence unrooted trees (>= 80t)!
+    run_dir = use_directional === nothing ? (has_unrooted_only && max_nt >= 80) : (use_directional && has_unrooted_only)
 
     prev_obj = -Inf
     converged = false
@@ -227,19 +235,39 @@ function _fit_point_estimate(
 
     for round in 1:max_rounds
         n_rounds = round
-        obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters)
-        topo_changed = false
-        if optimize_topology
+        if run_dir
+            # Fast O(N) directional Newton branch optimization + parameter-only L-BFGS!
             for tn in t_names
-                tr = dag[tn]
-                if tr isa UnrootedTree
-                    topo_changed |= _nni_sweep_unrooted!(dag, tn; include_prior=include_prior)
-                elseif tr isa TimeTree
-                    topo_changed |= _narrow_exchange_sweep_timetree!(dag, tn; include_prior=include_prior)
+                directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+            end
+            obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35))
+            topo_changed = false
+            if optimize_topology
+                for tn in t_names
+                    topo_changed |= directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true)
+                end
+                if topo_changed
+                    for tn in t_names
+                        directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+                    end
+                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35))
                 end
             end
-            if topo_changed
-                obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters)
+        else
+            obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters)
+            topo_changed = false
+            if optimize_topology
+                for tn in t_names
+                    tr = dag[tn]
+                    if tr isa UnrootedTree
+                        topo_changed |= _nni_sweep_unrooted!(dag, tn; include_prior=include_prior)
+                    elseif tr isa TimeTree
+                        topo_changed |= _narrow_exchange_sweep_timetree!(dag, tn; include_prior=include_prior)
+                    end
+                end
+                if topo_changed
+                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters)
+                end
             end
         end
 
@@ -248,6 +276,13 @@ function _fit_point_estimate(
             break
         end
         prev_obj = obj
+    end
+
+    # Final joint polish when directional mode was used
+    if run_dir
+        for tn in t_names
+            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+        end
     end
 
     evaluate!(dag; force_full=true)

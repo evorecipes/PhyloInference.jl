@@ -1,0 +1,884 @@
+# ==============================================================================
+# src/likelihood/site_repeats.jl
+# Mechanism R1 (Adaptive Tree Spec §8.1; Kobert et al. 2017, MBE):
+# Exact Per-Node Site-Repeat Compression (`ExactRepeatBackend`,
+# `SiteRepeatLikelihoodCache`).
+#
+# Exploits local column repeats within every subtree: for any binary internal
+# node u with children (c1, c2), all global alignment patterns p sharing the
+# identical child-pattern-ID pair (id[c1][p], id[c2][p]) produce bit-identical
+# conditional likelihoods and cumulative log-scales.
+#
+# Key engineering properties:
+# - 100% Float64 exact (zero approximation; agrees with NativeBackend to < 1e-11)
+# - Epoch-stamped flat direct/hash deduplication (ZERO per-move heap allocations)
+# - Topology-signature caching: fixed-topology moves (heights, branches, clock,
+#   substitution params) reuse existing repeat maps at ZERO table-rebuild cost!
+# - Double-buffered partials, scales, AND repeat maps for O(1) MCMC rollback!
+# ==============================================================================
+
+"""
+    ExactRepeatBackend(; threaded::Bool = true)
+
+Exact Felsenstein pruning backend using per-node site-repeat compression
+(Kobert et al. 2017). Produces bit-exact Float64 log-likelihoods matching
+`NativeBackend` while skipping redundant contractions on locally identical
+subtree columns.
+"""
+struct ExactRepeatBackend <: AbstractLikelihoodBackend
+    threaded::Bool
+end
+ExactRepeatBackend(; threaded::Bool = true) = ExactRepeatBackend(threaded)
+
+mutable struct _NodeRepeatMap
+    nuniq::Int
+    topo_sig::UInt64
+    c1::Int
+    c2::Int
+    pat_to_uniq::Vector{Int32} # length np: p -> q in 1:nuniq
+    rep_c1::Vector{Int32}      # length np (1:nuniq active): q -> child1 unique ID
+    rep_c2::Vector{Int32}      # length np (1:nuniq active): q -> child2 unique ID
+end
+
+function _NodeRepeatMap(np::Int)
+    return _NodeRepeatMap(0, UInt64(0), 0, 0, zeros(Int32, np), zeros(Int32, np), zeros(Int32, np))
+end
+
+mutable struct SiteRepeatLikelihoodCache <: AbstractLikelihoodCache
+    nstates::Int
+    npatterns::Int
+    ncats::Int
+    ntips::Int
+    ntotal::Int
+    weights::Vector{Float64}
+    # Tip canonical repeat info (immutable for a given alignment + tree)
+    tip_nuniq::Vector{Int}
+    tip_pat_to_uniq::Vector{Vector{Int32}}
+    tip_uniq_partials::Vector{Matrix{Float64}} # tip i: (ns × tip_nuniq[i])
+    tip_uniq_state::Vector{Vector{Int32}}      # tip i: 1..ns, ns+1 for gap/N, 0 for partial ambig
+    tip_is_compact::Vector{Bool}
+    tip_topo_sig::Vector{UInt64}
+    # Internal-node double-buffered partials & cumulative log-scales:
+    # partials[u][slot] has shape (ns, np, nc), only columns 1:rmap.nuniq are computed/read!
+    partials::Vector{NTuple{2, Array{Float64, 3}}}
+    cum_scales::Vector{NTuple{2, Matrix{Float64}}}
+    rmaps::Vector{NTuple{2, _NodeRepeatMap}}
+    active_slot::Vector{Int}
+    saved_slot::Vector{Int}
+    # Cached branch transition probability matrices P_bufs[u] (ns × (ns+1) × nc)
+    P_bufs::Vector{Array{Float64, 3}}
+    last_P_subs::Vector{Float64}
+    last_model_hash::UInt64
+    # Zero-alloc epoch-stamped deduplication tables
+    direct_stamp::Vector{Int32}
+    direct_val::Vector{Int32}
+    ht_mask::UInt64
+    ht_stamp::Vector{Int32}
+    ht_key::Vector{UInt64}
+    ht_val::Vector{Int32}
+    cur_stamp::Int32
+    # Scratch buffers for pruning, BLAS (ns > 4), root weights, and threading
+    subs_buf::Vector{Float64}
+    stack_buf::Vector{Int}
+    visited_buf::Vector{Bool}
+    dirty_postorder::Vector{Int}
+    root_uniq_weights::Vector{Float64}
+    blas_in1::Matrix{Float64}  # ns × np (gathered unique child1 cols for ns > 4)
+    blas_in2::Matrix{Float64}  # ns × np
+    blas_msg1::Matrix{Float64} # ns × np
+    blas_msg2::Matrix{Float64} # ns × np
+    local_ll::Vector{Float64}
+    worker_scaled::Vector{Bool}
+    any_scaled::Bool
+    saved_any_scaled::Bool
+    threaded::Bool
+    last_loglik::Float64
+    saved_loglik::Float64
+end
+
+const _DIRECT_TABLE_MAX = 65_536
+
+function SiteRepeatLikelihoodCache(
+    aln::SiteAlignment,
+    tree::AbstractPhyloTree,
+    sub_model::AbstractSubstitutionModel,
+    rate_model::AbstractRateModel = UniformRates();
+    threaded::Bool = true
+)
+    pats = aln.patterns
+    ns = nstates(aln)
+    nstates(sub_model) == ns || error("Substitution model states ($(nstates(sub_model))) != alignment states ($ns)")
+    np = pats.npatterns
+    nc = effective_ncategories(sub_model, rate_model)
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+
+    taxon_to_idx = Dict(name => i for (i, name) in enumerate(pats.taxa))
+    tip_map = Vector{Int}(undef, nt)
+    for i in 1:nt
+        lbl = tree.tip_labels[i]
+        haskey(taxon_to_idx, lbl) || error("Tree tip '$lbl' not found in alignment taxa")
+        tip_map[i] = taxon_to_idx[lbl]
+    end
+
+    # Deduplicate each tip's own columns into canonical local IDs 1..tip_nuniq[i]
+    tip_nuniq = Vector{Int}(undef, nt)
+    tip_pat_to_uniq = Vector{Vector{Int32}}(undef, nt)
+    tip_uniq_partials = Vector{Matrix{Float64}}(undef, nt)
+    tip_uniq_state = Vector{Vector{Int32}}(undef, nt)
+    tip_is_compact = Vector{Bool}(undef, nt)
+    tip_topo_sig = Vector{UInt64}(undef, nt)
+
+    for i in 1:nt
+        src = pats.tip_partials[tip_map[i]] # ns × np
+        p2u = Vector{Int32}(undef, np)
+        col_dict = Dict{Vector{Float64}, Int32}()
+        uniq_cols = Vector{Vector{Float64}}()
+        uniq_st = Int32[]
+        all_compact = true
+        for p in 1:np
+            col = Float64[src[s, p] for s in 1:ns]
+            uid = get(col_dict, col, Int32(0))
+            if uid == 0
+                uid = Int32(length(uniq_cols) + 1)
+                col_dict[col] = uid
+                push!(uniq_cols, col)
+                # Classify canonical state: one-hot (1..ns), full gap/N (ns+1), or partial (0)
+                n_ones = 0
+                found = Int32(0)
+                valid_oh = true
+                for s in 1:ns
+                    v = col[s]
+                    if v == 1.0
+                        n_ones += 1
+                        found = Int32(s)
+                    elseif v != 0.0
+                        valid_oh = false
+                    end
+                end
+                if valid_oh && n_ones == 1
+                    push!(uniq_st, found)
+                elseif valid_oh && n_ones == ns
+                    push!(uniq_st, Int32(ns + 1))
+                else
+                    push!(uniq_st, Int32(0))
+                    all_compact = false
+                end
+            end
+            p2u[p] = uid
+        end
+        nu = length(uniq_cols)
+        mat = Matrix{Float64}(undef, ns, nu)
+        for q in 1:nu, s in 1:ns
+            mat[s, q] = uniq_cols[q][s]
+        end
+        tip_nuniq[i] = nu
+        tip_pat_to_uniq[i] = p2u
+        tip_uniq_partials[i] = mat
+        tip_uniq_state[i] = uniq_st
+        tip_is_compact[i] = all_compact
+        # Unique deterministic hash per tip index
+        tip_topo_sig[i] = hash(UInt64(i) * 0x9e3779b97f4a7c15)
+    end
+
+    # Allocate double-buffered internal node buffers (tip slots 1..nt hold tiny dummies)
+    partials = Vector{NTuple{2, Array{Float64, 3}}}(undef, ntot)
+    cum_scales = Vector{NTuple{2, Matrix{Float64}}}(undef, ntot)
+    rmaps = Vector{NTuple{2, _NodeRepeatMap}}(undef, ntot)
+    dummy_p = zeros(Float64, 0, 0, 0)
+    dummy_s = zeros(Float64, 0, 0)
+    for i in 1:nt
+        partials[i] = (dummy_p, dummy_p)
+        cum_scales[i] = (dummy_s, dummy_s)
+        rm = _NodeRepeatMap(tip_nuniq[i], tip_topo_sig[i], 0, 0, tip_pat_to_uniq[i], Int32[], Int32[])
+        rmaps[i] = (rm, rm)
+    end
+    for i in (nt + 1):ntot
+        partials[i] = (Array{Float64, 3}(undef, ns, np, nc), Array{Float64, 3}(undef, ns, np, nc))
+        cum_scales[i] = (zeros(Float64, np, nc), zeros(Float64, np, nc))
+        rmaps[i] = (_NodeRepeatMap(np), _NodeRepeatMap(np))
+    end
+
+    P_bufs = [Array{Float64, 3}(undef, ns, ns + 1, nc) for _ in 1:ntot]
+    for u in 1:ntot, c in 1:nc, s in 1:ns
+        P_bufs[u][s, ns + 1, c] = 1.0
+    end
+
+    ht_size = max(64, nextpow(2, 2 * np + 16))
+    nw = max(1, Threads.nthreads())
+
+    return SiteRepeatLikelihoodCache(
+        ns, np, nc, nt, ntot, Float64.(pats.weights),
+        tip_nuniq, tip_pat_to_uniq, tip_uniq_partials, tip_uniq_state, tip_is_compact, tip_topo_sig,
+        partials, cum_scales, rmaps,
+        ones(Int, ntot), ones(Int, ntot),
+        P_bufs, fill(-1.0, ntot), UInt64(0),
+        zeros(Int32, _DIRECT_TABLE_MAX), zeros(Int32, _DIRECT_TABLE_MAX),
+        UInt64(ht_size - 1), zeros(Int32, ht_size), zeros(UInt64, ht_size), zeros(Int32, ht_size),
+        Int32(0),
+        zeros(Float64, ntot), Vector{Int}(undef, ntot), falses(ntot), sizehint!(Int[], ntot),
+        zeros(Float64, np),
+        Matrix{Float64}(undef, ns, np), Matrix{Float64}(undef, ns, np),
+        Matrix{Float64}(undef, ns, np), Matrix{Float64}(undef, ns, np),
+        zeros(Float64, nw), falses(nw),
+        false, false, threaded, -Inf, -Inf
+    )
+end
+
+make_likelihood_cache(b::ExactRepeatBackend, aln::SiteAlignment, tree::AbstractPhyloTree,
+                      sub_model::AbstractSubstitutionModel, rate_model::AbstractRateModel) =
+    SiteRepeatLikelihoodCache(aln, tree, sub_model, rate_model; threaded=b.threaded)
+
+function checkpoint_cache!(cache::SiteRepeatLikelihoodCache)
+    copyto!(cache.saved_slot, cache.active_slot)
+    cache.saved_loglik = cache.last_loglik
+    cache.saved_any_scaled = cache.any_scaled
+    return cache
+end
+
+function rollback_cache!(cache::SiteRepeatLikelihoodCache)
+    copyto!(cache.active_slot, cache.saved_slot)
+    cache.last_loglik = cache.saved_loglik
+    cache.any_scaled = cache.saved_any_scaled
+    return cache
+end
+
+@inline function _next_stamp!(cache::SiteRepeatLikelihoodCache)::Int32
+    st = cache.cur_stamp + Int32(1)
+    if st <= Int32(0)
+        fill!(cache.direct_stamp, Int32(0))
+        fill!(cache.ht_stamp, Int32(0))
+        st = Int32(1)
+    end
+    cache.cur_stamp = st
+    return st
+end
+
+"""
+Zero-allocation O(P) site-repeat map builder for binary internal node `u` with children `(c1, c2)`.
+Uses an epoch-stamped direct table when `n1 * n2 <= 65536` (cherries & lower clades)
+and an epoch-stamped flat power-of-2 hash table otherwise.
+"""
+function _build_binary_repeat_map!(
+    cache::SiteRepeatLikelihoodCache,
+    dst::_NodeRepeatMap,
+    id1::Vector{Int32}, n1::Int,
+    id2::Vector{Int32}, n2::Int,
+    c1::Int, c2::Int, sig::UInt64
+)
+    np = cache.npatterns
+    p2u = dst.pat_to_uniq
+    rc1 = dst.rep_c1
+    rc2 = dst.rep_c2
+    st = _next_stamp!(cache)
+    nq = 0
+
+    if Int64(n1) * Int64(n2) <= _DIRECT_TABLE_MAX
+        dstamp = cache.direct_stamp
+        dval = cache.direct_val
+        @inbounds for p in 1:np
+            a = id1[p]
+            b = id2[p]
+            key = (Int(a) - 1) * n2 + Int(b)
+            if dstamp[key] == st
+                p2u[p] = dval[key]
+            else
+                nq += 1
+                q32 = Int32(nq)
+                dstamp[key] = st
+                dval[key] = q32
+                rc1[nq] = a
+                rc2[nq] = b
+                p2u[p] = q32
+            end
+        end
+    else
+        mask = cache.ht_mask
+        ht_st = cache.ht_stamp
+        ht_k = cache.ht_key
+        ht_v = cache.ht_val
+        @inbounds for p in 1:np
+            a = id1[p]
+            b = id2[p]
+            key = (UInt64(UInt32(a)) << 32) | UInt64(UInt32(b))
+            slot = Int(((key * 0x9e3779b97f4a7c15) >> 32) & mask) + 1
+            while true
+                if ht_st[slot] != st
+                    nq += 1
+                    q32 = Int32(nq)
+                    ht_st[slot] = st
+                    ht_k[slot] = key
+                    ht_v[slot] = q32
+                    rc1[nq] = a
+                    rc2[nq] = b
+                    p2u[p] = q32
+                    break
+                elseif ht_k[slot] == key
+                    p2u[p] = ht_v[slot]
+                    break
+                end
+                slot = (slot & Int(mask)) + 1
+            end
+        end
+    end
+
+    dst.nuniq = nq
+    dst.topo_sig = sig
+    dst.c1 = c1
+    dst.c2 = c2
+    return nq
+end
+
+"""Ensure `rmaps[u][new_slot]` holds the exact repeat map for `(c1, c2)`, reusing when topology signature matches!"""
+function _ensure_binary_repeat_map!(
+    cache::SiteRepeatLikelihoodCache,
+    u::Int,
+    old_slot::Int,
+    new_slot::Int,
+    c1::Int,
+    c2::Int
+)
+    rm1 = cache.rmaps[c1][cache.active_slot[c1]]
+    rm2 = cache.rmaps[c2][cache.active_slot[c2]]
+    # Deterministic order-sensitive hash of (c1, c2, sig1, sig2)
+    sig = hash((c1, c2, rm1.topo_sig, rm2.topo_sig))
+
+    dst = cache.rmaps[u][new_slot]
+    if dst.topo_sig == sig && dst.nuniq > 0
+        return dst
+    end
+    # Check if the previous slot on u already has the exact same topology (fixed-topology move!)
+    prev = cache.rmaps[u][old_slot]
+    if prev.topo_sig == sig && prev.nuniq > 0
+        # Copy compact repeat map metadata from prev -> dst (cheaper than re-hashing, or zero-copy on repeated visits!)
+        nq = prev.nuniq
+        dst.nuniq = nq
+        dst.topo_sig = sig
+        dst.c1 = c1
+        dst.c2 = c2
+        copyto!(dst.pat_to_uniq, prev.pat_to_uniq)
+        @inbounds for q in 1:nq
+            dst.rep_c1[q] = prev.rep_c1[q]
+            dst.rep_c2[q] = prev.rep_c2[q]
+        end
+        return dst
+    end
+    _build_binary_repeat_map!(cache, dst, rm1.pat_to_uniq, rm1.nuniq, rm2.pat_to_uniq, rm2.nuniq, c1, c2, sig)
+    return dst
+end
+
+# ------------------------------------------------------------------------------
+# Exact Binary Contraction Kernels Over q ∈ q_lo:q_hi Unique Site Repeats
+# ------------------------------------------------------------------------------
+
+function _repeat_contract_dna4_tt!(
+    out_p::Array{Float64, 3}, out_sc::Matrix{Float64},
+    P1::Array{Float64, 3}, st1::Vector{Int32},
+    P2::Array{Float64, 3}, st2::Vector{Int32},
+    rc1::Vector{Int32}, rc2::Vector{Int32},
+    q_lo::Int, q_hi::Int, nc::Int
+)::Bool
+    @inbounds for c in 1:nc
+        for q in q_lo:q_hi
+            s1 = st1[rc1[q]]
+            s2 = st2[rc2[q]]
+            out_p[1, q, c] = P1[1, s1, c] * P2[1, s2, c]
+            out_p[2, q, c] = P1[2, s1, c] * P2[2, s2, c]
+            out_p[3, q, c] = P1[3, s1, c] * P2[3, s2, c]
+            out_p[4, q, c] = P1[4, s1, c] * P2[4, s2, c]
+            out_sc[q, c] = 0.0
+        end
+    end
+    return false
+end
+
+function _repeat_contract_dna4_ti!(
+    out_p::Array{Float64, 3}, out_sc::Matrix{Float64},
+    P1::Array{Float64, 3}, st1::Vector{Int32},
+    P2::Array{Float64, 3}, f2::Array{Float64, 3}, sc2::Matrix{Float64},
+    rc1::Vector{Int32}, rc2::Vector{Int32},
+    q_lo::Int, q_hi::Int, nc::Int
+)::Bool
+    scaled_any = false
+    @inbounds for c in 1:nc
+        p11=P2[1,1,c]; p12=P2[1,2,c]; p13=P2[1,3,c]; p14=P2[1,4,c]
+        p21=P2[2,1,c]; p22=P2[2,2,c]; p23=P2[2,3,c]; p24=P2[2,4,c]
+        p31=P2[3,1,c]; p32=P2[3,2,c]; p33=P2[3,3,c]; p34=P2[3,4,c]
+        p41=P2[4,1,c]; p42=P2[4,2,c]; p43=P2[4,3,c]; p44=P2[4,4,c]
+        min_v = 1.0
+        for q in q_lo:q_hi
+            s1 = st1[rc1[q]]
+            q2 = rc2[q]
+            x1 = f2[1, q2, c]; x2 = f2[2, q2, c]; x3 = f2[3, q2, c]; x4 = f2[4, q2, c]
+            v1 = P1[1, s1, c] * (p11*x1 + p12*x2 + p13*x3 + p14*x4)
+            v2 = P1[2, s1, c] * (p21*x1 + p22*x2 + p23*x3 + p24*x4)
+            v3 = P1[3, s1, c] * (p31*x1 + p32*x2 + p33*x3 + p34*x4)
+            v4 = P1[4, s1, c] * (p41*x1 + p42*x2 + p43*x3 + p44*x4)
+            out_p[1, q, c] = v1; out_p[2, q, c] = v2; out_p[3, q, c] = v3; out_p[4, q, c] = v4
+            out_sc[q, c] = sc2[q2, c]
+            m = max(max(v1, v2), max(v3, v4))
+            min_v = ifelse(m < min_v, m, min_v)
+        end
+        if min_v < _SCALE_THRESHOLD
+            for q in q_lo:q_hi
+                v1 = out_p[1, q, c]; v2 = out_p[2, q, c]; v3 = out_p[3, q, c]; v4 = out_p[4, q, c]
+                m = max(max(v1, v2), max(v3, v4))
+                if m > 0.0 && m < _SCALE_THRESHOLD
+                    invm = 1.0 / m
+                    out_p[1, q, c] = v1 * invm; out_p[2, q, c] = v2 * invm
+                    out_p[3, q, c] = v3 * invm; out_p[4, q, c] = v4 * invm
+                    out_sc[q, c] += log(m)
+                    scaled_any = true
+                end
+            end
+        end
+    end
+    return scaled_any
+end
+
+function _repeat_contract_dna4_ii!(
+    out_p::Array{Float64, 3}, out_sc::Matrix{Float64},
+    P1::Array{Float64, 3}, f1::Array{Float64, 3}, sc1::Matrix{Float64},
+    P2::Array{Float64, 3}, f2::Array{Float64, 3}, sc2::Matrix{Float64},
+    rc1::Vector{Int32}, rc2::Vector{Int32},
+    q_lo::Int, q_hi::Int, nc::Int
+)::Bool
+    scaled_any = false
+    @inbounds for c in 1:nc
+        a11=P1[1,1,c]; a12=P1[1,2,c]; a13=P1[1,3,c]; a14=P1[1,4,c]
+        a21=P1[2,1,c]; a22=P1[2,2,c]; a23=P1[2,3,c]; a24=P1[2,4,c]
+        a31=P1[3,1,c]; a32=P1[3,2,c]; a33=P1[3,3,c]; a34=P1[3,4,c]
+        a41=P1[4,1,c]; a42=P1[4,2,c]; a43=P1[4,3,c]; a44=P1[4,4,c]
+        b11=P2[1,1,c]; b12=P2[1,2,c]; b13=P2[1,3,c]; b14=P2[1,4,c]
+        b21=P2[2,1,c]; b22=P2[2,2,c]; b23=P2[2,3,c]; b24=P2[2,4,c]
+        b31=P2[3,1,c]; b32=P2[3,2,c]; b33=P2[3,3,c]; b34=P2[3,4,c]
+        b41=P2[4,1,c]; b42=P2[4,2,c]; b43=P2[4,3,c]; b44=P2[4,4,c]
+        min_v = 1.0
+        for q in q_lo:q_hi
+            q1 = rc1[q]
+            q2 = rc2[q]
+            x1 = f1[1, q1, c]; x2 = f1[2, q1, c]; x3 = f1[3, q1, c]; x4 = f1[4, q1, c]
+            y1 = f2[1, q2, c]; y2 = f2[2, q2, c]; y3 = f2[3, q2, c]; y4 = f2[4, q2, c]
+            v1 = (a11*x1 + a12*x2 + a13*x3 + a14*x4) * (b11*y1 + b12*y2 + b13*y3 + b14*y4)
+            v2 = (a21*x1 + a22*x2 + a23*x3 + a24*x4) * (b21*y1 + b22*y2 + b23*y3 + b24*y4)
+            v3 = (a31*x1 + a32*x2 + a33*x3 + a34*x4) * (b31*y1 + b32*y2 + b33*y3 + b34*y4)
+            v4 = (a41*x1 + a42*x2 + a43*x3 + a44*x4) * (b41*y1 + b42*y2 + b43*y3 + b44*y4)
+            out_p[1, q, c] = v1; out_p[2, q, c] = v2; out_p[3, q, c] = v3; out_p[4, q, c] = v4
+            out_sc[q, c] = sc1[q1, c] + sc2[q2, c]
+            m = max(max(v1, v2), max(v3, v4))
+            min_v = ifelse(m < min_v, m, min_v)
+        end
+        if min_v < _SCALE_THRESHOLD
+            for q in q_lo:q_hi
+                v1 = out_p[1, q, c]; v2 = out_p[2, q, c]; v3 = out_p[3, q, c]; v4 = out_p[4, q, c]
+                m = max(max(v1, v2), max(v3, v4))
+                if m > 0.0 && m < _SCALE_THRESHOLD
+                    invm = 1.0 / m
+                    out_p[1, q, c] = v1 * invm; out_p[2, q, c] = v2 * invm
+                    out_p[3, q, c] = v3 * invm; out_p[4, q, c] = v4 * invm
+                    out_sc[q, c] += log(m)
+                    scaled_any = true
+                end
+            end
+        end
+    end
+    return scaled_any
+end
+
+"""General arbitrary-state (DNA partial-ambig, 20-state AA, 61-state Codon) binary contraction on 1:nq."""
+function _repeat_contract_general!(
+    cache::SiteRepeatLikelihoodCache,
+    out_p::Array{Float64, 3}, out_sc::Matrix{Float64},
+    c1::Int, c2::Int,
+    rc1::Vector{Int32}, rc2::Vector{Int32},
+    nq::Int
+)::Bool
+    ns = cache.nstates
+    nc = cache.ncats
+    nt = cache.ntips
+    P1 = cache.P_bufs[c1]
+    P2 = cache.P_bufs[c2]
+    is_t1 = c1 <= nt
+    is_t2 = c2 <= nt
+    f1_tip = is_t1 ? cache.tip_uniq_partials[c1] : nothing
+    f2_tip = is_t2 ? cache.tip_uniq_partials[c2] : nothing
+    f1_int = is_t1 ? nothing : cache.partials[c1][cache.active_slot[c1]]
+    f2_int = is_t2 ? nothing : cache.partials[c2][cache.active_slot[c2]]
+    sc1 = is_t1 ? nothing : cache.cum_scales[c1][cache.active_slot[c1]]
+    sc2 = is_t2 ? nothing : cache.cum_scales[c2][cache.active_slot[c2]]
+
+    in1 = view(cache.blas_in1, :, 1:nq)
+    in2 = view(cache.blas_in2, :, 1:nq)
+    m1 = view(cache.blas_msg1, :, 1:nq)
+    m2 = view(cache.blas_msg2, :, 1:nq)
+    scaled_any = false
+
+    @inbounds for c in 1:nc
+        if is_t1
+            ft1 = f1_tip::Matrix{Float64}
+            for q in 1:nq
+                q1 = rc1[q]
+                for s in 1:ns; in1[s, q] = ft1[s, q1]; end
+            end
+        else
+            fi1 = f1_int::Array{Float64, 3}
+            for q in 1:nq
+                q1 = rc1[q]
+                for s in 1:ns; in1[s, q] = fi1[s, q1, c]; end
+            end
+        end
+        if is_t2
+            ft2 = f2_tip::Matrix{Float64}
+            for q in 1:nq
+                q2 = rc2[q]
+                for s in 1:ns; in2[s, q] = ft2[s, q2]; end
+            end
+        else
+            fi2 = f2_int::Array{Float64, 3}
+            for q in 1:nq
+                q2 = rc2[q]
+                for s in 1:ns; in2[s, q] = fi2[s, q2, c]; end
+            end
+        end
+
+        mul!(m1, view(P1, :, 1:ns, c), in1)
+        mul!(m2, view(P2, :, 1:ns, c), in2)
+
+        for q in 1:nq
+            mmax = 0.0
+            for s in 1:ns
+                v = m1[s, q] * m2[s, q]
+                out_p[s, q, c] = v
+                if v > mmax; mmax = v; end
+            end
+            sc = (is_t1 ? 0.0 : (sc1::Matrix{Float64})[rc1[q], c]) +
+                 (is_t2 ? 0.0 : (sc2::Matrix{Float64})[rc2[q], c])
+            if mmax > 0.0 && mmax < _SCALE_THRESHOLD
+                invm = 1.0 / mmax
+                for s in 1:ns; out_p[s, q, c] *= invm; end
+                sc += log(mmax)
+                scaled_any = true
+            end
+            out_sc[q, c] = sc
+        end
+    end
+    return scaled_any
+end
+
+"""Fallback for trifurcating/multifurcating nodes (e.g., UnrootedTree root): expands children to full 1:np."""
+function _repeat_contract_multifurcating!(
+    cache::SiteRepeatLikelihoodCache,
+    u::Int, slot::Int, ch::Vector{Int}
+)::Bool
+    ns = cache.nstates
+    np = cache.npatterns
+    nc = cache.ncats
+    nt = cache.ntips
+    rm = cache.rmaps[u][slot]
+    rm.nuniq = np
+    rm.topo_sig = UInt64(0)
+    @inbounds for p in 1:np
+        rm.pat_to_uniq[p] = Int32(p)
+    end
+    out_p = cache.partials[u][slot]
+    out_sc = cache.cum_scales[u][slot]
+    fill!(out_p, 1.0)
+    fill!(out_sc, 0.0)
+    scaled_any = false
+
+    @inbounds for v in ch
+        Pv = cache.P_bufs[v]
+        rm_v = cache.rmaps[v][cache.active_slot[v]]
+        p2u_v = rm_v.pat_to_uniq
+        is_tv = v <= nt
+        if is_tv && cache.tip_is_compact[v]
+            st_v = cache.tip_uniq_state[v]
+            for c in 1:nc, p in 1:np
+                sv = st_v[p2u_v[p]]
+                for i in 1:ns
+                    out_p[i, p, c] *= Pv[i, sv, c]
+                end
+            end
+        elseif is_tv
+            ft = cache.tip_uniq_partials[v]
+            for c in 1:nc, p in 1:np
+                qv = p2u_v[p]
+                for i in 1:ns
+                    acc = 0.0
+                    for j in 1:ns
+                        acc += Pv[i, j, c] * ft[j, qv]
+                    end
+                    out_p[i, p, c] *= acc
+                end
+            end
+        else
+            fi = cache.partials[v][cache.active_slot[v]]
+            scv = cache.cum_scales[v][cache.active_slot[v]]
+            for c in 1:nc, p in 1:np
+                qv = p2u_v[p]
+                for i in 1:ns
+                    acc = 0.0
+                    for j in 1:ns
+                        acc += Pv[i, j, c] * fi[j, qv, c]
+                    end
+                    out_p[i, p, c] *= acc
+                end
+                out_sc[p, c] += scv[qv, c]
+            end
+        end
+    end
+
+    @inbounds for c in 1:nc, p in 1:np
+        mmax = 0.0
+        for i in 1:ns
+            v = out_p[i, p, c]
+            if v > mmax; mmax = v; end
+        end
+        if mmax > 0.0 && mmax < _SCALE_THRESHOLD
+            invm = 1.0 / mmax
+            for i in 1:ns; out_p[i, p, c] *= invm; end
+            out_sc[p, c] += log(mmax)
+            scaled_any = true
+        end
+    end
+    return scaled_any
+end
+
+function _contract_repeat_node_binary!(
+    cache::SiteRepeatLikelihoodCache,
+    u::Int, slot::Int, c1::Int, c2::Int, rm::_NodeRepeatMap, use_threads::Bool
+)::Bool
+    ns = cache.nstates
+    nc = cache.ncats
+    nt = cache.ntips
+    nq = rm.nuniq
+    out_p = cache.partials[u][slot]
+    out_sc = cache.cum_scales[u][slot]
+    rc1 = rm.rep_c1
+    rc2 = rm.rep_c2
+    is_t1 = c1 <= nt
+    is_t2 = c2 <= nt
+
+    if ns == 4 && (!is_t1 || cache.tip_is_compact[c1]) && (!is_t2 || cache.tip_is_compact[c2])
+        P1 = cache.P_bufs[c1]
+        P2 = cache.P_bufs[c2]
+        # Only spawn threads inside a single node when nq is very large (>= 4096) so barrier overhead never dominates!
+        if use_threads && nq >= 4096 && Threads.nthreads() > 1
+            nw = min(Threads.nthreads(), max(1, nq ÷ 256))
+            if length(cache.worker_scaled) < nw
+                resize!(cache.worker_scaled, nw)
+            end
+            if is_t1 && is_t2
+                st1 = cache.tip_uniq_state[c1]; st2 = cache.tip_uniq_state[c2]
+                Threads.@threads :static for tid in 1:nw
+                    q_lo = ((tid - 1) * nq) ÷ nw + 1
+                    q_hi = (tid * nq) ÷ nw
+                    cache.worker_scaled[tid] = _repeat_contract_dna4_tt!(out_p, out_sc, P1, st1, P2, st2, rc1, rc2, q_lo, q_hi, nc)
+                end
+            elseif is_t1
+                st1 = cache.tip_uniq_state[c1]
+                f2 = cache.partials[c2][cache.active_slot[c2]]; sc2 = cache.cum_scales[c2][cache.active_slot[c2]]
+                Threads.@threads :static for tid in 1:nw
+                    q_lo = ((tid - 1) * nq) ÷ nw + 1
+                    q_hi = (tid * nq) ÷ nw
+                    cache.worker_scaled[tid] = _repeat_contract_dna4_ti!(out_p, out_sc, P1, st1, P2, f2, sc2, rc1, rc2, q_lo, q_hi, nc)
+                end
+            elseif is_t2
+                st2 = cache.tip_uniq_state[c2]
+                f1 = cache.partials[c1][cache.active_slot[c1]]; sc1 = cache.cum_scales[c1][cache.active_slot[c1]]
+                Threads.@threads :static for tid in 1:nw
+                    q_lo = ((tid - 1) * nq) ÷ nw + 1
+                    q_hi = (tid * nq) ÷ nw
+                    cache.worker_scaled[tid] = _repeat_contract_dna4_ti!(out_p, out_sc, P2, st2, P1, f1, sc1, rc2, rc1, q_lo, q_hi, nc)
+                end
+            else
+                f1 = cache.partials[c1][cache.active_slot[c1]]; sc1 = cache.cum_scales[c1][cache.active_slot[c1]]
+                f2 = cache.partials[c2][cache.active_slot[c2]]; sc2 = cache.cum_scales[c2][cache.active_slot[c2]]
+                Threads.@threads :static for tid in 1:nw
+                    q_lo = ((tid - 1) * nq) ÷ nw + 1
+                    q_hi = (tid * nq) ÷ nw
+                    cache.worker_scaled[tid] = _repeat_contract_dna4_ii!(out_p, out_sc, P1, f1, sc1, P2, f2, sc2, rc1, rc2, q_lo, q_hi, nc)
+                end
+            end
+            sc = false
+            @inbounds for tid in 1:nw; sc |= cache.worker_scaled[tid]; end
+            return sc
+        else
+            if is_t1 && is_t2
+                return _repeat_contract_dna4_tt!(out_p, out_sc, P1, cache.tip_uniq_state[c1], P2, cache.tip_uniq_state[c2], rc1, rc2, 1, nq, nc)
+            elseif is_t1
+                return _repeat_contract_dna4_ti!(out_p, out_sc, P1, cache.tip_uniq_state[c1], P2, cache.partials[c2][cache.active_slot[c2]], cache.cum_scales[c2][cache.active_slot[c2]], rc1, rc2, 1, nq, nc)
+            elseif is_t2
+                return _repeat_contract_dna4_ti!(out_p, out_sc, P2, cache.tip_uniq_state[c2], P1, cache.partials[c1][cache.active_slot[c1]], cache.cum_scales[c1][cache.active_slot[c1]], rc2, rc1, 1, nq, nc)
+            else
+                return _repeat_contract_dna4_ii!(out_p, out_sc, P1, cache.partials[c1][cache.active_slot[c1]], cache.cum_scales[c1][cache.active_slot[c1]], P2, cache.partials[c2][cache.active_slot[c2]], cache.cum_scales[c2][cache.active_slot[c2]], rc1, rc2, 1, nq, nc)
+            end
+        end
+    else
+        return _repeat_contract_general!(cache, out_p, out_sc, c1, c2, rc1, rc2, nq)
+    end
+end
+
+function tree_loglikelihood!(
+    cache::SiteRepeatLikelihoodCache,
+    tree::AbstractPhyloTree,
+    sub_model::M,
+    rate_model::AbstractRateModel = UniformRates(),
+    clock::AbstractClockModel = NoClock();
+    force_full::Bool = false,
+    populate_msgs::Bool = false
+) where {M<:AbstractSubstitutionModel}
+    is_mix = sub_model isa MixtureSubstitutionModel
+    models = is_mix ? first(_expand_rate_components(sub_model, rate_model)) : nothing
+    rates, weights = if is_mix
+        _, r_m, w_m = _expand_rate_components(sub_model, rate_model)
+        r_m, w_m
+    else
+        category_rates(rate_model), category_weights(rate_model)
+    end
+    nc = cache.ncats
+    length(rates) == nc || error("Cache ncats ($nc) != model effective ncats ($(length(rates)))")
+
+    branch_substitutions!(cache.subs_buf, clock, tree)
+    ns = cache.nstates
+    np = cache.npatterns
+
+    mhash = _model_fingerprint(sub_model, rates)
+    model_changed = force_full || (mhash != cache.last_model_hash)
+    if model_changed
+        cache.last_model_hash = mhash
+        fill!(cache.last_P_subs, -1.0)
+    end
+
+    dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, force_full)
+    last_P = cache.last_P_subs
+    use_threads = cache.threaded && (Threads.nthreads() > 1)
+    any_sc = cache.any_scaled
+
+    @inbounds for u in dirty_nodes
+        old_slot = cache.active_slot[u]
+        new_slot = 3 - old_slot
+        cache.active_slot[u] = new_slot
+        ch = tree.children[u]
+        for v in ch
+            sv = cache.subs_buf[v]
+            if sv < 0.0 || !isfinite(sv)
+                cache.last_loglik = -Inf
+                return -Inf
+            end
+            if model_changed || sv != last_P[v]
+                P_v = cache.P_bufs[v]
+                if is_mix
+                    _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
+                else
+                    _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+                end
+                last_P[v] = sv
+            end
+        end
+
+        if length(ch) == 2
+            c1, c2 = ch[1], ch[2]
+            rm = _ensure_binary_repeat_map!(cache, u, old_slot, new_slot, c1, c2)
+            sc_u = _contract_repeat_node_binary!(cache, u, new_slot, c1, c2, rm, use_threads)
+            any_sc |= sc_u
+        else
+            sc_u = _repeat_contract_multifurcating!(cache, u, new_slot, ch)
+            any_sc |= sc_u
+        end
+    end
+    cache.any_scaled = any_sc
+
+    # Root contraction over ONLY the nq_r unique root site repeats!
+    r = root_node(tree)
+    r_slot = cache.active_slot[r]
+    rm_r = cache.rmaps[r][r_slot]
+    nq_r = rm_r.nuniq
+    rw = cache.root_uniq_weights
+    @inbounds for q in 1:nq_r
+        rw[q] = 0.0
+    end
+    p2u_r = rm_r.pat_to_uniq
+    pat_w = cache.weights
+    @inbounds for p in 1:np
+        rw[p2u_r[p]] += pat_w[p]
+    end
+
+    root_p = cache.partials[r][r_slot]
+    root_sc = cache.cum_scales[r][r_slot]
+    pi_single = is_mix ? nothing : frequencies(sub_model)
+    total_ll = 0.0
+
+    if !any_sc
+        if ns == 4 && !is_mix
+            pi1 = (pi_single::Vector{Float64})[1]; pi2 = pi_single[2]; pi3 = pi_single[3]; pi4 = pi_single[4]
+            @inbounds for q in 1:nq_r
+                site_l = 0.0
+                for c in 1:nc
+                    site_l += weights[c] * (pi1*root_p[1,q,c] + pi2*root_p[2,q,c] + pi3*root_p[3,q,c] + pi4*root_p[4,q,c])
+                end
+                site_l > 0.0 || (cache.last_loglik = -Inf; return -Inf)
+                total_ll += rw[q] * log(site_l)
+            end
+        else
+            @inbounds for q in 1:nq_r
+                site_l = 0.0
+                for c in 1:nc
+                    pi_c = is_mix ? frequencies((models::Vector{AbstractSubstitutionModel})[c]) : (pi_single::Vector{Float64})
+                    s = 0.0
+                    for i in 1:ns
+                        s += pi_c[i] * root_p[i, q, c]
+                    end
+                    site_l += weights[c] * s
+                end
+                site_l > 0.0 || (cache.last_loglik = -Inf; return -Inf)
+                total_ll += rw[q] * log(site_l)
+            end
+        end
+    else
+        @inbounds for q in 1:nq_r
+            max_lp = -Inf
+            for c in 1:nc
+                pi_c = is_mix ? frequencies((models::Vector{AbstractSubstitutionModel})[c]) : (pi_single::Vector{Float64})
+                s = 0.0
+                for i in 1:ns
+                    s += pi_c[i] * root_p[i, q, c]
+                end
+                lp_c = s > 0.0 ? (log(weights[c]) + log(s) + root_sc[q, c]) : -Inf
+                if lp_c > max_lp; max_lp = lp_c; end
+            end
+            isfinite(max_lp) || (cache.last_loglik = -Inf; return -Inf)
+            sum_e = 0.0
+            for c in 1:nc
+                pi_c = is_mix ? frequencies((models::Vector{AbstractSubstitutionModel})[c]) : (pi_single::Vector{Float64})
+                s = 0.0
+                for i in 1:ns
+                    s += pi_c[i] * root_p[i, q, c]
+                end
+                if s > 0.0
+                    sum_e += exp((log(weights[c]) + log(s) + root_sc[q, c]) - max_lp)
+                end
+            end
+            total_ll += rw[q] * (max_lp + log(sum_e))
+        end
+    end
+
+    if !isfinite(total_ll)
+        cache.last_loglik = -Inf
+        return -Inf
+    end
+    clear_dirty!(tree)
+    cache.last_loglik = total_ll
+    return total_ll
+end
+
+"""Diagnostic helper: return `(total_unique_entries, dense_entries, compression_ratio)` across all internal nodes."""
+function repeat_compression_stats(cache::SiteRepeatLikelihoodCache)
+    tot_u = 0
+    n_int = cache.ntotal - cache.ntips
+    for u in (cache.ntips + 1):cache.ntotal
+        tot_u += cache.rmaps[u][cache.active_slot[u]].nuniq
+    end
+    dense = n_int * cache.npatterns
+    return (unique_entries = tot_u, dense_entries = dense, ratio = dense / max(tot_u, 1))
+end

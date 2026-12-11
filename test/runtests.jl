@@ -16,4 +16,7 @@ using PhyloInference
     include("test_locally_balanced.jl")
     include("test_nrpt.jl")
     include("test_ccd_sbn.jl")
+    include("test_site_repeats.jl")
+    include("test_directional_local.jl")
+    include("test_sparse_init.jl")
 end
