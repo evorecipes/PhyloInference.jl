@@ -56,12 +56,46 @@ function default_operators(
     dag::ModelDAG;
     continuous_sampler::Symbol = :NUTS,
     include_topology::Bool = true,
-    nuts_max_depth::Int = 5
+    nuts_max_depth::Int = 5,
+    proposal_kernel::Symbol = :bactrian,
+    locally_balanced::Bool = false,
+    lb_surrogate::Symbol = :exact_local
 )
     evaluate!(dag; force_full=true)
+    use_bactrian = (proposal_kernel == :bactrian)
     ops = AbstractPhyloOperator[]
     t_names = tree_nodes(dag)
     c_names = continuous_nodes(dag)
+
+    # Detect relaxed clock branch_rates vector nodes and coalescent pop-size nodes
+    relaxed_rate_nodes = Dict{Symbol, Symbol}()
+    pop_size_nodes = Dict{Symbol, Symbol}()
+    for tn in t_names
+        tnd = dag.nodes[tn]::StochasticNode
+        if tnd.last_dist isa ConstantCoalescentPrior
+            for p in tnd.parents
+                if p in c_names && dag[p] isa Real
+                    pop_size_nodes[tn] = p
+                    break
+                end
+            end
+        end
+        for dname in dag.descendants[tn]
+            dnd = dag.nodes[dname]
+            if dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC && dnd.last_dist.clock isa UncorrelatedRelaxedClock
+                for p in dnd.parents
+                    if dag[p] isa UncorrelatedRelaxedClock
+                        for cp in dag.nodes[p].parents
+                            if cp in c_names && dag[cp] isa AbstractVector{<:Real} && length(dag[cp]) == ntotal_nodes(dag[tn])
+                                relaxed_rate_nodes[tn] = cp
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
 
     # 1. Tree topology (and height/branch for MH) operators
     for tn in t_names
@@ -69,21 +103,41 @@ function default_operators(
         if tr isa TimeTree
             nt = ntips(tr)
             if include_topology && nt >= 3
-                push!(ops, NarrowExchangeOperator(tn; weight=max(12.0, 0.25 * nt)))
+                if locally_balanced
+                    push!(ops, InformedNarrowExchangeOperator(tn; surrogate=lb_surrogate, weight=max(12.0, 0.25 * nt)))
+                else
+                    push!(ops, NarrowExchangeOperator(tn; weight=max(12.0, 0.25 * nt)))
+                end
                 push!(ops, WideExchangeOperator(tn; weight=3.0))
-                push!(ops, SubtreeSlideOperator(tn; sigma=max(0.15 * root_height(tr), 0.05), weight=max(12.0, 0.25 * nt)))
+                if use_bactrian
+                    push!(ops, BactrianSubtreeSlideOperator(tn; sigma=max(0.15 * root_height(tr), 0.05), weight=max(12.0, 0.25 * nt)))
+                else
+                    push!(ops, SubtreeSlideOperator(tn; sigma=max(0.15 * root_height(tr), 0.05), weight=max(12.0, 0.25 * nt)))
+                end
             end
             if continuous_sampler == :MH
-                push!(ops, NodeHeightOperator(tn; weight=max(12.0, 0.5 * nt)))
-                push!(ops, RootHeightScaleOperator(tn; delta=0.25, weight=3.0))
-                push!(ops, TreeScaleOperator(tn; delta=0.12, weight=3.0))
+                if use_bactrian
+                    push!(ops, BactrianNodeHeightOperator(tn; sigma=0.60, weight=max(12.0, 0.5 * nt)))
+                    push!(ops, BactrianRootHeightScaleOperator(tn; delta=0.25, weight=3.0))
+                    push!(ops, BactrianTreeScaleOperator(tn; delta=0.12, weight=3.0))
+                    if haskey(relaxed_rate_nodes, tn)
+                        push!(ops, CoordinatedHeightRateOperator(tn, relaxed_rate_nodes[tn]; sigma=0.60, weight=max(12.0, 0.5 * nt)))
+                    end
+                else
+                    push!(ops, NodeHeightOperator(tn; weight=max(12.0, 0.5 * nt)))
+                    push!(ops, RootHeightScaleOperator(tn; delta=0.25, weight=3.0))
+                    push!(ops, TreeScaleOperator(tn; delta=0.12, weight=3.0))
+                end
             else
-                # Keep lightweight TreeScale alongside NUTS for fast global scaling
-                push!(ops, TreeScaleOperator(tn; delta=0.10, weight=3.0))
+                push!(ops, use_bactrian ? BactrianTreeScaleOperator(tn; delta=0.10, weight=3.0) : TreeScaleOperator(tn; delta=0.10, weight=3.0))
             end
         elseif tr isa UnrootedTree
             if include_topology && ntips(tr) >= 4
-                push!(ops, UnrootedNNIOperator(tn; weight=15.0))
+                if locally_balanced
+                    push!(ops, InformedUnrootedNNIOperator(tn; surrogate=lb_surrogate, weight=15.0))
+                else
+                    push!(ops, UnrootedNNIOperator(tn; weight=15.0))
+                end
             end
             if continuous_sampler == :MH
                 push!(ops, BranchLengthScaleOperator(tn; delta=0.30, weight=15.0))
@@ -112,7 +166,11 @@ function default_operators(
                 for cn in c_names
                     for dname in dag.descendants[cn]
                         if dag[dname] isa StrictClock
-                            push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=6.0))
+                            if use_bactrian
+                                push!(ops, BactrianUpDownOperator(tn, cn; pop_name=get(pop_size_nodes, tn, nothing), delta=0.12, weight=6.0))
+                            else
+                                push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=6.0))
+                            end
                             break
                         end
                     end
@@ -120,9 +178,6 @@ function default_operators(
             end
         end
     elseif continuous_sampler == :NUTS_TREE
-        # BEAST X-style hybrid: NUTS specifically on O(N) tree heights / branch lengths
-        # (zero substitution-matrix re-diagonalization during leapfrog!) paired with
-        # fast burn-in auto-tuned MH operators on low-dimensional substitution/clock/prior params!
         if !isempty(t_names)
             push!(ops, NUTSOperator(
                 include_continuous = false,
@@ -141,9 +196,9 @@ function default_operators(
             elseif dist isa UnivariateDistribution
                 lo = minimum(dist)
                 if lo == 0.0 && isinf(maximum(dist))
-                    push!(ops, ScaleOperator(cn; delta=0.30, weight=12.0))
+                    push!(ops, use_bactrian ? BactrianScaleOperator(cn; delta=0.30, weight=12.0) : ScaleOperator(cn; delta=0.30, weight=12.0))
                 else
-                    push!(ops, SlideOperator(cn; width=0.15, weight=12.0))
+                    push!(ops, use_bactrian ? BactrianSlideOperator(cn; width=0.15, weight=12.0) : SlideOperator(cn; width=0.15, weight=12.0))
                 end
             end
         end
@@ -152,7 +207,11 @@ function default_operators(
                 for cn in c_names
                     for dname in dag.descendants[cn]
                         if dag[dname] isa StrictClock
-                            push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=14.0))
+                            if use_bactrian
+                                push!(ops, BactrianUpDownOperator(tn, cn; pop_name=get(pop_size_nodes, tn, nothing), delta=0.12, weight=14.0))
+                            else
+                                push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=14.0))
+                            end
                             break
                         end
                     end
@@ -160,8 +219,6 @@ function default_operators(
             end
         end
     elseif continuous_sampler == :MH
-        # Scale scalar MH weights down slightly on large trees so local O(log N)
-        # tree moves dominate runtime just like BEAST (80-85% local moves!)
         max_nt = isempty(t_names) ? 4 : maximum(ntips(dag[tn]) for tn in t_names)
         scalar_w = max_nt >= 16 ? 2.5 : 5.0
         for cn in c_names
@@ -172,22 +229,46 @@ function default_operators(
             elseif dist isa UnivariateDistribution
                 lo = minimum(dist)
                 if lo == 0.0 && isinf(maximum(dist))
-                    push!(ops, ScaleOperator(cn; delta=0.30, weight=scalar_w))
+                    push!(ops, use_bactrian ? BactrianScaleOperator(cn; delta=0.30, weight=scalar_w) : ScaleOperator(cn; delta=0.30, weight=scalar_w))
                 else
-                    push!(ops, SlideOperator(cn; width=0.15, weight=scalar_w))
+                    push!(ops, use_bactrian ? BactrianSlideOperator(cn; width=0.15, weight=scalar_w) : SlideOperator(cn; width=0.15, weight=scalar_w))
                 end
+            elseif nd.value isa AbstractVector{<:Real} && all(>=(0.0), nd.value)
+                skip_idx = 0
+                for (tn, rname) in relaxed_rate_nodes
+                    rname == cn && (skip_idx = root_node(dag[tn]); break)
+                end
+                push!(ops, BactrianVectorScaleOperator(cn; skip_index=skip_idx, delta=0.35, m=(use_bactrian ? 0.95 : 0.0), weight=max(10.0, 0.5 * length(nd.value))))
             end
         end
-        # Add UpDownOperator for TimeTree + StrictClock rate pairs
         for tn in t_names
             if dag[tn] isa TimeTree
+                pop_nm = get(pop_size_nodes, tn, nothing)
                 for cn in c_names
                     for dname in dag.descendants[cn]
                         if dag[dname] isa StrictClock
-                            push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=5.0))
+                            if use_bactrian
+                                push!(ops, BactrianUpDownOperator(tn, cn; pop_name=pop_nm, delta=0.12, weight=6.0))
+                            else
+                                push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=5.0))
+                            end
                             break
                         end
                     end
+                end
+                if haskey(relaxed_rate_nodes, tn) && use_bactrian
+                    rn = relaxed_rate_nodes[tn]
+                    downs = Symbol[rn]
+                    for p in dag.nodes[rn].parents
+                        if p in c_names && dag[p] isa Real && minimum(dag.nodes[p].last_dist) == 0.0
+                            sname = lowercase(String(p))
+                            if occursin("mean", sname) || occursin("rate", sname)
+                                push!(downs, p)
+                            end
+                        end
+                    end
+                    ups = pop_nm === nothing ? Symbol[] : Symbol[pop_nm]
+                    push!(ops, BactrianUpDownOperator(tn, downs, ups; skip_vector_idx=Dict(rn => root_node(dag[tn])), delta=0.10, weight=6.0))
                 end
             end
         end

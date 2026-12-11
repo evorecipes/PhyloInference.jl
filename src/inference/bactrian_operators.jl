@@ -1,0 +1,629 @@
+# ==============================================================================
+# src/inference/bactrian_operators.jl
+# Mechanism M1 (Spec §3 & §5.1):
+# - Bimodal Bactrian proposal kernels (Yang & Rodriguez 2013; Thawornwattana 2018)
+# - Logit-interval Bactrian node-height moves
+# - Joint Tree + Clock + Population-Size UpDown operator
+# - Coordinated Height-Rate operator for UncorrelatedRelaxedClock (UCLN/UCED)
+#   preserving expected branch substitutions t_k * r_k with exact Jacobian.
+# ==============================================================================
+
+"""
+    bactrian_draw(rng::AbstractRNG, m::Float64 = 0.95) -> Float64
+
+Draw from the zero-mean, unit-variance symmetric bimodal Bactrian distribution:
+`0.5 * Normal(-m, sqrt(1 - m^2)) + 0.5 * Normal(+m, sqrt(1 - m^2))` for `0 <= m < 1`.
+"""
+@inline function bactrian_draw(rng::AbstractRNG, m::Float64 = 0.95)::Float64
+    s = sqrt(1.0 - m * m)
+    sign_val = rand(rng, Bool) ? 1.0 : -1.0
+    return sign_val * m + s * randn(rng)
+end
+
+@inline _logit_safe(p::Float64) = log(p / (1.0 - p))
+@inline _logistic_safe(x::Float64) = x >= 0.0 ? 1.0 / (1.0 + exp(-x)) : (ex = exp(x); ex / (1.0 + ex))
+
+# ------------------------------------------------------------------------------
+# 1. Bactrian Scalar & Positive-Vector Operators
+# ------------------------------------------------------------------------------
+
+"""Bactrian multiplicative scale proposal `x' = x * exp(delta * z)` (log HR = `delta * z`)."""
+mutable struct BactrianScaleOperator <: AbstractPhyloOperator
+    name::Symbol
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+BactrianScaleOperator(name::Symbol; delta::Float64 = 0.30, m::Float64 = 0.95, weight::Float64 = 5.0) =
+    BactrianScaleOperator(name, delta, m, weight, OperatorStats())
+
+function step_operator!(op::BactrianScaleOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    x_old = Float64(dag[op.name])
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    u = op.delta * bactrian_draw(rng, op.m)
+    x_new = x_old * exp(u)
+    (isfinite(x_new) && x_new > 0.0) || (rollback!(dag); return false)
+    set_value!(dag, op.name, x_new)
+    acc = _mh_accept_general!(dag, lj_old, u, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
+"""Bactrian symmetric slide proposal `x' = x + width * z` (log HR = 0)."""
+mutable struct BactrianSlideOperator <: AbstractPhyloOperator
+    name::Symbol
+    width::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+BactrianSlideOperator(name::Symbol; width::Float64 = 0.15, m::Float64 = 0.95, weight::Float64 = 5.0) =
+    BactrianSlideOperator(name, width, m, weight, OperatorStats())
+
+function step_operator!(op::BactrianSlideOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    x_old = Float64(dag[op.name])
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    x_new = x_old + op.width * bactrian_draw(rng, op.m)
+    isfinite(x_new) || (rollback!(dag); return false)
+    set_value!(dag, op.name, x_new)
+    acc = _mh_accept_general!(dag, lj_old, 0.0, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
+"""Bactrian element-wise scale operator on a positive vector node (e.g. `branch_rates`)."""
+mutable struct BactrianVectorScaleOperator <: AbstractPhyloOperator
+    name::Symbol
+    skip_index::Int # e.g. root node index (0 = none)
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+BactrianVectorScaleOperator(name::Symbol; skip_index::Int = 0, delta::Float64 = 0.35, m::Float64 = 0.95, weight::Float64 = 15.0) =
+    BactrianVectorScaleOperator(name, skip_index, delta, m, weight, OperatorStats())
+
+function step_operator!(op::BactrianVectorScaleOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    vec_old = dag[op.name]::Vector{Float64}
+    n = length(vec_old)
+    n == 0 && return false
+    idx = if op.skip_index >= 1 && op.skip_index <= n && n > 1
+        k = rand(rng, 1:(n - 1))
+        k >= op.skip_index ? k + 1 : k
+    else
+        rand(rng, 1:n)
+    end
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    u = op.delta * bactrian_draw(rng, op.m)
+    new_v = vec_old[idx] * exp(u)
+    (isfinite(new_v) && new_v > 0.0) || (rollback!(dag); return false)
+    vec_new = copy(vec_old)
+    vec_new[idx] = new_v
+    set_value!(dag, op.name, vec_new)
+    acc = _mh_accept_general!(dag, lj_old, u, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
+# ------------------------------------------------------------------------------
+# 2. Bactrian TimeTree Height, Scale, SubtreeSlide, & Joint UpDown Operators
+# ------------------------------------------------------------------------------
+
+"""
+    BactrianNodeHeightOperator(tree_name; sigma = 0.6, m = 0.95, weight = 12.0)
+
+Logit-transformed bimodal Bactrian proposal on a random non-root internal node
+height `h_u ∈ (h_lo, h_hi)`. Exact Hastings ratio:
+`log HR = log(p'(1 - p')) - log(p(1 - p))`, where `p = (h_u - h_lo) / (h_hi - h_lo)`.
+"""
+mutable struct BactrianNodeHeightOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    sigma::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+BactrianNodeHeightOperator(tree_name::Symbol; sigma::Float64 = 0.60, m::Float64 = 0.95, weight::Float64 = 12.0) =
+    BactrianNodeHeightOperator(tree_name, sigma, m, weight, OperatorStats())
+
+function step_operator!(op::BactrianNodeHeightOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    nt = ntips(tr)
+    ntot = ntotal_nodes(tr)
+    ntot <= nt + 1 && return false
+
+    u = rand(rng, (nt + 2):ntot)
+    p_node = tr.parent[u]
+    h_hi = tr.node_heights[p_node]
+    h_lo = max(tr.node_heights[tr.children[u][1]], tr.node_heights[tr.children[u][2]])
+    span = h_hi - h_lo
+    span > 1e-12 || return false
+
+    p_old = (tr.node_heights[u] - h_lo) / span
+    (p_old > 1e-12 && p_old < 1.0 - 1e-12) || return false
+    eta_old = _logit_safe(p_old)
+    eta_new = eta_old + op.sigma * bactrian_draw(rng, op.m)
+    p_new = _logistic_safe(eta_new)
+    (p_new > 1e-12 && p_new < 1.0 - 1e-12) || return false
+    h_new = h_lo + p_new * span
+
+    log_hr = log(p_new * (1.0 - p_new)) - log(p_old * (1.0 - p_old))
+
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    tr.node_heights[u] = h_new
+    sync_branch_lengths!(tr)
+    mark_dirty_to_root!(tr, u)
+    mark_node_dirty!(dag, op.tree_name)
+
+    acc = _mh_accept_tree!(dag, op.tree_name, lj_old, log_hr, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
+"""Bactrian root height gap scaler (log HR = `u`)."""
+mutable struct BactrianRootHeightScaleOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+BactrianRootHeightScaleOperator(tree_name::Symbol; delta::Float64 = 0.25, m::Float64 = 0.95, weight::Float64 = 5.0) =
+    BactrianRootHeightScaleOperator(tree_name, delta, m, weight, OperatorStats())
+
+function step_operator!(op::BactrianRootHeightScaleOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    r = root_node(tr)
+    h_lo = max(tr.node_heights[tr.children[r][1]], tr.node_heights[tr.children[r][2]])
+    gap = tr.node_heights[r] - h_lo
+    gap > 0.0 || return false
+
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    u = op.delta * bactrian_draw(rng, op.m)
+    h_new = h_lo + gap * exp(u)
+    isfinite(h_new) || (rollback!(dag); return false)
+    tr.node_heights[r] = h_new
+    sync_branch_lengths!(tr)
+    mark_dirty_to_root!(tr, r)
+    mark_node_dirty!(dag, op.tree_name)
+
+    acc = _mh_accept_tree!(dag, op.tree_name, lj_old, u, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
+"""Bactrian global tree height scaler (log HR = `ninternal * u`)."""
+mutable struct BactrianTreeScaleOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+BactrianTreeScaleOperator(tree_name::Symbol; delta::Float64 = 0.12, m::Float64 = 0.95, weight::Float64 = 5.0) =
+    BactrianTreeScaleOperator(tree_name, delta, m, weight, OperatorStats())
+
+function step_operator!(op::BactrianTreeScaleOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    nt = ntips(tr)
+    ni = ninternal(tr)
+
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    u = op.delta * bactrian_draw(rng, op.m)
+    mult = exp(u)
+    isfinite(mult) || (rollback!(dag); return false)
+    @inbounds for node in (nt + 1):ntotal_nodes(tr)
+        tr.node_heights[node] *= mult
+    end
+    if !is_valid_timetree(tr)
+        rollback!(dag)
+        return false
+    end
+    sync_branch_lengths!(tr)
+    mark_all_dirty!(tr)
+    mark_node_dirty!(dag, op.tree_name)
+
+    acc = _mh_accept_tree!(dag, op.tree_name, lj_old, ni * u, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
+"""
+    BactrianUpDownOperator(tree_name, down_names, up_names; delta = 0.12, m = 0.95, weight = 8.0)
+
+Joint Bactrian UpDown operator scaling `TimeTree` internal heights and all scalar/vector
+nodes in `up_names` (e.g. `:Ne`) by `exp(u)` while scaling all scalar/vector nodes in
+`down_names` (e.g. `:clock_rate`, `:ucln_mean`, `:branch_rates`) by `exp(-u)`.
+Exact log Hastings ratio accounts for every scaled dimension:
+`log HR = (ninternal + dim_up - dim_down) * u`.
+"""
+mutable struct BactrianUpDownOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    down_names::Vector{Symbol}
+    up_names::Vector{Symbol}
+    skip_vector_idx::Dict{Symbol, Int}
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+function BactrianUpDownOperator(
+    tree_name::Symbol,
+    down_names::Vector{Symbol},
+    up_names::Vector{Symbol} = Symbol[];
+    skip_vector_idx::Dict{Symbol, Int} = Dict{Symbol, Int}(),
+    delta::Float64 = 0.12,
+    m::Float64 = 0.95,
+    weight::Float64 = 8.0
+)
+    return BactrianUpDownOperator(tree_name, down_names, up_names, skip_vector_idx, delta, m, weight, OperatorStats())
+end
+BactrianUpDownOperator(tree_name::Symbol, rate_name::Symbol; pop_name::Union{Nothing, Symbol} = nothing, delta::Float64 = 0.12, m::Float64 = 0.95, weight::Float64 = 8.0) =
+    BactrianUpDownOperator(tree_name, [rate_name], pop_name === nothing ? Symbol[] : [pop_name]; delta=delta, m=m, weight=weight)
+
+function step_operator!(op::BactrianUpDownOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    nt = ntips(tr)
+    ni = ninternal(tr)
+
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    u = op.delta * bactrian_draw(rng, op.m)
+    mult = exp(u)
+    inv_mult = exp(-u)
+    (isfinite(mult) && isfinite(inv_mult)) || (rollback!(dag); return false)
+
+    @inbounds for node in (nt + 1):ntotal_nodes(tr)
+        tr.node_heights[node] *= mult
+    end
+    if !is_valid_timetree(tr)
+        rollback!(dag)
+        return false
+    end
+    sync_branch_lengths!(tr)
+    mark_all_dirty!(tr)
+    mark_node_dirty!(dag, op.tree_name)
+
+    dim_net = ni
+    for nm in op.up_names
+        val = dag[nm]
+        if val isa AbstractVector{<:Real}
+            skip = get(op.skip_vector_idx, nm, 0)
+            vnew = copy(Float64.(val))
+            for i in eachindex(vnew)
+                i == skip && continue
+                vnew[i] *= mult
+                dim_net += 1
+            end
+            set_value!(dag, nm, vnew)
+        else
+            set_value!(dag, nm, Float64(val) * mult)
+            dim_net += 1
+        end
+    end
+    for nm in op.down_names
+        val = dag[nm]
+        if val isa AbstractVector{<:Real}
+            skip = get(op.skip_vector_idx, nm, 0)
+            vnew = copy(Float64.(val))
+            for i in eachindex(vnew)
+                i == skip && continue
+                vnew[i] *= inv_mult
+                dim_net -= 1
+            end
+            set_value!(dag, nm, vnew)
+        else
+            set_value!(dag, nm, Float64(val) * inv_mult)
+            dim_net -= 1
+        end
+    end
+
+    acc = _mh_accept_general!(dag, lj_old, dim_net * u, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
+"""Bactrian Subtree Slide operator on `TimeTree` (exact symmetric Bactrian jump, incremental dirtying)."""
+mutable struct BactrianSubtreeSlideOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    sigma::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+BactrianSubtreeSlideOperator(tree_name::Symbol; sigma::Float64 = 0.25, m::Float64 = 0.95, weight::Float64 = 15.0) =
+    BactrianSubtreeSlideOperator(tree_name, sigma, m, weight, OperatorStats())
+
+function step_operator!(op::BactrianSubtreeSlideOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    ntot = ntotal_nodes(tr)
+    r = root_node(tr)
+    ntips(tr) >= 3 || return false
+
+    i = rand(rng, 1:(ntot - 1))
+    i >= r && (i += 1)
+    p = tr.parent[i]
+    sib = sibling(tr, i)
+
+    delta = op.sigma * bactrian_draw(rng, op.m)
+    h_new = tr.node_heights[p] + delta
+    (isfinite(h_new) && h_new > tr.node_heights[i]) || return false
+
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    log_hr = 0.0
+
+    if delta < 0.0
+        if h_new > tr.node_heights[sib]
+            tr.node_heights[p] = h_new
+            sync_branch_lengths!(tr)
+            mark_dirty_to_root!(tr, p)
+        else
+            curr = sib
+            n_choices = 0
+            while !isempty(tr.children[curr]) && tr.node_heights[curr] > h_new
+                n_choices += 1
+                curr = tr.children[curr][rand(rng, 1:2)]
+            end
+            tr.node_heights[curr] < h_new || (rollback!(dag); return false)
+            log_hr = n_choices * log(2.0)
+
+            gp = tr.parent[p]
+            if gp == 0
+                tr.parent[sib] = 0
+                _remove_child!(tr.children, p, sib)
+            else
+                _replace_child!(tr.children, gp, p, sib)
+                tr.parent[sib] = gp
+                _remove_child!(tr.children, p, sib)
+            end
+
+            target_p = tr.parent[curr]
+            _replace_child!(tr.children, target_p, curr, p)
+            tr.parent[p] = target_p
+            push!(tr.children[p], curr)
+            tr.parent[curr] = p
+            tr.node_heights[p] = h_new
+
+            if gp == 0
+                _swap_node_ids!(tr, sib, r)
+                sync_branch_lengths!(tr)
+                mark_all_dirty!(tr)
+            else
+                sync_branch_lengths!(tr)
+                mark_dirty_to_root!(tr, p)
+                mark_dirty_to_root!(tr, gp)
+            end
+        end
+    else
+        gp = tr.parent[p]
+        if gp == 0
+            tr.node_heights[p] = h_new
+            sync_branch_lengths!(tr)
+            mark_dirty_to_root!(tr, p)
+        elseif h_new < tr.node_heights[gp]
+            tr.node_heights[p] = h_new
+            sync_branch_lengths!(tr)
+            mark_dirty_to_root!(tr, p)
+        else
+            curr = gp
+            n_crossed = 1
+            while tr.parent[curr] != 0 && h_new > tr.node_heights[tr.parent[curr]]
+                curr = tr.parent[curr]
+                n_crossed += 1
+            end
+            log_hr = -n_crossed * log(2.0)
+
+            _replace_child!(tr.children, gp, p, sib)
+            tr.parent[sib] = gp
+            _remove_child!(tr.children, p, sib)
+
+            top_p = tr.parent[curr]
+            if top_p == 0
+                tr.parent[p] = 0
+                push!(tr.children[p], curr)
+                tr.parent[curr] = p
+                tr.node_heights[p] = h_new
+                _swap_node_ids!(tr, p, r)
+                sync_branch_lengths!(tr)
+                mark_all_dirty!(tr)
+            else
+                _replace_child!(tr.children, top_p, curr, p)
+                tr.parent[p] = top_p
+                push!(tr.children[p], curr)
+                tr.parent[curr] = p
+                tr.node_heights[p] = h_new
+                sync_branch_lengths!(tr)
+                mark_dirty_to_root!(tr, p)
+                mark_dirty_to_root!(tr, gp)
+            end
+        end
+    end
+
+    if !is_valid_timetree(tr)
+        rollback!(dag)
+        return false
+    end
+    mark_node_dirty!(dag, op.tree_name)
+    acc = _mh_accept_tree!(dag, op.tree_name, lj_old, log_hr, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
+# ------------------------------------------------------------------------------
+# 3. Coordinated Height-Rate Operator for Relaxed Clocks (Spec §5.1)
+# ------------------------------------------------------------------------------
+
+"""
+    CoordinatedHeightRateOperator(tree_name, rates_name; sigma = 0.60, m = 0.95, weight = 15.0)
+
+Jointly updates an internal node height `h_u` (both non-root and root) and its
+incident branch rates `(r_u, r_{c1}, r_{c2})` (or `(r_{c1}, r_{c2})` at the root)
+so that the expected substitution lengths `t_k * r_k` on all incident branches remain
+**strictly invariant**!
+
+Because `t_k * r_k` is unchanged, the sequence log-likelihood is invariant (avoiding
+expensive full pruning on accepted moves and gliding smoothly along the relaxed-clock
+height-rate ridge), while the exact Jacobian determinant of the triangular map is:
+- Non-root internal node `u`:
+  `log HR = log(p'(1 - p') / (p(1 - p))) + log(t_u / t_u') + log(t_{c1} / t_{c1}') + log(t_{c2} / t_{c2}')`
+- Root node `r` (gap scaled by `exp(w)`):
+  `log HR = w + log(t_{c1} / t_{c1}') + log(t_{c2} / t_{c2}')`
+"""
+mutable struct CoordinatedHeightRateOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    rates_name::Symbol
+    sigma::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+CoordinatedHeightRateOperator(tree_name::Symbol, rates_name::Symbol; sigma::Float64 = 0.60, m::Float64 = 0.95, weight::Float64 = 15.0) =
+    CoordinatedHeightRateOperator(tree_name, rates_name, sigma, m, weight, OperatorStats())
+
+function step_operator!(op::CoordinatedHeightRateOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    rates_old = dag[op.rates_name]::Vector{Float64}
+    nt = ntips(tr)
+    ntot = ntotal_nodes(tr)
+    r = root_node(tr)
+    ntot > nt || return false
+
+    u = rand(rng, (nt + 1):ntot)
+    c1, c2 = tr.children[u][1], tr.children[u][2]
+    h_c1 = tr.node_heights[c1]
+    h_c2 = tr.node_heights[c2]
+    h_lo = max(h_c1, h_c2)
+    h_old = tr.node_heights[u]
+
+    t_c1_old = h_old - h_c1
+    t_c2_old = h_old - h_c2
+    (t_c1_old > 1e-12 && t_c2_old > 1e-12) || return false
+
+    rates_new = copy(rates_old)
+    log_hr = 0.0
+    h_new = h_old
+
+    if u == r
+        gap_old = h_old - h_lo
+        gap_old > 1e-12 || return false
+        w = 0.5 * op.sigma * bactrian_draw(rng, op.m)
+        gap_new = gap_old * exp(w)
+        (isfinite(gap_new) && gap_new > 1e-12) || return false
+        h_new = h_lo + gap_new
+        t_c1_new = h_new - h_c1
+        t_c2_new = h_new - h_c2
+        rates_new[c1] = rates_old[c1] * (t_c1_old / t_c1_new)
+        rates_new[c2] = rates_old[c2] * (t_c2_old / t_c2_new)
+        log_hr = w + log(t_c1_old / t_c1_new) + log(t_c2_old / t_c2_new)
+    else
+        p_node = tr.parent[u]
+        h_hi = tr.node_heights[p_node]
+        span = h_hi - h_lo
+        span > 1e-12 || return false
+        t_u_old = h_hi - h_old
+        t_u_old > 1e-12 || return false
+
+        p_old = (h_old - h_lo) / span
+        (p_old > 1e-12 && p_old < 1.0 - 1e-12) || return false
+        eta_new = _logit_safe(p_old) + op.sigma * bactrian_draw(rng, op.m)
+        p_new = _logistic_safe(eta_new)
+        (p_new > 1e-12 && p_new < 1.0 - 1e-12) || return false
+        h_new = h_lo + p_new * span
+
+        t_u_new = h_hi - h_new
+        t_c1_new = h_new - h_c1
+        t_c2_new = h_new - h_c2
+        (t_u_new > 1e-12 && t_c1_new > 1e-12 && t_c2_new > 1e-12) || return false
+
+        rates_new[u] = rates_old[u] * (t_u_old / t_u_new)
+        rates_new[c1] = rates_old[c1] * (t_c1_old / t_c1_new)
+        rates_new[c2] = rates_old[c2] * (t_c2_old / t_c2_new)
+        log_hr = log(p_new * (1.0 - p_new)) - log(p_old * (1.0 - p_old)) +
+                 log(t_u_old / t_u_new) + log(t_c1_old / t_c1_new) + log(t_c2_old / t_c2_new)
+    end
+
+    # Fast exact likelihood-invariant evaluation:
+    # Since t_k' * r_k' == t_k * r_k to machine precision on all branches, ONLY the
+    # tree prior and branch-rate prior (and deterministic clock object) change!
+    # We update tree & rates, re-evaluate ONLY non-CTMC dirty nodes (prior terms),
+    # and keep the PhyloCTMC cache clean (verifying invariance in tests!).
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    tr.node_heights[u] = h_new
+    sync_branch_lengths!(tr)
+    # Note: do NOT mark tree dirty for CTMC pruning since branch_substitutions are identical!
+    tnd = dag.nodes[op.tree_name]::StochasticNode
+    tnd.dirty = true
+    rnd = dag.nodes[op.rates_name]::StochasticNode
+    rnd.value = rates_new
+    rnd.dirty = true
+    # Update deterministic clock descendants, but skip PhyloCTMC re-pruning because
+    # expected branch substitutions r_k * t_k are strictly invariant!
+    for dname in dag.descendants[op.rates_name]
+        dnd = dag.nodes[dname]
+        if dnd isa DeterministicNode
+            dnd.value = dnd.fn(dag)
+            dnd.dirty = false
+        elseif dnd isa StochasticNode && !(dnd.last_dist isa PhyloCTMC)
+            dnd.dirty = true
+        end
+    end
+    for dname in dag.descendants[op.tree_name]
+        dnd = dag.nodes[dname]
+        if dnd isa DeterministicNode
+            dnd.value = dnd.fn(dag)
+            dnd.dirty = false
+        elseif dnd isa StochasticNode && !(dnd.last_dist isa PhyloCTMC)
+            dnd.dirty = true
+        end
+    end
+    # Recompute dirty non-CTMC stochastic nodes (tree prior & branch_rates prior)
+    tnd.logp = _eval_stochastic_logp(tnd, dag)
+    tnd.dirty = false
+    rnd.logp = _eval_stochastic_logp(rnd, dag)
+    rnd.dirty = false
+    for name in dag.order
+        nd = dag.nodes[name]
+        if nd isa StochasticNode && nd.dirty && !(nd.last_dist isa PhyloCTMC)
+            nd.logp = _eval_stochastic_logp(nd, dag)
+            nd.dirty = false
+        end
+    end
+
+    lj_new = logjoint(dag)
+    if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + log_hr)
+        op.stats.accepted += 1
+        return true
+    else
+        rollback!(dag)
+        return false
+    end
+end
+
+# Burn-in auto-tuning for Bactrian operators
+tune_operator!(op::BactrianScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=3.0))
+tune_operator!(op::BactrianSlideOperator, ar::Float64) = (op.width = _adapt_scale(op.width, ar; target=0.35, lo=1e-4, hi=10.0))
+tune_operator!(op::BactrianVectorScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=3.0))
+tune_operator!(op::BactrianNodeHeightOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.35, lo=0.02, hi=6.0))
+tune_operator!(op::BactrianRootHeightScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
+tune_operator!(op::BactrianTreeScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
+tune_operator!(op::BactrianUpDownOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
+tune_operator!(op::BactrianSubtreeSlideOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.25, lo=1e-4, hi=50.0))
+tune_operator!(op::CoordinatedHeightRateOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.35, lo=0.02, hi=6.0))

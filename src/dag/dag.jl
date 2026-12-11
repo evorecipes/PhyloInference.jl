@@ -124,9 +124,10 @@ mutable struct ModelDAG
     order::Vector{Symbol}
     descendants::Dict{Symbol, Vector{Symbol}}
     dirty_log::Vector{Symbol} # nodes touched since last checkpoint
+    likelihood_beta::Float64  # inverse temperature β ∈ [0, 1] (1.0 = exact posterior)
 end
 
-ModelDAG() = ModelDAG(Dict{Symbol, AbstractDAGNode}(), Symbol[], Dict{Symbol, Vector{Symbol}}(), Symbol[])
+ModelDAG() = ModelDAG(Dict{Symbol, AbstractDAGNode}(), Symbol[], Dict{Symbol, Vector{Symbol}}(), Symbol[], 1.0)
 
 Base.getindex(dag::ModelDAG, name::Symbol) = dag.nodes[name].value
 Base.haskey(dag::ModelDAG, name::Symbol) = haskey(dag.nodes, name)
@@ -391,18 +392,28 @@ function Distributions.loglikelihood(dag::ModelDAG)::Float64
     return ll
 end
 
-"""Total log joint density `logprior(dag) + loglikelihood(dag)`."""
+"""Total tempered log joint density `logprior(dag) + likelihood_beta * loglikelihood(dag)`."""
 function logjoint(dag::ModelDAG)::Float64
     evaluate!(dag)
-    lj = 0.0
+    lp = 0.0
+    ll = 0.0
     for name in dag.order
         nd = dag.nodes[name]
         if nd isa StochasticNode
-            lj += nd.logp
-            isfinite(lj) || return -Inf
+            if nd.clamped
+                ll += nd.logp
+            else
+                lp += nd.logp
+                isfinite(lp) || return -Inf
+            end
         end
     end
-    return lj
+    beta = dag.likelihood_beta
+    if beta == 0.0
+        return lp
+    end
+    isfinite(ll) || return -Inf
+    return lp + beta * ll
 end
 
 """Save current DAG state (values, logps, trees, and pruning cache slots) for MCMC rollback."""

@@ -165,6 +165,11 @@ export AbstractAlphabet,
        BirthDeathPrior,
        BirthDeathSkylinePrior,
        ConstantCoalescentPrior,
+       CollapsedConstantCoalescentPrior,
+       CollapsedPiecewiseCoalescentPrior,
+       coalescent_intensity,
+       sample_collapsed_Ne,
+       rao_blackwell_Ne_summary,
        SkylineCoalescentPrior,
        SkygridCoalescentPrior,
        DemographicTrajectory,
@@ -261,14 +266,35 @@ export AbstractAlphabet,
        TreeScaleOperator,
        UpDownOperator,
        NarrowExchangeOperator,
+       InformedNarrowExchangeOperator,
        WideExchangeOperator,
        SubtreeSlideOperator,
        UnrootedNNIOperator,
+       InformedUnrootedNNIOperator,
+       FitchParsimonyCache,
+       build_fitch_cache,
+       fitch_parsimony_score!,
        BranchLengthScaleOperator,
        UnrootedTreeScaleOperator,
        ScaleOperator,
        SlideOperator,
        SimplexDirichletOperator,
+       bactrian_draw,
+       BactrianScaleOperator,
+       BactrianSlideOperator,
+       BactrianVectorScaleOperator,
+       BactrianNodeHeightOperator,
+       BactrianRootHeightScaleOperator,
+       BactrianTreeScaleOperator,
+       BactrianUpDownOperator,
+       BactrianSubtreeSlideOperator,
+       CoordinatedHeightRateOperator,
+       ConditionalCladeDistribution,
+       fit_ccd,
+       ccd_topology_logpdf,
+       ccd_logpdf,
+       sample_ccd_tree,
+       CCDTopologyOperator,
        NUTSOperator,
        PhyloFitResult,
        fit_ml,
@@ -278,6 +304,9 @@ export AbstractAlphabet,
        PhyloMCMCSampler,
        default_operators,
        sample_mcmc,
+       NRPTResult,
+       default_temperature_ladder,
+       sample_nrpt,
        hpd_interval,
        summarize_posterior,
        clade_credibilities,
@@ -326,6 +355,7 @@ include("models/substitution/mixture.jl")
 include("models/rhas/rhas.jl")
 include("models/clocks/clocks.jl")
 include("models/treepriors/treepriors.jl")
+include("models/treepriors/collapsed_coalescent.jl")
 include("models/treepriors/structured_coalescent.jl")
 
 include("likelihood/pruning.jl")
@@ -338,9 +368,13 @@ include("dag/dag.jl")
 include("dag/dsl.jl")
 
 include("inference/operators.jl")
+include("inference/bactrian_operators.jl")
+include("inference/locally_balanced.jl")
 include("inference/hmc.jl")
 include("inference/ml_map.jl")
 include("inference/mcmc.jl")
+include("inference/nrpt.jl")
 include("inference/diagnostics.jl")
+include("inference/ccd_sbn.jl")
 
 end # module PhyloInference
