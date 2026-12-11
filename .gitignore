@@ -19,6 +19,7 @@ output/
 *.trees
 *.citations.txt
 *.xml.state
+.worktrees/
 benchmarks/compare_external/out_*/
 benchmarks/compare_external/bench_out/
 benchmarks/compare_external/beagle_bench/
