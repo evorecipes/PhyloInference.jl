@@ -1,0 +1,25 @@
+# Julia artifacts
+Manifest.toml
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+docs/build/
+docs/Manifest.toml
+
+# Editor & OS files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
+
+# Output artifacts
+output/
+*.log
+*.trees
+*.citations.txt
+*.xml.state
+benchmarks/compare_external/out_*/
+benchmarks/compare_external/bench_out/
+benchmarks/compare_external/beagle_bench/
+benchmarks/compare_external/data/

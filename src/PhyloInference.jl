@@ -1,0 +1,346 @@
+"""
+    PhyloInference
+
+Modular, high-performance Julia package for Maximum Likelihood (ML), Maximum A Posteriori (MAP),
+and full Bayesian (MCMC + HMC/NUTS hybrid) phylogenetic inference from multiple sequence alignments
+of nucleotides, codons, amino acids, or partitioned mixtures.
+
+Features a RevBayes-inspired graphical model DSL (`@phylomodel`), BEAGLE-style partial-likelihood
+caching, linear-time O(N) analytical pruning gradients, and first-class package extensions for
+`Phylodynamics.jl`, `BioSequences.jl`, and `KernelAbstractions.jl`.
+"""
+module PhyloInference
+
+using AbstractMCMC
+using Dates
+using Distributions
+using ForwardDiff
+using Libdl
+using LinearAlgebra
+using LogDensityProblems
+using LogExpFunctions
+using MCMCDiagnosticTools
+using Optim
+using Printf
+using Random
+using SpecialFunctions
+using Statistics
+
+# Phase 1: Alphabets, Alignments, I/O, Trees
+export AbstractAlphabet,
+       DNAAlphabet,
+       RNAAlphabet,
+       AAAlphabet,
+       GeneticCode,
+       STANDARD_GENETIC_CODE,
+       VERTEBRATE_MITOCHONDRIAL_CODE,
+       INVERTEBRATE_MITOCHONDRIAL_CODE,
+       BACTERIAL_GENETIC_CODE,
+       CodonAlphabet,
+       nstates,
+       symbols,
+       chars_per_site,
+       state_index,
+       fill_tip_likelihood!,
+       is_transition,
+
+       SitePatterns,
+       SiteAlignment,
+       PartitionedAlignment,
+       ntaxa,
+       nsites,
+       npatterns,
+       npartitions,
+       taxa_names,
+       empirical_frequencies,
+       subset_sites,
+       dna_to_codon_alignment,
+       reorder_taxa,
+       parse_fasta,
+       read_fasta,
+       write_fasta,
+       parse_phylip,
+       read_phylip,
+       write_phylip,
+       parse_nexus_alignment,
+       read_nexus_alignment,
+       write_nexus_alignment,
+
+       AbstractPhyloTree,
+       UnrootedTree,
+       TimeTree,
+       ntips,
+       ninternal,
+       ntotal_nodes,
+       root_node,
+       is_tip,
+       is_root,
+       tip_labels,
+       tree_length,
+       edge_matrix,
+       postorder_nodes,
+       postorder_internal_nodes,
+       preorder_nodes,
+       node_times,
+       root_height,
+       sync_branch_lengths!,
+       is_valid_timetree,
+       mark_dirty_to_root!,
+       mark_all_dirty!,
+       clear_dirty!,
+       copy_into!,
+       sibling,
+       read_newick,
+       write_newick,
+       write_nexus_trees,
+       pairwise_distances,
+       neighbor_joining,
+       upgma,
+       bipartitions,
+       rf_distance,
+
+# Phase 2: Substitution Models, RHAS, Molecular Clocks, Tree Priors
+       AbstractSubstitutionModel,
+       ReversibleEigenCache,
+       build_reversible_cache,
+       eigen_cache,
+       accumulate_frechet_adjoint!,
+       finalize_frechet_adjoint!,
+       alphabet,
+       frequencies,
+       rate_matrix,
+       transition_matrix!,
+       transition_matrix,
+       transition_derivative!,
+       transition_derivative,
+       transition_and_derivative!,
+       JC69,
+       K80,
+       F81,
+       HKY85,
+       TN93,
+       GTR,
+       MG94,
+       GY94,
+       EmpiricalCodonModel,
+       ECM_default,
+       f3x4_codon_frequencies,
+       EmpiricalAAModel,
+       LG,
+       WAG,
+       JTT,
+       Dayhoff,
+       PoissonAA,
+       GTR_AA,
+       MixtureSubstitutionModel,
+       ncomponents,
+
+       AbstractRateModel,
+       UniformRates,
+       DiscreteGamma,
+       InvariantSites,
+       GammaInvariant,
+       FreeRate,
+       ncategories,
+       category_rates,
+       category_weights,
+
+       AbstractClockModel,
+       NoClock,
+       StrictClock,
+       UncorrelatedRelaxedClock,
+       UCLNClock,
+       UCEDClock,
+       LocalClock,
+       branch_rate,
+       branch_substitutions!,
+       branch_substitutions,
+       clock_logprior,
+       effective_branch_rates,
+
+       AbstractTreePrior,
+       AbstractStructuredCoalescentPrior,
+       UniformTreePrior,
+       YulePrior,
+       BirthDeathPrior,
+       BirthDeathSkylinePrior,
+       ConstantCoalescentPrior,
+       SkylineCoalescentPrior,
+       SkygridCoalescentPrior,
+       DemographicTrajectory,
+       constant_trajectory,
+       ndemes,
+       solve_demographic_ode,
+       structured_coalescent_logpdf,
+       demographic_trajectory,
+       IslandStructuredCoalescentPrior,
+       ODEStructuredCoalescentPrior,
+       StructuredCoalescentTrajectoryPrior,
+       SIRStructuredCoalescentPrior,
+       TwoDemeSIRStructuredCoalescentPrior,
+       tree_logpdf,
+       tree_logpdf_and_height_gradient!,
+       supports_ad_params,
+
+# Phase 3: Pruning Likelihood, BEAGLE Backend, O(N) Analytical Gradients & Simulator
+       AbstractLikelihoodCache,
+       AbstractLikelihoodBackend,
+       NativeBackend,
+       BeagleBackend,
+       BeagleTreeLikelihoodCache,
+       beagle_available,
+       beagle_version,
+       beagle_resources,
+       make_likelihood_cache,
+       TreeLikelihoodCache,
+       effective_ncategories,
+       checkpoint_cache!,
+       rollback_cache!,
+       tree_loglikelihood!,
+       tree_loglikelihood,
+       partitioned_loglikelihood,
+       loglikelihood_and_branch_gradient!,
+       loglikelihood_and_height_gradient!,
+       loglikelihood_and_full_adjoint,
+       FullLikelihoodAdjoint,
+       clock_rate_gradient,
+       simulate_alignment,
+
+# Phase 4: RevBayes-Style Graphical Model DSL, Bijectors & Compiler
+       AbstractBijector,
+       IdentityBijector,
+       LogBijector,
+       LogitBijector,
+       PositiveVectorBijector,
+       SimplexBijector,
+       TimeTreeHeightBijector,
+       unconstrained_dim,
+       to_constrained,
+       to_unconstrained!,
+       logabsdetjac,
+       decode_heights!,
+       encode_heights!,
+       pullback_heights!,
+       default_bijector,
+       PhyloCTMC,
+       AbstractDAGNode,
+       ConstantNode,
+       DeterministicNode,
+       StochasticNode,
+       ModelDAG,
+       add_constant!,
+       add_deterministic!,
+       add_stochastic!,
+       mark_node_dirty!,
+       set_value!,
+       evaluate!,
+       evaluate_tree_move!,
+       logprior,
+       loglikelihood,
+       logjoint,
+       checkpoint!,
+       rollback!,
+       tree_nodes,
+       continuous_nodes,
+       observed_nodes,
+       ContinuousBlockLogDensity,
+       compile_continuous_block,
+       pack_unconstrained,
+       unpack_unconstrained!,
+       @phylomodel,
+
+# Phase 5: ML, MAP, Phylogenetic MCMC Operators, HMC/NUTS Hybrid & Diagnostics
+       AbstractPhyloOperator,
+       OperatorStats,
+       acceptance_rate,
+       operator_weight,
+       operator_name,
+       step_operator!,
+       NodeHeightOperator,
+       RootHeightScaleOperator,
+       TreeScaleOperator,
+       UpDownOperator,
+       NarrowExchangeOperator,
+       WideExchangeOperator,
+       SubtreeSlideOperator,
+       UnrootedNNIOperator,
+       BranchLengthScaleOperator,
+       UnrootedTreeScaleOperator,
+       ScaleOperator,
+       SlideOperator,
+       SimplexDirichletOperator,
+       NUTSOperator,
+       PhyloFitResult,
+       fit_ml,
+       fit_map,
+       PhyloPosterior,
+       nsamples,
+       PhyloMCMCSampler,
+       default_operators,
+       sample_mcmc,
+       hpd_interval,
+       summarize_posterior,
+       clade_credibilities,
+       mcc_tree,
+       write_beast_log,
+       write_beast_trees,
+
+# Phase 6: Weakdep Package Extension Hooks (Phylodynamics.jl, BioSequences.jl, KernelAbstractions.jl)
+       to_phylodynamics_tree,
+       to_dated_tree,
+       from_phylodynamics_tree,
+       to_demographic_trajectory,
+       StructuredCoalescentPrior,
+       gpu_contract_child!
+
+"""Convert a `TimeTree` to `Phylodynamics.PhyloTree` (requires `using Phylodynamics`)."""
+function to_phylodynamics_tree end
+
+"""Convert a `TimeTree` to `Phylodynamics.DatedTree` (requires `using Phylodynamics`)."""
+function to_dated_tree end
+
+"""Convert a `Phylodynamics.PhyloTree` to `PhyloInference.TimeTree` (requires `using Phylodynamics`)."""
+function from_phylodynamics_tree end
+
+"""Convert a `Phylodynamics.TFGY` to a smooth `PhyloInference.DemographicTrajectory` (requires `using Phylodynamics`)."""
+function to_demographic_trajectory end
+
+"""Structured coalescent tree prior wrapping `Phylodynamics.colik` (requires `using Phylodynamics`)."""
+function StructuredCoalescentPrior end
+
+"""GPU/accelerator pruning contraction kernel (requires `using KernelAbstractions`)."""
+function gpu_contract_child! end
+
+include("alphabets/alphabets.jl")
+include("alignments/alignments.jl")
+include("alignments/io.jl")
+include("trees/trees.jl")
+include("trees/newick.jl")
+include("trees/builders.jl")
+
+include("models/substitution/reversible.jl")
+include("models/substitution/nucleotide.jl")
+include("models/substitution/codon.jl")
+include("models/substitution/aminoacid.jl")
+include("models/substitution/mixture.jl")
+include("models/rhas/rhas.jl")
+include("models/clocks/clocks.jl")
+include("models/treepriors/treepriors.jl")
+include("models/treepriors/structured_coalescent.jl")
+
+include("likelihood/pruning.jl")
+include("likelihood/beagle.jl")
+include("likelihood/gradients.jl")
+include("likelihood/simulator.jl")
+
+include("dag/bijectors.jl")
+include("dag/dag.jl")
+include("dag/dsl.jl")
+
+include("inference/operators.jl")
+include("inference/hmc.jl")
+include("inference/ml_map.jl")
+include("inference/mcmc.jl")
+include("inference/diagnostics.jl")
+
+end # module PhyloInference

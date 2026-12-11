@@ -1,0 +1,340 @@
+# ==============================================================================
+# src/inference/mcmc.jl
+# Hybrid Bayesian MCMC + HMC/NUTS engine implementing `AbstractMCMC.jl`.
+# Combines BEAST/RevBayes phylogenetic tree topology moves with optional
+# NUTS / HMC continuous+height/branch block updates and automatic operator
+# schedule construction from `ModelDAG`.
+# ==============================================================================
+
+"""
+    PhyloPosterior
+
+Posterior MCMC sample container storing parameter traces, tree traces,
+log-density traces, and operator acceptance statistics.
+"""
+struct PhyloPosterior
+    iterations::Vector{Int}
+    logprior::Vector{Float64}
+    loglikelihood::Vector{Float64}
+    logjoint::Vector{Float64}
+    params::Dict{Symbol, Vector{Any}}
+    trees::Dict{Symbol, Vector{AbstractPhyloTree}}
+    operator_stats::Vector{Tuple{String, OperatorStats}}
+end
+
+Distributions.nsamples(p::PhyloPosterior) = length(p.iterations)
+
+function Base.show(io::IO, p::PhyloPosterior)
+    print(io, "PhyloPosterior($(nsamples(p)) samples, params=$(collect(keys(p.params))), trees=$(collect(keys(p.trees))))")
+end
+
+"""
+    PhyloMCMCSampler <: AbstractMCMC.AbstractSampler
+
+Configurable Metropolis-within-Gibbs + HMC/NUTS hybrid sampler for [`ModelDAG`](@ref).
+"""
+struct PhyloMCMCSampler <: AbstractMCMC.AbstractSampler
+    operators::Vector{AbstractPhyloOperator}
+    burnin::Int
+    thin::Int
+end
+
+"""
+    default_operators(dag::ModelDAG; continuous_sampler::Symbol = :NUTS,
+                      include_topology::Bool = true,
+                      nuts_max_depth::Int = 5) -> Vector{AbstractPhyloOperator}
+
+Construct a balanced phylogenetic operator schedule directly from `dag`:
+- `continuous_sampler = :NUTS` (default): discrete tree topology operators +
+  `NUTSOperator` over continuous parameters & branch lengths/node heights +
+  `UpDownOperator` (when a clock rate and `TimeTree` are present).
+- `continuous_sampler = :HMC`: fixed-trajectory HMC block + tree topology operators.
+- `continuous_sampler = :MH`: pure Metropolis-within-Gibbs (BEAST-style tree,
+  height, scale, slide, and Dirichlet simplex operators).
+"""
+function default_operators(
+    dag::ModelDAG;
+    continuous_sampler::Symbol = :NUTS,
+    include_topology::Bool = true,
+    nuts_max_depth::Int = 5
+)
+    evaluate!(dag; force_full=true)
+    ops = AbstractPhyloOperator[]
+    t_names = tree_nodes(dag)
+    c_names = continuous_nodes(dag)
+
+    # 1. Tree topology (and height/branch for MH) operators
+    for tn in t_names
+        tr = dag[tn]
+        if tr isa TimeTree
+            nt = ntips(tr)
+            if include_topology && nt >= 3
+                push!(ops, NarrowExchangeOperator(tn; weight=max(12.0, 0.25 * nt)))
+                push!(ops, WideExchangeOperator(tn; weight=3.0))
+                push!(ops, SubtreeSlideOperator(tn; sigma=max(0.15 * root_height(tr), 0.05), weight=max(12.0, 0.25 * nt)))
+            end
+            if continuous_sampler == :MH
+                push!(ops, NodeHeightOperator(tn; weight=max(12.0, 0.5 * nt)))
+                push!(ops, RootHeightScaleOperator(tn; delta=0.25, weight=3.0))
+                push!(ops, TreeScaleOperator(tn; delta=0.12, weight=3.0))
+            else
+                # Keep lightweight TreeScale alongside NUTS for fast global scaling
+                push!(ops, TreeScaleOperator(tn; delta=0.10, weight=3.0))
+            end
+        elseif tr isa UnrootedTree
+            if include_topology && ntips(tr) >= 4
+                push!(ops, UnrootedNNIOperator(tn; weight=15.0))
+            end
+            if continuous_sampler == :MH
+                push!(ops, BranchLengthScaleOperator(tn; delta=0.30, weight=15.0))
+                push!(ops, UnrootedTreeScaleOperator(tn; delta=0.12, weight=5.0))
+            else
+                push!(ops, UnrootedTreeScaleOperator(tn; delta=0.10, weight=3.0))
+            end
+        end
+    end
+
+    # 2. Continuous parameters & HMC/NUTS block
+    if continuous_sampler == :NUTS || continuous_sampler == :HMC
+        if !isempty(c_names) || !isempty(t_names)
+            push!(ops, NUTSOperator(
+                include_continuous = true,
+                include_trees = true,
+                use_nuts = (continuous_sampler == :NUTS),
+                max_depth = nuts_max_depth,
+                n_leapfrog = 4,
+                step_size = 0.05,
+                weight = 15.0
+            ))
+        end
+        for tn in t_names
+            if dag[tn] isa TimeTree
+                for cn in c_names
+                    for dname in dag.descendants[cn]
+                        if dag[dname] isa StrictClock
+                            push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=6.0))
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    elseif continuous_sampler == :NUTS_TREE
+        # BEAST X-style hybrid: NUTS specifically on O(N) tree heights / branch lengths
+        # (zero substitution-matrix re-diagonalization during leapfrog!) paired with
+        # fast burn-in auto-tuned MH operators on low-dimensional substitution/clock/prior params!
+        if !isempty(t_names)
+            push!(ops, NUTSOperator(
+                include_continuous = false,
+                include_trees = true,
+                use_nuts = true,
+                max_depth = nuts_max_depth,
+                step_size = 0.08,
+                weight = 3.0
+            ))
+        end
+        for cn in c_names
+            nd = dag.nodes[cn]::StochasticNode
+            dist = nd.last_dist
+            if dist isa Dirichlet
+                push!(ops, SimplexDirichletOperator(cn; concentration=60.0, weight=12.0))
+            elseif dist isa UnivariateDistribution
+                lo = minimum(dist)
+                if lo == 0.0 && isinf(maximum(dist))
+                    push!(ops, ScaleOperator(cn; delta=0.30, weight=12.0))
+                else
+                    push!(ops, SlideOperator(cn; width=0.15, weight=12.0))
+                end
+            end
+        end
+        for tn in t_names
+            if dag[tn] isa TimeTree
+                for cn in c_names
+                    for dname in dag.descendants[cn]
+                        if dag[dname] isa StrictClock
+                            push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=14.0))
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    elseif continuous_sampler == :MH
+        # Scale scalar MH weights down slightly on large trees so local O(log N)
+        # tree moves dominate runtime just like BEAST (80-85% local moves!)
+        max_nt = isempty(t_names) ? 4 : maximum(ntips(dag[tn]) for tn in t_names)
+        scalar_w = max_nt >= 16 ? 2.5 : 5.0
+        for cn in c_names
+            nd = dag.nodes[cn]::StochasticNode
+            dist = nd.last_dist
+            if dist isa Dirichlet
+                push!(ops, SimplexDirichletOperator(cn; concentration=60.0, weight=scalar_w))
+            elseif dist isa UnivariateDistribution
+                lo = minimum(dist)
+                if lo == 0.0 && isinf(maximum(dist))
+                    push!(ops, ScaleOperator(cn; delta=0.30, weight=scalar_w))
+                else
+                    push!(ops, SlideOperator(cn; width=0.15, weight=scalar_w))
+                end
+            end
+        end
+        # Add UpDownOperator for TimeTree + StrictClock rate pairs
+        for tn in t_names
+            if dag[tn] isa TimeTree
+                for cn in c_names
+                    for dname in dag.descendants[cn]
+                        if dag[dname] isa StrictClock
+                            push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=5.0))
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    else
+        error("continuous_sampler must be :NUTS, :NUTS_TREE, :HMC, or :MH, got :$continuous_sampler")
+    end
+
+    return ops
+end
+
+# AbstractMCMC.jl step interface
+struct _DAGModelWrapper <: AbstractMCMC.AbstractModel
+    dag::ModelDAG
+end
+
+mutable struct _MCMCState
+    dag::ModelDAG
+    iter::Int
+    cum_weights::Vector{Float64}
+    last_prop::Vector{Int}
+    last_acc::Vector{Int}
+end
+
+function AbstractMCMC.step(
+    rng::AbstractRNG,
+    model::_DAGModelWrapper,
+    sampler::PhyloMCMCSampler;
+    kwargs...
+)
+    dag = deepcopy(model.dag)
+    evaluate!(dag; force_full=true)
+    w = [operator_weight(op) for op in sampler.operators]
+    cw = cumsum(w) ./ sum(w)
+    cw[end] = 1.0
+    nops = length(sampler.operators)
+    state = _MCMCState(dag, 0, cw, zeros(Int, nops), zeros(Int, nops))
+    return _snapshot_state(dag, 0), state
+end
+
+function AbstractMCMC.step(
+    rng::AbstractRNG,
+    ::_DAGModelWrapper,
+    sampler::PhyloMCMCSampler,
+    state::_MCMCState;
+    kwargs...
+)
+    state.iter += 1
+    # Periodic burn-in auto-tuning for MH operators (every 100 steps during burnin)
+    if state.iter <= sampler.burnin && (state.iter % 100 == 0)
+        for (k, op) in enumerate(sampler.operators)
+            dp = op.stats.proposed - state.last_prop[k]
+            da = op.stats.accepted - state.last_acc[k]
+            if dp >= 10
+                tune_operator!(op, da / dp)
+                state.last_prop[k] = op.stats.proposed
+                state.last_acc[k] = op.stats.accepted
+            end
+        end
+    end
+    # Freeze NUTS adaptation after burnin
+    if state.iter == sampler.burnin + 1
+        for op in sampler.operators
+            if op isa NUTSOperator
+                op.adapt = false
+            end
+        end
+    end
+
+    # Select operator proportional to weight
+    u = rand(rng)
+    idx = searchsortedfirst(state.cum_weights, u)
+    idx = min(idx, length(sampler.operators))
+    step_operator!(sampler.operators[idx], state.dag, rng)
+
+    return _snapshot_state(state.dag, state.iter), state
+end
+
+function _snapshot_state(dag::ModelDAG, iter::Int)
+    return (
+        iter = iter,
+        lp = logprior(dag),
+        ll = loglikelihood(dag),
+        lj = logjoint(dag),
+        params = Dict{Symbol, Any}(cn => deepcopy(dag[cn]) for cn in continuous_nodes(dag)),
+        trees = Dict{Symbol, AbstractPhyloTree}(tn => copy(dag[tn]) for tn in tree_nodes(dag))
+    )
+end
+
+"""
+    sample_mcmc(dag::ModelDAG;
+                n_iter::Int = 2000,
+                burnin::Int = 500,
+                thin::Int = 5,
+                continuous_sampler::Symbol = :NUTS,
+                include_topology::Bool = true,
+                operators = nothing,
+                nuts_max_depth::Int = 5,
+                rng::AbstractRNG = Random.default_rng()) -> PhyloPosterior
+
+Run full Bayesian phylogenetic inference on a [`ModelDAG`](@ref) via our
+hybrid MCMC + HMC/NUTS engine (built on `AbstractMCMC.jl`).
+"""
+function sample_mcmc(
+    dag::ModelDAG;
+    n_iter::Int = 2000,
+    burnin::Int = 500,
+    thin::Int = 5,
+    continuous_sampler::Symbol = :NUTS,
+    include_topology::Bool = true,
+    operators::Union{Nothing, AbstractVector{<:AbstractPhyloOperator}} = nothing,
+    nuts_max_depth::Int = 5,
+    rng::AbstractRNG = Random.default_rng()
+)
+    ops = operators === nothing ?
+        default_operators(dag; continuous_sampler=continuous_sampler, include_topology=include_topology, nuts_max_depth=nuts_max_depth) :
+        AbstractPhyloOperator[op for op in operators]
+    isempty(ops) && error("No MCMC operators available for ModelDAG")
+
+    sampler = PhyloMCMCSampler(ops, burnin, thin)
+    model = _DAGModelWrapper(dag)
+    _, state = AbstractMCMC.step(rng, model, sampler)
+
+    iters = Int[]
+    lp_tr = Float64[]
+    ll_tr = Float64[]
+    lj_tr = Float64[]
+    c_names = continuous_nodes(dag)
+    t_names = tree_nodes(dag)
+    p_traces = Dict{Symbol, Vector{Any}}(cn => Any[] for cn in c_names)
+    t_traces = Dict{Symbol, Vector{AbstractPhyloTree}}(tn => AbstractPhyloTree[] for tn in t_names)
+
+    for step_i in 1:n_iter
+        snap, state = AbstractMCMC.step(rng, model, sampler, state)
+        if step_i > burnin && ((step_i - burnin) % thin == 0)
+            push!(iters, step_i)
+            push!(lp_tr, snap.lp)
+            push!(ll_tr, snap.ll)
+            push!(lj_tr, snap.lj)
+            for cn in c_names
+                push!(p_traces[cn], snap.params[cn])
+            end
+            for tn in t_names
+                push!(t_traces[tn], snap.trees[tn])
+            end
+        end
+    end
+
+    op_stats = [(operator_name(op), op.stats) for op in ops]
+    return PhyloPosterior(iters, lp_tr, ll_tr, lj_tr, p_traces, t_traces, op_stats)
+end
