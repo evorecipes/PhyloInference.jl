@@ -19,4 +19,5 @@ using PhyloInference
     include("test_site_repeats.jl")
     include("test_directional_local.jl")
     include("test_sparse_init.jl")
+    include("test_lorentz_spr.jl")
 end

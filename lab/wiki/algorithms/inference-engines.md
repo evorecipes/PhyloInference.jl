@@ -32,6 +32,7 @@ Implements `AbstractMCMC.AbstractSampler` (`PhyloMCMCSampler`), combining discre
   - `UpDownOperator` (simultaneous height/clock scaling, $\log q_{\text{HR}} = (n_{\text{internal}} - 1) \cdot u$)
   - `NarrowExchangeOperator` & `WideExchangeOperator` (exact involutions, $\log q_{\text{HR}} = 0$)
   - `SubtreeSlideOperator`[^hohna-2008] ($\log q_{\text{HR}} = \pm n_{\text{crossed}} \log 2$)
+  - `LorentzSPROperator` (opt-in exact-Hastings-ratio non-local SPR & root-extension move guided by fixed Hyperbolic MDS tip embeddings on $\mathbb{H}^d_K$ and $O(N \cdot d)$ deterministic Lorentz Einstein clade midpoints; see [Lorentz Hyperboloid Ablation](../benchmarks/lorentz-hyperboloid-ablation.md))
 - **UnrootedTree operators**: `UnrootedNNIOperator`, `BranchLengthScaleOperator`, `UnrootedTreeScaleOperator`.
 - **Continuous & Simplex operators**: `ScaleOperator`, `SlideOperator`, `SimplexDirichletOperator`.
 - **Adaptive `NUTSOperator`**: Multinomial No-U-Turn Sampler[^hoffman-gelman-2014] with Nesterov dual-averaging step-size adaptation operating jointly over all continuous parameters and `TimeTree` internal heights (via `TimeTreeHeightBijector`) or `UnrootedTree` branch lengths.

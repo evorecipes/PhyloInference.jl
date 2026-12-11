@@ -59,7 +59,11 @@ function default_operators(
     nuts_max_depth::Int = 5,
     proposal_kernel::Symbol = :bactrian,
     locally_balanced::Bool = false,
-    lb_surrogate::Symbol = :exact_local
+    lb_surrogate::Symbol = :exact_local,
+    lorentz_spr::Bool = false,
+    lorentz_beta::Float64 = 2.5,
+    lorentz_dim::Int = 4,
+    lorentz_weight::Union{Nothing, Float64} = nothing
 )
     evaluate!(dag; force_full=true)
     use_bactrian = (proposal_kernel == :bactrian)
@@ -113,6 +117,30 @@ function default_operators(
                     push!(ops, BactrianSubtreeSlideOperator(tn; sigma=max(0.15 * root_height(tr), 0.05), weight=max(12.0, 0.25 * nt)))
                 else
                     push!(ops, SubtreeSlideOperator(tn; sigma=max(0.15 * root_height(tr), 0.05), weight=max(12.0, 0.25 * nt)))
+                end
+                if lorentz_spr && nt >= 4
+                    lw = something(lorentz_weight, max(10.0, 0.15 * nt))
+                    aln_found = nothing
+                    for dname in dag.descendants[tn]
+                        dnd = dag.nodes[dname]
+                        if dnd isa StochasticNode && dnd.clamped
+                            val = dnd.value
+                            if val isa SiteAlignment
+                                aln_found = val
+                                break
+                            elseif val isa PartitionedAlignment && npartitions(val) >= 1
+                                aln_found = val.partitions[1]
+                                break
+                            end
+                        end
+                    end
+                    if aln_found !== nothing
+                        push!(ops, LorentzSPROperator(tn, aln_found, tr; dim=lorentz_dim, beta=lorentz_beta, weight=lw))
+                    elseif lorentz_beta == 0.0
+                        Z_dummy = zeros(Float64, lorentz_dim + 1, nt)
+                        Z_dummy[1, :] .= 1.0
+                        push!(ops, LorentzSPROperator(tn, Z_dummy; beta=0.0, weight=lw))
+                    end
                 end
             end
             if continuous_sampler == :MH

@@ -107,6 +107,25 @@ export AbstractAlphabet,
        adaptive_placement_tree,
        landmark_spectral_tree,
        date_unrooted_tree,
+       lorentz_dot,
+       lorentz_lift,
+       lorentz_lift!,
+       lorentz_origin,
+       lorentz_project!,
+       lorentz_dist,
+       lorentz_dist_exact,
+       lorentz_exp_map,
+       lorentz_log_map,
+       lorentz_parallel_transport,
+       lorentz_einstein_midpoint!,
+       lorentz_wrapped_normal_sample,
+       lorentz_wrapped_normal_logpdf,
+       hyperbolic_mds,
+       embed_tree_lorentz,
+       lorentz_distance_matrix,
+       decode_lorentz_tree,
+       decode_lorentz_timetree,
+       LorentzSPROperator,
        bipartitions,
        rf_distance,
 
@@ -369,6 +388,7 @@ include("trees/trees.jl")
 include("trees/newick.jl")
 include("trees/builders.jl")
 include("trees/sparse_init.jl")
+include("trees/hyperbolic.jl")
 
 include("models/substitution/reversible.jl")
 include("models/substitution/nucleotide.jl")
@@ -395,6 +415,7 @@ include("likelihood/directional_local.jl")
 include("inference/operators.jl")
 include("inference/bactrian_operators.jl")
 include("inference/locally_balanced.jl")
+include("inference/lorentz_spr.jl")
 include("inference/hmc.jl")
 include("inference/ml_map.jl")
 include("inference/mcmc.jl")
