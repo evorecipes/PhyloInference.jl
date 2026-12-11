@@ -99,5 +99,18 @@ using PhyloInference
             max_drift = max(max_drift, abs(ll_rep - ll_exact))
         end
         @test max_drift < 1e-10
+
+        # Verify sample_nrpt integrates cleanly with ExactRepeatBackend (disabling nested threading)
+        res = sample_nrpt(dag; n_chains=2, n_rounds=8, n_local=10, burnin_rounds=2,
+                          beta_min=0.3, parallel=true, rng=MersenneTwister(1103))
+        @test length(res.posterior.trees[:tree]) >= 6
+        @test all(isfinite, res.posterior.loglikelihood)
+        # Verify final cold-chain tree log-likelihood matches exact native computation
+        last_tr = res.posterior.trees[:tree][end]
+        last_Q = HKY85(res.posterior.params[:kappa][end], [0.3, 0.2, 0.2, 0.3])
+        last_rhas = DiscreteGamma(res.posterior.params[:alpha][end], 4)
+        last_clk = StrictClock(res.posterior.params[:rate][end])
+        @test isapprox(res.posterior.loglikelihood[end],
+                       tree_loglikelihood(aln, last_tr, last_Q, last_rhas, last_clk); atol=1e-9)
     end
 end
