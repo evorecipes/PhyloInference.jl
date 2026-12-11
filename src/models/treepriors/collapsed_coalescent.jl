@@ -43,7 +43,10 @@ function coalescent_intensity(heights::AbstractVector{S}, tree::TimeTree) where 
     end
     return A
 end
-coalescent_intensity(tree::TimeTree) = coalescent_intensity(tree.node_heights, tree)
+function coalescent_intensity(tree::TimeTree)::Float64
+    is_valid_timetree(tree) || return NaN
+    return _coalescent_intensity_fast(tree)
+end
 
 """
     CollapsedConstantCoalescentPrior(alpha::Real, beta::Real)
@@ -77,6 +80,16 @@ function tree_logpdf(p::CollapsedConstantCoalescentPrior{T}, heights::AbstractVe
     a = R(p.alpha)
     b = R(p.beta)
     return a * log(b) + loggamma(a + m) - loggamma(a) - (a + m) * log(b + R(A))
+end
+
+function tree_logpdf(p::CollapsedConstantCoalescentPrior{Float64}, tree::TimeTree)::Float64
+    is_valid_timetree(tree) || return -Inf
+    A = _coalescent_intensity_fast(tree)
+    isnan(A) && return -Inf
+    m = ntips(tree) - 1
+    a = p.alpha
+    b = p.beta
+    return a * log(b) + loggamma(a + m) - loggamma(a) - (a + m) * log(b + A)
 end
 
 function tree_logpdf(p::CollapsedConstantCoalescentPrior, tree::TimeTree)

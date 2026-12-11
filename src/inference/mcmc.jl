@@ -308,17 +308,16 @@ function AbstractMCMC.step(
     return _snapshot_state(dag, 0), state
 end
 
-function AbstractMCMC.step(
+@inline function _mcmc_advance!(
     rng::AbstractRNG,
-    ::_DAGModelWrapper,
     sampler::PhyloMCMCSampler,
-    state::_MCMCState;
-    kwargs...
+    state::_MCMCState
 )
     state.iter += 1
     # Periodic burn-in auto-tuning for MH operators (every 100 steps during burnin)
     if state.iter <= sampler.burnin && (state.iter % 100 == 0)
-        for (k, op) in enumerate(sampler.operators)
+        @inbounds for k in eachindex(sampler.operators)
+            op = sampler.operators[k]
             dp = op.stats.proposed - state.last_prop[k]
             da = op.stats.accepted - state.last_acc[k]
             if dp >= 10
@@ -342,7 +341,17 @@ function AbstractMCMC.step(
     idx = searchsortedfirst(state.cum_weights, u)
     idx = min(idx, length(sampler.operators))
     step_operator!(sampler.operators[idx], state.dag, rng)
+    return state
+end
 
+function AbstractMCMC.step(
+    rng::AbstractRNG,
+    ::_DAGModelWrapper,
+    sampler::PhyloMCMCSampler,
+    state::_MCMCState;
+    kwargs...
+)
+    _mcmc_advance!(rng, sampler, state)
     return _snapshot_state(state.dag, state.iter), state
 end
 
@@ -400,18 +409,19 @@ function sample_mcmc(
     p_traces = Dict{Symbol, Vector{Any}}(cn => Any[] for cn in c_names)
     t_traces = Dict{Symbol, Vector{AbstractPhyloTree}}(tn => AbstractPhyloTree[] for tn in t_names)
 
+    st_dag = state.dag
     for step_i in 1:n_iter
-        snap, state = AbstractMCMC.step(rng, model, sampler, state)
+        _mcmc_advance!(rng, sampler, state)
         if step_i > burnin && ((step_i - burnin) % thin == 0)
             push!(iters, step_i)
-            push!(lp_tr, snap.lp)
-            push!(ll_tr, snap.ll)
-            push!(lj_tr, snap.lj)
+            push!(lp_tr, logprior(st_dag))
+            push!(ll_tr, loglikelihood(st_dag))
+            push!(lj_tr, logjoint(st_dag))
             for cn in c_names
-                push!(p_traces[cn], snap.params[cn])
+                push!(p_traces[cn], deepcopy(st_dag[cn]))
             end
             for tn in t_names
-                push!(t_traces[tn], snap.trees[tn])
+                push!(t_traces[tn], copy(st_dag[tn]))
             end
         end
     end

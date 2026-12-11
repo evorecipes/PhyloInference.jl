@@ -321,6 +321,70 @@ end
 
 @inline function _compute_branch_P_single!(
     P_buf::Array{Float64, 3},
+    sub_model::TN93,
+    rates::Vector{Float64},
+    s_v::Float64,
+    nc::Int
+)
+    pi = sub_model.pi
+    pi1 = pi[1]; pi2 = pi[2]; pi3 = pi[3]; pi4 = pi[4]
+    piR = sub_model.pi_R
+    piY = sub_model.pi_Y
+    inv_piR = 1.0 / piR
+    inv_piY = 1.0 / piY
+    piY_piR = piY * inv_piR
+    piR_piY = piR * inv_piY
+    pi1_R = pi1 * inv_piR; pi3_R = pi3 * inv_piR
+    pi2_Y = pi2 * inv_piY; pi4_Y = pi4 * inv_piY
+    b = sub_model.beta
+    l_tv = -b
+    l_R  = -b * (sub_model.kappa1 * piR + piY)
+    l_Y  = -b * (piR + sub_model.kappa2 * piY)
+    @inbounds for c in 1:nc
+        tf = max(rates[c] * s_v, 0.0)
+        e_tv = exp(l_tv * tf)
+        e_R  = exp(l_R * tf)
+        e_Y  = exp(l_Y * tf)
+        c_R  = 1.0 + piY_piR * e_tv
+        c_Y  = 1.0 + piR_piY * e_tv
+        c_tv = 1.0 - e_tv
+        p1_tv = pi1 * c_tv; p2_tv = pi2 * c_tv; p3_tv = pi3 * c_tv; p4_tv = pi4 * c_tv
+        p1_R  = pi1 * c_R;  p3_R  = pi3 * c_R
+        p2_Y  = pi2 * c_Y;  p4_Y  = pi4 * c_Y
+        t3_R  = pi3_R * e_R; t1_R = pi1_R * e_R
+        t4_Y  = pi4_Y * e_Y; t2_Y = pi2_Y * e_Y
+        P_buf[1, 1, c] = p1_R + t3_R
+        P_buf[1, 2, c] = p2_tv
+        P_buf[1, 3, c] = p3_R - t3_R
+        P_buf[1, 4, c] = p4_tv
+        P_buf[2, 1, c] = p1_tv
+        P_buf[2, 2, c] = p2_Y + t4_Y
+        P_buf[2, 3, c] = p3_tv
+        P_buf[2, 4, c] = p4_Y - t4_Y
+        P_buf[3, 1, c] = p1_R - t1_R
+        P_buf[3, 2, c] = p2_tv
+        P_buf[3, 3, c] = p3_R + t1_R
+        P_buf[3, 4, c] = p4_tv
+        P_buf[4, 1, c] = p1_tv
+        P_buf[4, 2, c] = p2_Y - t2_Y
+        P_buf[4, 3, c] = p3_tv
+        P_buf[4, 4, c] = p4_Y + t2_Y
+    end
+    return P_buf
+end
+
+@inline function _compute_branch_P_single!(
+    P_buf::Array{Float64, 3},
+    sub_model::HKY85,
+    rates::Vector{Float64},
+    s_v::Float64,
+    nc::Int
+)
+    return _compute_branch_P_single!(P_buf, sub_model.tn, rates, s_v, nc)
+end
+
+@inline function _compute_branch_P_single!(
+    P_buf::Array{Float64, 3},
     sub_model::M,
     rates::Vector{Float64},
     s_v::Float64,

@@ -77,6 +77,7 @@ mutable struct StochasticNode <: AbstractDAGNode
     dirty::Bool
     cache::Union{Nothing, AbstractLikelihoodCache}
     last_dist::Any
+    saved_last_dist::Any
 end
 
 # Never share a raw BEAGLE C instance handle across deepcopy(dag) (e.g. inside sample_mcmc):
@@ -86,6 +87,7 @@ function Base.deepcopy_internal(nd::StochasticNode, stackdict::IdDict)
         return stackdict[nd]
     end
     new_cache = nd.cache isa BeagleTreeLikelihoodCache ? nothing : Base.deepcopy_internal(nd.cache, stackdict)
+    cp_dist = Base.deepcopy_internal(nd.last_dist, stackdict)
     cp = StochasticNode(
         nd.name,
         nd.dist_fn,
@@ -99,7 +101,8 @@ function Base.deepcopy_internal(nd::StochasticNode, stackdict::IdDict)
         nd.saved_logp,
         nd.dirty || (nd.cache isa BeagleTreeLikelihoodCache),
         new_cache,
-        Base.deepcopy_internal(nd.last_dist, stackdict)
+        cp_dist,
+        cp_dist
     )
     stackdict[nd] = cp
     return cp
@@ -125,9 +128,26 @@ mutable struct ModelDAG
     descendants::Dict{Symbol, Vector{Symbol}}
     dirty_log::Vector{Symbol} # nodes touched since last checkpoint
     likelihood_beta::Float64  # inverse temperature β ∈ [0, 1] (1.0 = exact posterior)
+    # Cached concrete node references (eliminates Dict lookups on MCMC hot path)
+    ordered_nodes::Vector{AbstractDAGNode}
+    prior_nodes::Vector{StochasticNode}
+    clamped_nodes::Vector{StochasticNode}
+    descendant_nodes::Dict{Symbol, Vector{AbstractDAGNode}}
+    has_det_desc::Dict{Symbol, Bool}
 end
 
-ModelDAG() = ModelDAG(Dict{Symbol, AbstractDAGNode}(), Symbol[], Dict{Symbol, Vector{Symbol}}(), Symbol[], 1.0)
+ModelDAG() = ModelDAG(
+    Dict{Symbol, AbstractDAGNode}(),
+    Symbol[],
+    Dict{Symbol, Vector{Symbol}}(),
+    Symbol[],
+    1.0,
+    AbstractDAGNode[],
+    StochasticNode[],
+    StochasticNode[],
+    Dict{Symbol, Vector{AbstractDAGNode}}(),
+    Dict{Symbol, Bool}()
+)
 
 Base.getindex(dag::ModelDAG, name::Symbol) = dag.nodes[name].value
 Base.haskey(dag::ModelDAG, name::Symbol) = haskey(dag.nodes, name)
@@ -180,7 +200,7 @@ function add_stochastic!(
         error("Stochastic node :$name with distribution $(typeof(dist)) requires an `init` value")
     end
     saved = val isa AbstractPhyloTree ? copy(val) : deepcopy(val)
-    node = StochasticNode(name, dist_fn, copy(parents), Symbol[], val, saved, false, fixed, 0.0, 0.0, true, nothing, dist)
+    node = StochasticNode(name, dist_fn, copy(parents), Symbol[], val, saved, false, fixed, 0.0, 0.0, true, nothing, dist, dist)
     dag.nodes[name] = node
     push!(dag.order, name)
     _register_children!(dag, name, parents)
@@ -202,6 +222,31 @@ function _default_init(d::Distribution)
     else
         return rand(d)
     end
+end
+
+function _rebuild_cached_lists!(dag::ModelDAG)
+    empty!(dag.ordered_nodes)
+    empty!(dag.prior_nodes)
+    empty!(dag.clamped_nodes)
+    for name in dag.order
+        nd = dag.nodes[name]
+        push!(dag.ordered_nodes, nd)
+        if nd isa StochasticNode
+            if nd.clamped
+                push!(dag.clamped_nodes, nd)
+            else
+                push!(dag.prior_nodes, nd)
+            end
+        end
+    end
+    empty!(dag.descendant_nodes)
+    empty!(dag.has_det_desc)
+    for (name, dsyms) in dag.descendants
+        dnds = AbstractDAGNode[dag.nodes[d] for d in dsyms]
+        dag.descendant_nodes[name] = dnds
+        dag.has_det_desc[name] = any(x -> x isa DeterministicNode, dnds)
+    end
+    return dag
 end
 
 function _rebuild_descendants!(dag::ModelDAG)
@@ -229,6 +274,7 @@ function _rebuild_descendants!(dag::ModelDAG)
         sort!(desc; by = s -> order_pos[s])
         dag.descendants[name] = desc
     end
+    _rebuild_cached_lists!(dag)
     return dag
 end
 
@@ -251,6 +297,7 @@ function Base.clamp!(dag::ModelDAG, name::Symbol, data)
     if dist isa PhyloCTMC && data isa SiteAlignment
         node.cache = make_likelihood_cache(dist.backend, data, dist.tree, dist.sub_model, dist.rate_model)
     end
+    _rebuild_cached_lists!(dag)
     evaluate!(dag)
     return dag
 end
@@ -261,8 +308,7 @@ function mark_node_dirty!(dag::ModelDAG, name::Symbol)
     if !(nd isa ConstantNode)
         nd.dirty = true
     end
-    for dname in dag.descendants[name]
-        dnd = dag.nodes[dname]
+    @inbounds for dnd in dag.descendant_nodes[name]
         if !(dnd isa ConstantNode)
             dnd.dirty = true
         end
@@ -345,85 +391,147 @@ function evaluate!(dag::ModelDAG; force_full::Bool = false)
     return dag
 end
 
-"""Fast incremental evaluation when ONLY a tree node changed (preserves dirty-node pruning cache!)."""
+# Concrete function barrier for cached PhyloCTMC tree-move evaluation (0 allocations!)
+@inline function _eval_cached_ctmc!(
+    cache::C,
+    dist::PhyloCTMC{T, S, R, K, B};
+    force_full::Bool = false
+)::Float64 where {C<:AbstractLikelihoodCache, T, S, R, K, B}
+    rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
+    return tree_loglikelihood!(cache, dist.tree, dist.sub_model, rm, dist.clock; force_full = force_full)
+end
+
+"""Fast incremental evaluation when ONLY a tree node mutated in-place (zero allocations, preserves pruning cache!)."""
 function evaluate_tree_move!(dag::ModelDAG, tree_name::Symbol)
-    # Recompute tree prior and descendant PhyloCTMC nodes using incremental dirty-node caching
     tnd = dag.nodes[tree_name]::StochasticNode
-    tnd.logp = _eval_stochastic_logp(tnd, dag; force_full=false)
+    tr = tnd.value
+    # Recompute tree prior without calling dist_fn(dag) when parents didn't change
+    t_dist = tnd.last_dist
+    if t_dist isa AbstractTreePrior
+        tnd.logp = tree_logpdf(t_dist, tr)
+    else
+        tnd.logp = _eval_stochastic_logp(tnd, dag; force_full = false)
+    end
     tnd.dirty = false
-    for dname in dag.descendants[tree_name]
-        dnd = dag.nodes[dname]
+
+    has_det = dag.has_det_desc[tree_name]
+    dnds = dag.descendant_nodes[tree_name]
+    @inbounds for dnd in dnds
         if dnd isa DeterministicNode
             dnd.value = dnd.fn(dag)
             dnd.dirty = false
         elseif dnd isa StochasticNode
-            dnd.logp = _eval_stochastic_logp(dnd, dag; force_full=false)
+            if !has_det && dnd.cache !== nothing && dnd.last_dist isa PhyloCTMC && dnd.last_dist.tree === tr
+                dnd.logp = _eval_cached_ctmc!(dnd.cache, dnd.last_dist; force_full = false)
+            else
+                dnd.logp = _eval_stochastic_logp(dnd, dag; force_full = false)
+            end
             dnd.dirty = false
         end
     end
     return dag
 end
 
+"""Fast check whether a tree-only operator can use O(1) local checkpoint/rollback."""
+@inline function _can_fast_tree_local(dag::ModelDAG, tree_name::Symbol)::Bool
+    return !dag.has_det_desc[tree_name]
+end
+
+"""O(1) local checkpoint for tree-only moves (saves logps + pruning cache slots, skips full-tree copy!)."""
+@inline function _checkpoint_tree_local!(dag::ModelDAG, tree_name::Symbol)
+    tnd = dag.nodes[tree_name]::StochasticNode
+    tnd.saved_logp = tnd.logp
+    dnds = dag.descendant_nodes[tree_name]
+    @inbounds for dnd in dnds
+        if dnd isa StochasticNode
+            dnd.saved_logp = dnd.logp
+            if dnd.cache !== nothing
+                checkpoint_cache!(dnd.cache)
+            end
+        end
+    end
+    return nothing
+end
+
+"""O(1) local rollback for tree-only moves (restores logps + pruning cache slots; caller restores tree edits!)."""
+@inline function _rollback_tree_local!(dag::ModelDAG, tree_name::Symbol)
+    tnd = dag.nodes[tree_name]::StochasticNode
+    tnd.logp = tnd.saved_logp
+    tnd.dirty = false
+    dnds = dag.descendant_nodes[tree_name]
+    @inbounds for dnd in dnds
+        if dnd isa StochasticNode
+            dnd.logp = dnd.saved_logp
+            dnd.dirty = false
+            if dnd.cache !== nothing
+                rollback_cache!(dnd.cache)
+            end
+        end
+    end
+    return nothing
+end
+
+@inline function _any_dirty(dag::ModelDAG)::Bool
+    @inbounds for nd in dag.ordered_nodes
+        if nd isa StochasticNode
+            nd.dirty && return true
+        elseif nd isa DeterministicNode
+            nd.dirty && return true
+        end
+    end
+    return false
+end
+
 """Sum of log-prior densities across all unclamped stochastic nodes."""
 function logprior(dag::ModelDAG)::Float64
-    evaluate!(dag)
+    _any_dirty(dag) && evaluate!(dag)
     lp = 0.0
-    for name in dag.order
-        nd = dag.nodes[name]
-        if nd isa StochasticNode && !nd.clamped
-            lp += nd.logp
-            isfinite(lp) || return -Inf
-        end
+    @inbounds for nd in dag.prior_nodes
+        lp += nd.logp
+        isfinite(lp) || return -Inf
     end
     return lp
 end
 
 """Sum of log-likelihoods across all clamped observed nodes."""
 function Distributions.loglikelihood(dag::ModelDAG)::Float64
-    evaluate!(dag)
+    _any_dirty(dag) && evaluate!(dag)
     ll = 0.0
-    for name in dag.order
-        nd = dag.nodes[name]
-        if nd isa StochasticNode && nd.clamped
-            ll += nd.logp
-            isfinite(ll) || return -Inf
-        end
+    @inbounds for nd in dag.clamped_nodes
+        ll += nd.logp
+        isfinite(ll) || return -Inf
     end
     return ll
 end
 
 """Total tempered log joint density `logprior(dag) + likelihood_beta * loglikelihood(dag)`."""
 function logjoint(dag::ModelDAG)::Float64
-    evaluate!(dag)
+    _any_dirty(dag) && evaluate!(dag)
     lp = 0.0
-    ll = 0.0
-    for name in dag.order
-        nd = dag.nodes[name]
-        if nd isa StochasticNode
-            if nd.clamped
-                ll += nd.logp
-            else
-                lp += nd.logp
-                isfinite(lp) || return -Inf
-            end
-        end
+    @inbounds for nd in dag.prior_nodes
+        lp += nd.logp
+        isfinite(lp) || return -Inf
     end
     beta = dag.likelihood_beta
     if beta == 0.0
         return lp
     end
-    isfinite(ll) || return -Inf
+    ll = 0.0
+    @inbounds for nd in dag.clamped_nodes
+        ll += nd.logp
+        isfinite(ll) || return -Inf
+    end
     return lp + beta * ll
 end
 
 """Save current DAG state (values, logps, trees, and pruning cache slots) for MCMC rollback."""
 function checkpoint!(dag::ModelDAG)
-    for name in dag.order
-        nd = dag.nodes[name]
+    @inbounds for nd in dag.ordered_nodes
         if nd isa DeterministicNode
             nd.saved_value = nd.value
         elseif nd isa StochasticNode
             nd.saved_logp = nd.logp
+            nd.saved_last_dist = nd.last_dist
             if !nd.clamped
                 if nd.value isa AbstractPhyloTree
                     copy_into!(nd.saved_value, nd.value)
@@ -447,13 +555,13 @@ end
 
 """Restore DAG state saved by [`checkpoint!`](@ref) in O(1) for rejected MCMC proposals."""
 function rollback!(dag::ModelDAG)
-    for name in dag.order
-        nd = dag.nodes[name]
+    @inbounds for nd in dag.ordered_nodes
         if nd isa DeterministicNode
             nd.value = nd.saved_value
             nd.dirty = false
         elseif nd isa StochasticNode
             nd.logp = nd.saved_logp
+            nd.last_dist = nd.saved_last_dist
             nd.dirty = false
             if !nd.clamped
                 if nd.value isa AbstractPhyloTree

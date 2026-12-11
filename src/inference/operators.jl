@@ -155,13 +155,45 @@ function step_operator!(op::NodeHeightOperator, dag::ModelDAG, rng::AbstractRNG)
     ntot <= nt + 1 && return false
     u = rand(rng, (nt + 2):ntot)
     p = tr.parent[u]
+    c1 = tr.children[u][1]
+    c2 = tr.children[u][2]
     h_hi = tr.node_heights[p]
-    h_lo = max(tr.node_heights[tr.children[u][1]], tr.node_heights[tr.children[u][2]])
+    h_lo = max(tr.node_heights[c1], tr.node_heights[c2])
     h_hi > h_lo + 1e-12 || return false
 
     lj_old = logjoint(dag)
+    h_old = tr.node_heights[u]
+    h_new = h_lo + rand(rng) * (h_hi - h_lo)
+
+    if _can_fast_tree_local(dag, op.tree_name)
+        _checkpoint_tree_local!(dag, op.tree_name)
+        @inbounds begin
+            tr.node_heights[u] = h_new
+            tr.branch_length[u] = h_hi - h_new
+            tr.branch_length[c1] = h_new - tr.node_heights[c1]
+            tr.branch_length[c2] = h_new - tr.node_heights[c2]
+        end
+        mark_dirty_to_root!(tr, u)
+        evaluate_tree_move!(dag, op.tree_name)
+        lj_new = logjoint(dag)
+        if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old)
+            op.stats.accepted += 1
+            return true
+        else
+            @inbounds begin
+                tr.node_heights[u] = h_old
+                tr.branch_length[u] = h_hi - h_old
+                tr.branch_length[c1] = h_old - tr.node_heights[c1]
+                tr.branch_length[c2] = h_old - tr.node_heights[c2]
+            end
+            clear_dirty!(tr)
+            _rollback_tree_local!(dag, op.tree_name)
+            return false
+        end
+    end
+
     checkpoint!(dag)
-    tr.node_heights[u] = h_lo + rand(rng) * (h_hi - h_lo)
+    tr.node_heights[u] = h_new
     sync_branch_lengths!(tr)
     mark_dirty_to_root!(tr, u)
     mark_node_dirty!(dag, op.tree_name)
@@ -185,14 +217,44 @@ function step_operator!(op::RootHeightScaleOperator, dag::ModelDAG, rng::Abstrac
     op.stats.proposed += 1
     tr = dag[op.tree_name]::TimeTree
     r = root_node(tr)
-    h_lo = max(tr.node_heights[tr.children[r][1]], tr.node_heights[tr.children[r][2]])
-    gap = tr.node_heights[r] - h_lo
+    c1 = tr.children[r][1]
+    c2 = tr.children[r][2]
+    h_lo = max(tr.node_heights[c1], tr.node_heights[c2])
+    h_old = tr.node_heights[r]
+    gap = h_old - h_lo
     gap > 0.0 || return false
 
     lj_old = logjoint(dag)
-    checkpoint!(dag)
     u = (2.0 * rand(rng) - 1.0) * op.delta
-    tr.node_heights[r] = h_lo + gap * exp(u)
+    h_new = h_lo + gap * exp(u)
+
+    if _can_fast_tree_local(dag, op.tree_name)
+        _checkpoint_tree_local!(dag, op.tree_name)
+        @inbounds begin
+            tr.node_heights[r] = h_new
+            tr.branch_length[c1] = h_new - tr.node_heights[c1]
+            tr.branch_length[c2] = h_new - tr.node_heights[c2]
+        end
+        mark_dirty_to_root!(tr, r)
+        evaluate_tree_move!(dag, op.tree_name)
+        lj_new = logjoint(dag)
+        if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + u)
+            op.stats.accepted += 1
+            return true
+        else
+            @inbounds begin
+                tr.node_heights[r] = h_old
+                tr.branch_length[c1] = h_old - tr.node_heights[c1]
+                tr.branch_length[c2] = h_old - tr.node_heights[c2]
+            end
+            clear_dirty!(tr)
+            _rollback_tree_local!(dag, op.tree_name)
+            return false
+        end
+    end
+
+    checkpoint!(dag)
+    tr.node_heights[r] = h_new
     sync_branch_lengths!(tr)
     mark_dirty_to_root!(tr, r)
     mark_node_dirty!(dag, op.tree_name)
@@ -307,6 +369,38 @@ function step_operator!(op::NarrowExchangeOperator, dag::ModelDAG, rng::Abstract
     c = tr.children[p][rand(rng, 1:2)]
 
     lj_old = logjoint(dag)
+
+    if _can_fast_tree_local(dag, op.tree_name)
+        _checkpoint_tree_local!(dag, op.tree_name)
+        _replace_child!(tr.children, p, c, aunt)
+        _replace_child!(tr.children, g, aunt, c)
+        @inbounds begin
+            tr.parent[aunt] = p
+            tr.parent[c] = g
+            tr.branch_length[aunt] = tr.node_heights[p] - tr.node_heights[aunt]
+            tr.branch_length[c] = tr.node_heights[g] - tr.node_heights[c]
+        end
+        mark_dirty_to_root!(tr, p)
+        evaluate_tree_move!(dag, op.tree_name)
+        lj_new = logjoint(dag)
+        if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old)
+            op.stats.accepted += 1
+            return true
+        else
+            _replace_child!(tr.children, p, aunt, c)
+            _replace_child!(tr.children, g, c, aunt)
+            @inbounds begin
+                tr.parent[aunt] = g
+                tr.parent[c] = p
+                tr.branch_length[aunt] = tr.node_heights[g] - tr.node_heights[aunt]
+                tr.branch_length[c] = tr.node_heights[p] - tr.node_heights[c]
+            end
+            clear_dirty!(tr)
+            _rollback_tree_local!(dag, op.tree_name)
+            return false
+        end
+    end
+
     checkpoint!(dag)
 
     # Swap c (child of p) with aunt (child of g)
@@ -340,10 +434,11 @@ function step_operator!(op::WideExchangeOperator, dag::ModelDAG, rng::AbstractRN
     r = root_node(tr)
     ntips(tr) >= 3 || return false
 
-    # Pick two distinct non-root nodes u, v
-    non_root = [i for i in 1:ntot if i != r]
-    u = non_root[rand(rng, 1:length(non_root))]
-    v = non_root[rand(rng, 1:length(non_root))]
+    # Pick two distinct non-root nodes u, v (zero allocation)
+    k1 = rand(rng, 1:(ntot - 1))
+    u = k1 >= r ? k1 + 1 : k1
+    k2 = rand(rng, 1:(ntot - 1))
+    v = k2 >= r ? k2 + 1 : k2
     (u == v) && return false
     pu = tr.parent[u]
     pv = tr.parent[v]

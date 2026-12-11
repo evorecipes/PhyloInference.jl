@@ -258,9 +258,25 @@ end
 
 function copy_into!(dst::TimeTree, src::TimeTree)
     copyto!(dst.parent, src.parent)
-    for i in eachindex(dst.children)
-        resize!(dst.children[i], length(src.children[i]))
-        copyto!(dst.children[i], src.children[i])
+    dch = dst.children
+    sch = src.children
+    @inbounds for i in eachindex(dch)
+        dc = dch[i]
+        sc = sch[i]
+        n = length(sc)
+        if length(dc) == n
+            if n == 2
+                dc[1] = sc[1]
+                dc[2] = sc[2]
+            elseif n == 1
+                dc[1] = sc[1]
+            elseif n > 2
+                copyto!(dc, sc)
+            end
+        else
+            resize!(dc, n)
+            copyto!(dc, sc)
+        end
     end
     copyto!(dst.node_heights, src.node_heights)
     copyto!(dst.branch_length, src.branch_length)

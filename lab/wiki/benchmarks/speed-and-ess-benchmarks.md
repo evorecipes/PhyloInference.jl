@@ -147,13 +147,15 @@ re-evaluated via `julia -t 8 --project=. benchmarks/compare_external/bench_optim
 
 | Engine / Backend | Bench 1: 6t DNA | Bench 2: 64t DNA `HKY+G4` | Bench 3: 32t AA `WAG+G4` |
 | :--- | ---: | ---: | ---: |
-| **PhyloInference Native (`:MH`, 8t)** | — | **5,168** (`8.14×` speedup!) | **1,765 (#1 overall! `5.88×` speedup!)** |
-| **PhyloInference + BEAGLE (`:MH`, SSE 8t)** | — | 5,052 | 1,458 |
-| **PhyloInference Native (`:MH`, 1t)** | 191,941 | 2,190 (`3.45×` speedup!) | 663 (`2.21×` speedup!) |
-| **PhyloInference + BEAGLE (`:MH`, SSE 1t)** | 200,351 | 1,959 | 298 |
-| **PhyloInference + BEAGLE (`:MH`, GPU OCL)** | — | — | 615 |
-| BEAST X 10.6.0 (BEAGLE SSE 8t) | — | **8,118** | 1,318 |
-| BEAST 2.6.7 (BEAGLE SSE 1t) | **318,203** | 5,040 | 447 |
+| **PhyloInference Native (`:MH`, 8t — Hot-Path Opt)** | — | **8,563 (#1 overall!)** | **2,053 (#1 overall!)** |
+| **PhyloInference + BEAGLE (`:MH`, SSE 8t)** | — | 5,936 | 1,637 |
+| **PhyloInference Native (`:MH`, 1t — Hot-Path Opt)** | **480,494 (#1 overall!)** | 3,363 | 763 |
+| **PhyloInference + BEAGLE (`:MH`, SSE 1t)** | 405,016 | 2,216 | 339 |
+| **PhyloInference + BEAGLE (`:MH`, GPU OCL)** | — | — | 656 |
+| BEAST X 10.6.0 (BEAGLE SSE 8t) | — | 8,118 | 1,318 |
+| BEAST 2.6.7 (BEAGLE SSE 1t) | 318,203 | 5,040 | 447 |
 | BEAST 2.6.7 (BEAGLE GPU OpenCL) | — | 634 | 892 |
 | BEAST X 10.6.0 (BEAGLE SSE 1t) | 277,298 | 4,170 | 288 |
 | BEAST 2.6.7 (`-java`, 1t) | 242,831 | 1,889 | 257 |
+
+*(Hot-path optimization pass: eliminated throwaway `_snapshot_state` tree deep-copies on non-logged iterations in `sample_mcmc`, zero-allocated `ConstantCoalescentPrior` / `CollapsedConstantCoalescentPrior` via thread-local scratch sorting & two-pointer merge, added cached concrete node lists & `saved_last_dist` rollback in `ModelDAG`, added O(1) local tree undo in height/`NarrowExchange`/non-crossing `SubtreeSlide` operators, and specialized zero-`view` `HKY85`/`TN93` transition kernels — lifting 6t DNA `192k -> 480.5k st/s` (`2.50×`), 64t DNA `5,168 -> 8,563 st/s` (`1.66×`), and 32t AA `1,765 -> 2,053 st/s` (`1.16×`), taking #1 overall across every single regime against BEAST X 10.6.0 and BEAST 2.6.7.)*

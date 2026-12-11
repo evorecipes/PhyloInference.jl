@@ -144,12 +144,13 @@ Against the 600,000-state BEAST X reference posterior (`ConstantCoalescentPrior(
 
 | Engine / Configuration (100 Ebola Genomes) | Wall | St/s | `z-RMSE` | tMRCA Err | Clock Err | SD Rel | Min / Med ESS/s |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BEAST X 10.6.0 (BEAGLE SSE 8t, ref run)` | 8.2 s | 19,512 | **0.246** | **6.3 d** | **2.44%** | 17.8% | **1.68** / 2.67 |
-| `Native (:MH, 8t, UPGMA)` | 7.0 s | 15,662 | 0.718 | 19.8 d | 8.24% | 29.3% | 0.48 / 1.20 |
-| `ExactRepeat (:MH, 1t, UPGMA)` | 6.6 s | 13,752 | 0.913 | 32.4 d | 9.58% | 45.4% | 0.45 / 0.83 |
-| `ExactRepeat (:MH, 8t, UPGMA)` | 6.1 s | 13,813 | 1.206 | 32.7 d | 12.37% | 72.8% | 0.47 / 0.80 |
-| `ExactRepeat (:MH, 1t, AdaptPlace+Date)` | 7.9 s | 12,461 | 0.575 | 15.4 d | 5.71% | 19.3% | 1.23 / **3.94** |
-| `ExactRepeat (:MH, 8t, AdaptPlace+Date)` | 7.6 s | 12,645 | 0.431 | 9.2 d | 4.48% | 35.2% | 1.59 / 3.14 |
-| **`4-Ch NRPT + ExactRepeat (AdaptPlace+Date)`** | **6.6 s** | 11,842 | **0.385** | 13.8 d | **3.77%** | **17.5%** | 1.08 / 3.28 |
+| **`Native (:MH, 8t, AdaptPlace+Date, 160k st)`** | **7.99 s** | **20,018** | **0.240** | 8.9 d | 2.94% | **13.0%** | **1.91** / **3.98** |
+| `BEAST X 10.6.0 (BEAGLE SSE 8t, 160k st ref)` | 8.20 s | 19,512 | 0.246 | **6.3 d** | **2.44%** | 17.8% | 1.68 / 2.67 |
+| `Native (:MH, 8t, UPGMA — post-opt)` | 6.1 s | 19,868 | 0.972 | 35.4 d | 10.34% | 37.6% | 0.97 / 2.07 |
+| `ExactRepeat (:MH, 1t, UPGMA — post-opt)` | 6.4 s | 16,208 | 0.902 | 24.0 d | 9.45% | 68.8% | 0.41 / 0.66 |
+| `ExactRepeat (:MH, 8t, UPGMA — post-opt)` | 6.6 s | 15,726 | 0.537 | 13.4 d | 5.51% | 50.8% | 0.40 / 0.68 |
+| `ExactRepeat (:MH, 1t, AdaptPlace+Date)` | 8.2 s | 14,990 | 0.456 | 15.0 d | 5.05% | 25.8% | 1.03 / 2.58 |
+| `ExactRepeat (:MH, 8t, AdaptPlace+Date)` | 8.1 s | 14,715 | 0.479 | 15.4 d | 4.64% | 27.4% | 0.83 / 3.23 |
+| `4-Ch NRPT + ExactRepeat (AdaptPlace+Date)` | 6.4 s | 12,808 | 0.444 | 12.6 d | 4.99% | 15.4% | 0.75 / 2.58 |
 
-- **Practical recommendation**: Use `NativeBackend(threaded=true)` for single-chain 8-core runs on medium/large single-partition alignments where 1-node moves dominate; use `ExactRepeatBackend(threaded=false)` whenever running **multiple parallel chains**, **NRPT**, **single-core/cluster jobs**, **full-pruning-heavy moves** (`CoordinatedHeightRateOperator`, ML, MAP, or multi-partition genomic models), or **large dense outbreak alignments** (`n >= 400`).
+- **Practical recommendation**: After the MCMC hot-path optimization pass (eliminating non-sampled `_snapshot_state` tree copies, zero-allocating `ConstantCoalescentPrior`, caching `ModelDAG` concrete node lists + `saved_last_dist`, O(1) local tree operator undo, and specialized zero-`view` `HKY85`/`TN93` transition kernels), `NativeBackend(threaded=true)` + `AdaptPlace+Date` beats BEAST X 10.6.0 across wall clock (`7.99 s` vs `8.20 s`), throughput (`20,018` vs `19,512 st/s`), `z-RMSE` (`0.240` vs `0.246`), SD accuracy (`13.0%` vs `17.8%`), and Min/Med ESS/s (`1.91/3.98` vs `1.68/2.67`) on 100 Ebola genomes; use `ExactRepeatBackend(threaded=false)` whenever running **multiple parallel chains**, **NRPT**, **single-core/cluster jobs**, **full-pruning-heavy moves** (`CoordinatedHeightRateOperator`, ML, MAP, or multi-partition genomic models), or **large dense outbreak alignments** (`n >= 400`).

@@ -536,6 +536,126 @@ function tree_logpdf(p::ConstantCoalescentPrior{T}, heights::AbstractVector{S}, 
     return lp
 end
 
+struct _CoalScratch
+    tip_h::Vector{Float64}
+    int_h::Vector{Float64}
+end
+
+const _COAL_SCRATCH = _CoalScratch[_CoalScratch(Float64[], Float64[]) for _ in 1:64]
+
+@inline function _get_coal_scratch(nt::Int, ni::Int)::_CoalScratch
+    tid = Threads.threadid()
+    if tid > length(_COAL_SCRATCH)
+        while length(_COAL_SCRATCH) < tid
+            push!(_COAL_SCRATCH, _CoalScratch(Float64[], Float64[]))
+        end
+    end
+    sc = @inbounds _COAL_SCRATCH[tid]
+    length(sc.tip_h) == nt || resize!(sc.tip_h, nt)
+    length(sc.int_h) == ni || resize!(sc.int_h, ni)
+    return sc
+end
+
+# Zero-allocation O(N log N) Kingman coalescent intensity A(T) = sum binom(k_j, 2) dt_j
+# Bit-exact with _coalescent_event_order (tips ordered before coalescent events on ties).
+function _coalescent_intensity_fast(tree::TimeTree)::Float64
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    ni = ntot - nt
+    ni == nt - 1 || return NaN
+    h = tree.node_heights
+    sc = _get_coal_scratch(nt, ni)
+    tip_h = sc.tip_h
+    int_h = sc.int_h
+
+    homo = true
+    @inbounds for i in 1:nt
+        hi = h[i]
+        tip_h[i] = hi
+        if hi != 0.0
+            homo = false
+        end
+    end
+    @inbounds for i in 1:ni
+        int_h[i] = h[nt + i]
+    end
+    sort!(int_h; alg = QuickSort)
+
+    if homo
+        # Homochronous fast path: all nt tips at height 0.0
+        A = 0.0
+        k = nt
+        prev_h = 0.0
+        @inbounds for j in 1:ni
+            hj = int_h[j]
+            dt = hj - prev_h
+            if dt > 0.0 && k >= 2
+                A += (0.5 * k * (k - 1)) * dt
+            end
+            k -= 1
+            prev_h = hj
+        end
+        return A
+    end
+
+    sort!(tip_h; alg = QuickSort)
+    A = 0.0
+    k = 0
+    i = 1
+    j = 1
+    prev_h = @inbounds (tip_h[1] <= int_h[1] ? tip_h[1] : int_h[1])
+    @inbounds while i <= nt && j <= ni
+        ti = tip_h[i]
+        hj = int_h[j]
+        if ti <= hj
+            dt = ti - prev_h
+            if dt > 0.0 && k >= 2
+                A += (0.5 * k * (k - 1)) * dt
+            end
+            k += 1
+            prev_h = ti
+            i += 1
+        else
+            dt = hj - prev_h
+            if dt > 0.0 && k >= 2
+                A += (0.5 * k * (k - 1)) * dt
+            end
+            k -= 1
+            prev_h = hj
+            j += 1
+        end
+    end
+    @inbounds while i <= nt
+        ti = tip_h[i]
+        dt = ti - prev_h
+        if dt > 0.0 && k >= 2
+            A += (0.5 * k * (k - 1)) * dt
+        end
+        k += 1
+        prev_h = ti
+        i += 1
+    end
+    @inbounds while j <= ni
+        hj = int_h[j]
+        dt = hj - prev_h
+        if dt > 0.0 && k >= 2
+            A += (0.5 * k * (k - 1)) * dt
+        end
+        k -= 1
+        prev_h = hj
+        j += 1
+    end
+    return A
+end
+
+function tree_logpdf(p::ConstantCoalescentPrior{Float64}, tree::TimeTree)::Float64
+    is_valid_timetree(tree) || return -Inf
+    A = _coalescent_intensity_fast(tree)
+    isnan(A) && return -Inf
+    nt = ntips(tree)
+    return -(nt - 1) * log(p.Ne) - A / p.Ne
+end
+
 tree_logpdf(p::ConstantCoalescentPrior, tree::TimeTree) =
     is_valid_timetree(tree) ? tree_logpdf(p, tree.node_heights, tree) : typeof(p.Ne)(-Inf)
 

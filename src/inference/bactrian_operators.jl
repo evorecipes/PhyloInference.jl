@@ -142,12 +142,15 @@ function step_operator!(op::BactrianNodeHeightOperator, dag::ModelDAG, rng::Abst
 
     u = rand(rng, (nt + 2):ntot)
     p_node = tr.parent[u]
+    c1 = tr.children[u][1]
+    c2 = tr.children[u][2]
     h_hi = tr.node_heights[p_node]
-    h_lo = max(tr.node_heights[tr.children[u][1]], tr.node_heights[tr.children[u][2]])
+    h_lo = max(tr.node_heights[c1], tr.node_heights[c2])
     span = h_hi - h_lo
     span > 1e-12 || return false
 
-    p_old = (tr.node_heights[u] - h_lo) / span
+    h_old = tr.node_heights[u]
+    p_old = (h_old - h_lo) / span
     (p_old > 1e-12 && p_old < 1.0 - 1e-12) || return false
     eta_old = _logit_safe(p_old)
     eta_new = eta_old + op.sigma * bactrian_draw(rng, op.m)
@@ -158,6 +161,34 @@ function step_operator!(op::BactrianNodeHeightOperator, dag::ModelDAG, rng::Abst
     log_hr = log(p_new * (1.0 - p_new)) - log(p_old * (1.0 - p_old))
 
     lj_old = logjoint(dag)
+
+    if _can_fast_tree_local(dag, op.tree_name)
+        _checkpoint_tree_local!(dag, op.tree_name)
+        @inbounds begin
+            tr.node_heights[u] = h_new
+            tr.branch_length[u] = h_hi - h_new
+            tr.branch_length[c1] = h_new - tr.node_heights[c1]
+            tr.branch_length[c2] = h_new - tr.node_heights[c2]
+        end
+        mark_dirty_to_root!(tr, u)
+        evaluate_tree_move!(dag, op.tree_name)
+        lj_new = logjoint(dag)
+        if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + log_hr)
+            op.stats.accepted += 1
+            return true
+        else
+            @inbounds begin
+                tr.node_heights[u] = h_old
+                tr.branch_length[u] = h_hi - h_old
+                tr.branch_length[c1] = h_old - tr.node_heights[c1]
+                tr.branch_length[c2] = h_old - tr.node_heights[c2]
+            end
+            clear_dirty!(tr)
+            _rollback_tree_local!(dag, op.tree_name)
+            return false
+        end
+    end
+
     checkpoint!(dag)
     tr.node_heights[u] = h_new
     sync_branch_lengths!(tr)
@@ -184,15 +215,44 @@ function step_operator!(op::BactrianRootHeightScaleOperator, dag::ModelDAG, rng:
     op.stats.proposed += 1
     tr = dag[op.tree_name]::TimeTree
     r = root_node(tr)
-    h_lo = max(tr.node_heights[tr.children[r][1]], tr.node_heights[tr.children[r][2]])
-    gap = tr.node_heights[r] - h_lo
+    c1 = tr.children[r][1]
+    c2 = tr.children[r][2]
+    h_lo = max(tr.node_heights[c1], tr.node_heights[c2])
+    h_old = tr.node_heights[r]
+    gap = h_old - h_lo
     gap > 0.0 || return false
 
     lj_old = logjoint(dag)
-    checkpoint!(dag)
     u = op.delta * bactrian_draw(rng, op.m)
     h_new = h_lo + gap * exp(u)
-    isfinite(h_new) || (rollback!(dag); return false)
+    isfinite(h_new) || return false
+
+    if _can_fast_tree_local(dag, op.tree_name)
+        _checkpoint_tree_local!(dag, op.tree_name)
+        @inbounds begin
+            tr.node_heights[r] = h_new
+            tr.branch_length[c1] = h_new - tr.node_heights[c1]
+            tr.branch_length[c2] = h_new - tr.node_heights[c2]
+        end
+        mark_dirty_to_root!(tr, r)
+        evaluate_tree_move!(dag, op.tree_name)
+        lj_new = logjoint(dag)
+        if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + u)
+            op.stats.accepted += 1
+            return true
+        else
+            @inbounds begin
+                tr.node_heights[r] = h_old
+                tr.branch_length[c1] = h_old - tr.node_heights[c1]
+                tr.branch_length[c2] = h_old - tr.node_heights[c2]
+            end
+            clear_dirty!(tr)
+            _rollback_tree_local!(dag, op.tree_name)
+            return false
+        end
+    end
+
+    checkpoint!(dag)
     tr.node_heights[r] = h_new
     sync_branch_lengths!(tr)
     mark_dirty_to_root!(tr, r)
@@ -365,6 +425,58 @@ function step_operator!(op::BactrianSubtreeSlideOperator, dag::ModelDAG, rng::Ab
     (isfinite(h_new) && h_new > tr.node_heights[i]) || return false
 
     lj_old = logjoint(dag)
+    gp = tr.parent[p]
+
+    # Fast O(1) local undo when slide stays within the same branch (no topology change)
+    same_branch = (delta < 0.0 && h_new > tr.node_heights[sib]) ||
+                  (delta >= 0.0 && (gp == 0 || h_new < tr.node_heights[gp]))
+    if same_branch && _can_fast_tree_local(dag, op.tree_name)
+        h_old = tr.node_heights[p]
+        c1 = tr.children[p][1]
+        c2 = tr.children[p][2]
+        _checkpoint_tree_local!(dag, op.tree_name)
+        @inbounds begin
+            tr.node_heights[p] = h_new
+            if gp != 0
+                tr.branch_length[p] = tr.node_heights[gp] - h_new
+            end
+            tr.branch_length[c1] = h_new - tr.node_heights[c1]
+            tr.branch_length[c2] = h_new - tr.node_heights[c2]
+        end
+        mark_dirty_to_root!(tr, p)
+        evaluate_tree_move!(dag, op.tree_name)
+        lj_new = logjoint(dag)
+        if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old)
+            op.stats.accepted += 1
+            return true
+        else
+            @inbounds begin
+                tr.node_heights[p] = h_old
+                if gp != 0
+                    tr.branch_length[p] = tr.node_heights[gp] - h_old
+                end
+                tr.branch_length[c1] = h_old - tr.node_heights[c1]
+                tr.branch_length[c2] = h_old - tr.node_heights[c2]
+            end
+            clear_dirty!(tr)
+            _rollback_tree_local!(dag, op.tree_name)
+            return false
+        end
+    end
+
+    # Pre-check downward slide feasibility BEFORE full checkpoint!
+    down_curr = 0
+    down_n_choices = 0
+    if delta < 0.0 && h_new <= tr.node_heights[sib]
+        curr = sib
+        while !isempty(tr.children[curr]) && tr.node_heights[curr] > h_new
+            down_n_choices += 1
+            curr = tr.children[curr][rand(rng, 1:2)]
+        end
+        tr.node_heights[curr] < h_new || return false
+        down_curr = curr
+    end
+
     checkpoint!(dag)
     log_hr = 0.0
 
@@ -374,16 +486,9 @@ function step_operator!(op::BactrianSubtreeSlideOperator, dag::ModelDAG, rng::Ab
             sync_branch_lengths!(tr)
             mark_dirty_to_root!(tr, p)
         else
-            curr = sib
-            n_choices = 0
-            while !isempty(tr.children[curr]) && tr.node_heights[curr] > h_new
-                n_choices += 1
-                curr = tr.children[curr][rand(rng, 1:2)]
-            end
-            tr.node_heights[curr] < h_new || (rollback!(dag); return false)
-            log_hr = n_choices * log(2.0)
+            curr = down_curr
+            log_hr = down_n_choices * log(2.0)
 
-            gp = tr.parent[p]
             if gp == 0
                 tr.parent[sib] = 0
                 _remove_child!(tr.children, p, sib)
@@ -411,7 +516,6 @@ function step_operator!(op::BactrianSubtreeSlideOperator, dag::ModelDAG, rng::Ab
             end
         end
     else
-        gp = tr.parent[p]
         if gp == 0
             tr.node_heights[p] = h_new
             sync_branch_lengths!(tr)
@@ -581,8 +685,13 @@ function step_operator!(op::CoordinatedHeightRateOperator, dag::ModelDAG, rng::A
         if dnd isa DeterministicNode
             dnd.value = dnd.fn(dag)
             dnd.dirty = false
-        elseif dnd isa StochasticNode && !(dnd.last_dist isa PhyloCTMC)
-            dnd.dirty = true
+        elseif dnd isa StochasticNode
+            if dnd.last_dist isa PhyloCTMC
+                # Refresh PhyloCTMC wrapper to point to updated clock without re-pruning
+                dnd.last_dist = dnd.dist_fn(dag)
+            else
+                dnd.dirty = true
+            end
         end
     end
     for dname in dag.descendants[op.tree_name]
@@ -590,8 +699,13 @@ function step_operator!(op::CoordinatedHeightRateOperator, dag::ModelDAG, rng::A
         if dnd isa DeterministicNode
             dnd.value = dnd.fn(dag)
             dnd.dirty = false
-        elseif dnd isa StochasticNode && !(dnd.last_dist isa PhyloCTMC)
-            dnd.dirty = true
+        elseif dnd isa StochasticNode
+            if dnd.last_dist isa PhyloCTMC
+                # Refresh PhyloCTMC wrapper to point to updated clock without re-pruning
+                dnd.last_dist = dnd.dist_fn(dag)
+            else
+                dnd.dirty = true
+            end
         end
     end
     # Recompute dirty non-CTMC stochastic nodes (tree prior & branch_rates prior)
