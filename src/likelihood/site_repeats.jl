@@ -662,8 +662,8 @@ function _contract_repeat_node_binary!(
     if ns == 4 && (!is_t1 || cache.tip_is_compact[c1]) && (!is_t2 || cache.tip_is_compact[c2])
         P1 = cache.P_bufs[c1]
         P2 = cache.P_bufs[c2]
-        # Only spawn threads inside a single node when nq is very large (>= 4096) so barrier overhead never dominates!
-        if use_threads && nq >= 4096 && Threads.nthreads() > 1
+        # Only spawn threads inside a single node when nq * nc is very large (>= 16,384) so barrier overhead never dominates!
+        if use_threads && (nq * nc) >= 16_384 && Threads.nthreads() > 1
             nw = min(Threads.nthreads(), max(1, nq ÷ 256))
             if length(cache.worker_scaled) < nw
                 resize!(cache.worker_scaled, nw)
