@@ -227,6 +227,8 @@ export AbstractAlphabet,
        AbstractLikelihoodCache,
        AbstractLikelihoodBackend,
        NativeBackend,
+       Float32Backend,
+       Float32TreeLikelihoodCache,
        ExactRepeatBackend,
        AutoBackend,
        SiteRepeatLikelihoodCache,
@@ -417,6 +419,7 @@ include("models/treepriors/collapsed_coalescent.jl")
 include("models/treepriors/structured_coalescent.jl")
 
 include("likelihood/pruning.jl")
+include("likelihood/pruning_fp32.jl")
 include("likelihood/site_repeats.jl")
 include("likelihood/beagle.jl")
 include("likelihood/gradients.jl")
