@@ -75,9 +75,13 @@ function default_operators(
     coord_hr_weight::Union{Nothing, Float64} = nothing,
     ucln_ncp::Bool = true,
     ucln_swap::Bool = true,
+    ucln_subtree_coord::Bool = true,
     ucln_hmc::Bool = false,
     ucln_hmc_weight::Float64 = 4.0,
     ucln_hmc_leapfrog::Int = 4,
+    ucln_joint_hmc::Bool = false,
+    ucln_joint_hmc_weight::Float64 = 4.0,
+    ucln_joint_hmc_leapfrog::Int = 4,
     skygrid_block::Bool = true
 )
     evaluate!(dag; force_full=true)
@@ -174,6 +178,9 @@ function default_operators(
                     if haskey(relaxed_rate_nodes, tn)
                         chw = something(coord_hr_weight, max(8.0, 0.20 * nt))
                         chw > 0.0 && push!(ops, CoordinatedHeightRateOperator(tn, relaxed_rate_nodes[tn]; sigma=0.60, weight=chw))
+                        if ucln_subtree_coord
+                            push!(ops, CoordinatedSubtreeRateOperator(tn, relaxed_rate_nodes[tn]; delta=0.20, weight=max(6.0, 0.15 * nt)))
+                        end
                     end
                 else
                     push!(ops, NodeHeightOperator(tn; weight=max(12.0, 0.5 * nt)))
@@ -360,6 +367,9 @@ function default_operators(
                     end
                     if ucln_hmc && mean_nm !== nothing && sd_nm !== nothing
                         push!(ops, UCLNNonCenteredHMCOperator(tn, rn, mean_nm, sd_nm; n_leapfrog=ucln_hmc_leapfrog, step_size=0.15, weight=ucln_hmc_weight))
+                    end
+                    if ucln_joint_hmc && mean_nm !== nothing && sd_nm !== nothing
+                        push!(ops, UCLNJointHeightRateHMCOperator(tn, rn, mean_nm, sd_nm; n_leapfrog=ucln_joint_hmc_leapfrog, step_size=0.10, weight=ucln_joint_hmc_weight))
                     end
                 end
                 # I4: Auto-wire zero-pruning exact GMRF Laplace + NCP precision block for Skygrid
