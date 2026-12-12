@@ -357,6 +357,9 @@ Recompute only dirty deterministic nodes and dirty stochastic log-densities in
 topological order.
 """
 function evaluate!(dag::ModelDAG; force_full::Bool = false)
+    # Multi-partition guard: if multiple dirty PhyloCTMC nodes share a tree, preserve
+    # `tree.dirty` across all of them so partition 1 clearing `tree.dirty` does not skip partitions 2..K.
+    saved_tree_dirty = nothing
     for name in dag.order
         nd = dag.nodes[name]
         if nd isa DeterministicNode
@@ -366,21 +369,24 @@ function evaluate!(dag::ModelDAG; force_full::Bool = false)
             end
         elseif nd isa StochasticNode
             if force_full || nd.dirty
-                # Determine if a non-tree parent changed for PhyloCTMC (if so, must recompute all nodes)
                 ctmc_force = force_full
                 if !ctmc_force && nd.last_dist isa PhyloCTMC
                     for p in nd.parents
                         pnd = dag.nodes[p]
                         if !(pnd.value isa AbstractPhyloTree)
-                            # If any non-tree parent is upstream of this dirty evaluation, play safe
                             ctmc_force = true
                             break
                         end
                     end
-                    # Actually check if tree itself has any clean nodes vs all dirty
-                    if ctmc_force && !(nd.last_dist.tree.dirty |> all)
-                        # Only force_full if a non-tree parent actually changed since last eval!
-                        # Handled cleanly by checking if tree alone was dirtied via evaluate_tree_move!
+                    if !ctmc_force
+                        tr_p = nd.last_dist.tree
+                        if saved_tree_dirty === nothing
+                            saved_tree_dirty = Dict{UInt, BitVector}(objectid(tr_p) => copy(tr_p.dirty))
+                        elseif haskey(saved_tree_dirty, objectid(tr_p))
+                            copyto!(tr_p.dirty, saved_tree_dirty[objectid(tr_p)])
+                        else
+                            saved_tree_dirty[objectid(tr_p)] = copy(tr_p.dirty)
+                        end
                     end
                 end
                 nd.logp = _eval_stochastic_logp(nd, dag; force_full=ctmc_force)
@@ -416,15 +422,37 @@ function evaluate_tree_move!(dag::ModelDAG, tree_name::Symbol)
 
     has_det = dag.has_det_desc[tree_name]
     dnds = dag.descendant_nodes[tree_name]
+    # Multi-partition guard: each `tree_loglikelihood!` clears `tr.dirty` at the end.
+    # When >= 2 PhyloCTMC partitions share `tr`, preserve `tr.dirty` across all partitions
+    # so partitions 2..K prune the exact same dirty nodes instead of returning stale logL!
+    n_ctmc = 0
+    @inbounds for dnd in dnds
+        if dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC && dnd.last_dist.tree === tr
+            n_ctmc += 1
+        end
+    end
+    saved_dirty = (n_ctmc >= 2 && tr isa AbstractPhyloTree) ? copy(tr.dirty) : nothing
+    seen_ctmc = 0
+
     @inbounds for dnd in dnds
         if dnd isa DeterministicNode
             dnd.value = dnd.fn(dag)
             dnd.dirty = false
         elseif dnd isa StochasticNode
             if !has_det && dnd.cache !== nothing && dnd.last_dist isa PhyloCTMC && dnd.last_dist.tree === tr
+                if saved_dirty !== nothing && seen_ctmc > 0
+                    copyto!(tr.dirty, saved_dirty)
+                end
                 dnd.logp = _eval_cached_ctmc!(dnd.cache, dnd.last_dist; force_full = false)
+                seen_ctmc += 1
             else
+                if saved_dirty !== nothing && dnd.last_dist isa PhyloCTMC && dnd.last_dist.tree === tr && seen_ctmc > 0
+                    copyto!(tr.dirty, saved_dirty)
+                end
                 dnd.logp = _eval_stochastic_logp(dnd, dag; force_full = false)
+                if dnd.last_dist isa PhyloCTMC && dnd.last_dist.tree === tr
+                    seen_ctmc += 1
+                end
             end
             dnd.dirty = false
         end

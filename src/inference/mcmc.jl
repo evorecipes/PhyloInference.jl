@@ -74,7 +74,7 @@ function default_operators(
     avmvn_weight::Float64 = 8.0,
     coord_hr_weight::Union{Nothing, Float64} = nothing,
     ucln_ncp::Bool = true,
-    ucln_swap::Bool = false,
+    ucln_swap::Bool = true,
     ucln_hmc::Bool = false,
     ucln_hmc_weight::Float64 = 4.0,
     ucln_hmc_leapfrog::Int = 4,
