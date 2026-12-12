@@ -118,6 +118,41 @@ function simulate_alignment(
         end
     end
 
+    if alph isa DiscreteTraitAlphabet
+        tx = copy(tree.tip_labels)
+        pat_map = Dict{Vector{Int}, Int}()
+        pat_cols = Vector{Vector{Int}}()
+        weights_p = Int[]
+        site_to_pat = Vector{Int}(undef, nsites)
+        for site in 1:nsites
+            col = [tip_state_mat[i, site] for i in 1:nt]
+            pid = get(pat_map, col, 0)
+            if pid == 0
+                pid = length(pat_cols) + 1
+                pat_map[col] = pid
+                push!(pat_cols, col)
+                push!(weights_p, 1)
+            else
+                weights_p[pid] += 1
+            end
+            site_to_pat[site] = pid
+        end
+        np = length(pat_cols)
+        tip_partials = [zeros(Float64, ns, np) for _ in 1:nt]
+        tip_states_p = Matrix{Int}(undef, np, nt)
+        @inbounds for p in 1:np
+            col = pat_cols[p]
+            for i in 1:nt
+                st = col[i]
+                tip_states_p[p, i] = st
+                tip_partials[i][st, p] = 1.0
+            end
+        end
+        seqs_dt = [nsites == 1 ? syms[tip_state_mat[i, 1]] : join([syms[tip_state_mat[i, s]] for s in 1:nsites], " ") for i in 1:nt]
+        pats = SitePatterns{DiscreteTraitAlphabet}(alph, copy(tx), np, nsites, weights_p, site_to_pat, tip_partials, tip_states_p)
+        return SiteAlignment{DiscreteTraitAlphabet}(alph, tx, seqs_dt, pats)
+    end
+
     seqs = Vector{String}(undef, nt)
     for i in 1:nt
         io = IOBuffer()
