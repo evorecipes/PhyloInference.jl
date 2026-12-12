@@ -298,6 +298,21 @@ end
     return h
 end
 
+@inline function _model_fingerprint(sub_model::DiscreteTraitModel, rates::Vector{Float64})::UInt64
+    h = objectid(DiscreteTraitModel)
+    h = hash(sub_model.symmetric, h)
+    @inbounds for v in sub_model.Q
+        h = hash(v, h)
+    end
+    @inbounds for v in sub_model.pi
+        h = hash(v, h)
+    end
+    @inbounds for r in rates
+        h = hash(r, h)
+    end
+    return h
+end
+
 @inline function _model_fingerprint(sub_model::AbstractSubstitutionModel, rates::Vector{Float64})::UInt64
     h = objectid(typeof(sub_model))
     if sub_model isa MixtureSubstitutionModel

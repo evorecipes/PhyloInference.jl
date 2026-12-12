@@ -37,6 +37,8 @@ export AbstractAlphabet,
        INVERTEBRATE_MITOCHONDRIAL_CODE,
        BACTERIAL_GENETIC_CODE,
        CodonAlphabet,
+       DiscreteTraitAlphabet,
+       discrete_trait_alignment,
        nstates,
        symbols,
        chars_per_site,
@@ -168,6 +170,9 @@ export AbstractAlphabet,
        PoissonAA,
        GTR_AA,
        MixtureSubstitutionModel,
+       DiscreteTraitModel,
+       ancestral_state_probabilities,
+       sample_ancestral_states,
        ncomponents,
 
        AbstractRateModel,
@@ -412,6 +417,7 @@ include("models/substitution/aminoacid.jl")
 include("models/substitution/mixture.jl")
 include("models/rhas/rhas.jl")
 include("models/clocks/clocks.jl")
+include("models/substitution/discrete_trait.jl")
 include("models/treepriors/treepriors.jl")
 include("models/treepriors/collapsed_coalescent.jl")
 include("models/treepriors/structured_coalescent.jl")
