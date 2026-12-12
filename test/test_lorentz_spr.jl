@@ -127,4 +127,75 @@ using ForwardDiff
         lor_op = first(op for op in ops_lor if op isa LorentzSPROperator)
         @test lor_op.beta == 2.5
     end
+
+    @testset "Promoted Extensions: Bit-Plane Fitch Zanella (E3b), UCLN-Coord (E3a), Defensive (E1) & Recenter (E2)" begin
+        tr_u = read_newick("((A:0.42,B:0.42):0.38,(C:0.22,D:0.22):0.58);"; rooted = true)
+        aln_u = simulate_alignment(tr_u, JC69(), 40; clock = StrictClock(0.35), rng = MersenneTwister(4301))
+
+        # E2 recentering unit check
+        op_r = LorentzSPROperator(:tree, aln_u, tr_u; dim = 4, K = 1.5, beta = 2.5, zanella_k = 0)
+        Z_before = copy(op_r.Z_tips)
+        recenter_lorentz_spr!(op_r, [tr_u, tr_u]; target_diam = 3.0)
+        @test op_r.Z_tips != Z_before
+        for i in 1:4
+            @test isapprox(lorentz_dot(op_r.Z_tips[:, i], op_r.Z_tips[:, i]), -1.0 / 1.5; atol = 1e-11)
+        end
+
+        function make_ucln_dag()
+            dag = ModelDAG()
+            add_stochastic!(dag, :tree, Symbol[], _ -> YulePrior(2.0); init = copy(tr_u))
+            add_stochastic!(dag, :rates, Symbol[], _ -> product_distribution(fill(LogNormal(log(0.35) - 0.125, 0.5), 7)); init = fill(0.35, 7))
+            add_deterministic!(dag, :clock, [:rates], d -> UCLNClock(d[:rates], 0.35, 0.5))
+            add_stochastic!(dag, :seq, [:tree, :clock], d -> PhyloCTMC(d[:tree], JC69(); clock = d[:clock]))
+            clamp!(dag, :seq, aln_u)
+            return dag
+        end
+
+        # Bit-exact incremental tree+rates evaluation check for E3a
+        d_chk = make_ucln_dag()
+        evaluate!(d_chk; force_full = true)
+        op_chk = LorentzSPROperator(:tree, aln_u, d_chk[:tree]; dim = 4, beta = 2.5, rates_name = :rates, zanella_k = 4, weight = 30.0)
+        rng_chk = MersenneTwister(4302)
+        n_acc_chk = 0
+        for _ in 1:2000
+            if step_operator!(op_chk, d_chk, rng_chk)
+                n_acc_chk += 1
+                lj_inc = logjoint(d_chk)
+                evaluate!(d_chk; force_full = true)
+                @test isapprox(lj_inc, logjoint(d_chk); atol = 1e-10)
+                n_acc_chk >= 10 && break
+            end
+        end
+        @test n_acc_chk >= 5
+
+        # Exact 4-taxon UCLN posterior parity: Base vs E3b (Fitch-Zanella + defensive) vs E3a+E3b + E2 recentering
+        function run_u(extra_op, seed; rec = false)
+            d = make_ucln_dag()
+            ops = AbstractPhyloOperator[
+                extra_op(d),
+                BactrianNodeHeightOperator(:tree; sigma = 0.6, weight = 20.0),
+                BactrianRootHeightScaleOperator(:tree; delta = 0.30, weight = 10.0),
+                BactrianVectorScaleOperator(:rates; skip_index = 5, delta = 0.35, weight = 20.0),
+            ]
+            return sample_mcmc(d; n_iter = 50_000, burnin = 8_000, thin = 5, operators = ops, recenter_lorentz = rec, rng = MersenneTwister(seed))
+        end
+
+        p_base = run_u(d -> NarrowExchangeOperator(:tree; weight = 25.0), 4310)
+        p_e3b  = run_u(d -> LorentzSPROperator(:tree, aln_u, d[:tree]; dim = 4, beta = 2.5, eps_uniform = 0.20, zanella_k = 4, weight = 25.0), 4312)
+        p_all  = run_u(d -> LorentzSPROperator(:tree, aln_u, d[:tree]; dim = 4, beta = 2.5, eps_uniform = 0.20, rates_name = :rates, zanella_k = 4, weight = 25.0), 4313; rec = true)
+
+        cc_b = clade_credibilities(TimeTree[t for t in p_base.trees[:tree]])
+        rh_b = root_height.(p_base.trees[:tree])
+        r1_b = [v[1] for v in p_base.params[:rates]]
+        for p in (p_e3b, p_all)
+            @test p.operator_stats[1][2].accepted > 200
+            cc = clade_credibilities(TimeTree[t for t in p.trees[:tree]])
+            all_c = union(keys(cc_b), keys(cc))
+            @test maximum(abs(get(cc_b, c, 0.0) - get(cc, c, 0.0)) for c in all_c) < 0.03
+            rh = root_height.(p.trees[:tree])
+            r1 = [v[1] for v in p.params[:rates]]
+            @test abs(mean(rh) - mean(rh_b)) / std(rh_b) < 0.12
+            @test abs(mean(r1) - mean(r1_b)) / std(r1_b) < 0.12
+        end
+    end
 end

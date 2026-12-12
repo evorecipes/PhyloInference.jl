@@ -119,6 +119,7 @@ function sample_nrpt(
     continuous_sampler::Symbol = :MH,
     include_topology::Bool = true,
     operators_fn::Union{Nothing, Function} = nothing,
+    temper_lorentz::Bool = true,
     parallel::Bool = true,
     rng::AbstractRNG = Random.default_rng()
 )
@@ -151,6 +152,13 @@ function sample_nrpt(
         ops_k = operators_fn === nothing ?
             default_operators(dk; continuous_sampler=continuous_sampler, include_topology=include_topology) :
             AbstractPhyloOperator[op for op in operators_fn(dk)]
+        if temper_lorentz
+            for op in ops_k
+                if op isa LorentzSPROperator
+                    op.beta *= ladder[k]
+                end
+            end
+        end
         ops_list[k] = ops_k
         w = [operator_weight(op) for op in ops_k]
         cw = cumsum(w) ./ sum(w)

@@ -63,6 +63,9 @@ function default_operators(
     lorentz_spr::Bool = false,
     lorentz_beta::Float64 = 2.5,
     lorentz_dim::Int = 4,
+    lorentz_zanella_k::Int = 8,
+    lorentz_eps::Union{Nothing, Float64} = nothing,
+    lorentz_coord_rates::Bool = false,
     lorentz_weight::Union{Nothing, Float64} = nothing
 )
     evaluate!(dag; force_full=true)
@@ -135,7 +138,15 @@ function default_operators(
                         end
                     end
                     if aln_found !== nothing
-                        push!(ops, LorentzSPROperator(tn, aln_found, tr; dim=lorentz_dim, beta=lorentz_beta, weight=lw))
+                        rn_opt = (lorentz_coord_rates && haskey(relaxed_rate_nodes, tn)) ? relaxed_rate_nodes[tn] : nothing
+                        push!(ops, LorentzSPROperator(
+                            tn, aln_found, tr;
+                            dim=lorentz_dim, beta=lorentz_beta,
+                            eps_uniform=lorentz_eps,
+                            zanella_k=(aln_found.alphabet isa DNAAlphabet && nt >= 6 ? lorentz_zanella_k : 0),
+                            rates_name=rn_opt,
+                            weight=lw
+                        ))
                     elseif lorentz_beta == 0.0
                         Z_dummy = zeros(Float64, lorentz_dim + 1, nt)
                         Z_dummy[1, :] .= 1.0
@@ -417,6 +428,7 @@ function sample_mcmc(
     include_topology::Bool = true,
     operators::Union{Nothing, AbstractVector{<:AbstractPhyloOperator}} = nothing,
     nuts_max_depth::Int = 5,
+    recenter_lorentz::Bool = false,
     rng::AbstractRNG = Random.default_rng()
 )
     ops = operators === nothing ?
@@ -438,8 +450,28 @@ function sample_mcmc(
     t_traces = Dict{Symbol, Vector{AbstractPhyloTree}}(tn => AbstractPhyloTree[] for tn in t_names)
 
     st_dag = state.dag
+    lor_ops = recenter_lorentz && burnin >= 20 ? [op for op in ops if op isa LorentzSPROperator] : LorentzSPROperator[]
+    burnin_trees = Dict{Symbol, Vector{TimeTree}}()
+    for op in lor_ops
+        burnin_trees[op.tree_name] = TimeTree[]
+    end
+    rec_start = div(burnin, 2)
+    rec_stride = max(1, div(burnin - rec_start, 20))
     for step_i in 1:n_iter
         _mcmc_advance!(rng, sampler, state)
+        if !isempty(lor_ops) && step_i >= rec_start && step_i <= burnin
+            if (step_i - rec_start) % rec_stride == 0
+                for tn in keys(burnin_trees)
+                    push!(burnin_trees[tn], copy(st_dag[tn]::TimeTree))
+                end
+            end
+            if step_i == burnin
+                for op in lor_ops
+                    recenter_lorentz_spr!(op, burnin_trees[op.tree_name])
+                end
+                empty!(burnin_trees)
+            end
+        end
         if step_i > burnin && ((step_i - burnin) % thin == 0)
             push!(iters, step_i)
             push!(lp_tr, logprior(st_dag))

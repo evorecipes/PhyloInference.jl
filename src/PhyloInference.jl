@@ -126,6 +126,7 @@ export AbstractAlphabet,
        decode_lorentz_tree,
        decode_lorentz_timetree,
        LorentzSPROperator,
+       recenter_lorentz_spr!,
        bipartitions,
        rf_distance,
 

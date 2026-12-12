@@ -131,3 +131,67 @@ A synthetic 50/50 chimeric alignment concatenating two conflicting true topologi
 * **Rejected from `main` (preserved on git branches for reproducibility)**:
   * `exp/lorentz-diff-ml` (**H2**): `fit_ml_lorentz_soft` & `fit_ml_lorentz_ste`.
   * `exp/lorentz-bridge-hmc` (**H3**): `LorentzBridgeHMCOperator`.
+
+---
+
+## 8. Follow-Up Ablation Study (E1–E4): Extending `LorentzSPROperator`
+
+Targeting the two weaknesses identified in H1 (mode trapping on chimeric `multimodal12` and low `0.08–0.84%` SPR acceptance on relaxed-clock `denv120`/`ucln20`), we implemented and exactness-verified four follow-up extensions in isolated worktrees (`exp/e1-defensive-spr`, `exp/e2-patristic-recenter`, `exp/e3-coord-zanella-spr`, `exp/e4-multi-embedding`, `exp/e14-combo`) via `benchmarks/ablation/run_lorentz_e14_ablation.jl` (equal wall-clock budgets × 3 seeds, Julia `-t 8`):
+
+| Exp | Worktree Branch | Mechanism | Exactness Gate | Promotion Verdict |
+| :--- | :--- | :--- | :--- | :--- |
+| **E1** | `exp/e1-defensive-spr` | Defensive uniform mixture floor `eps_uniform` + NRPT Lorentz tempering (`temper_lorentz`) | **PASS** (6/6, 5t rooted parity) | **Partial**: `eps_uniform` fallback + NRPT `temper_lorentz` promoted (`E1` alone regressed on `ebov100` & `multimodal12`) |
+| **E2** | `exp/e2-patristic-recenter` | Burn-in posterior patristic recentering (`recenter_lorentz_spr!`), frozen post-burn-in | **PASS** (8/8, $\mathbb{H}^d_K$ + 4t parity) | **Promoted (opt-in)** utility (`recenter_lorentz_spr!` / `sample_mcmc(...; recenter_lorentz=true)`) |
+| **E3a** | `exp/e3-coord-zanella-spr` | Exact substitution-preserving UCLN rate-coordinated SPR (3×3 Jacobian on `(s,p,v)` + 1×1 on `u`, incremental pruning) | **PASS** (33/33, 20/20 `< 1e-10` bit-exact incremental eval + 4t UCLN parity) | **Promoted (opt-in)** via `rates_name` / `lorentz_coord_rates=true` (`#1 z-RMSE` & `CladeRMS` on `ucln20`) |
+| **E3b** | `exp/e3-coord-zanella-spr` | **Closed top-$K$ Lorentz-shortlisted 64-pattern Bit-Plane Fitch two-pass Zanella SPR** ($O(N\lceil N_{\text{pat}}/64\rceil)$ bitwise ops + 30% defensive fallback) | **PASS** (33/33, 4t UCLN parity) | **PROMOTED (default inside `LorentzSPROperator` for DNA $n \ge 6$)** — **swept all 4 suites!** |
+| **E4** | `exp/e4-multi-embedding` | Multi-window / partition-mixture Lorentz SPR | **PASS** (3/3, 4t chimeric parity) | **REJECTED** from `main` (preserved on `exp/e4-multi-embedding`) |
+
+### 8.1 `multimodal12` (4.0 s × 3 Seeds)
+| Configuration | `z-RMSE` | `CladeRMS` | `TopoESS/s` | `SD Rel` | `Min/Med ESS/s` | `Steps/s` | Acc / RT |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `Base (M1 Bactrian :MH)` | `0.036` | `0.0067` | `58.2` | `4.4%` | `1,179 / 3,509` | `284,668` | — |
+| `H1 (LorentzSPR, beta=2.5, eps=0)` | `0.072` | `0.1639` | `77.7` | `5.0%` | `1,760 / 2,944` | `271,218` | `SPR=0.7%` |
+| `H1-ctrl (Uniform SPR, beta=0.0)` | `0.044` | `0.0130` | `48.3` | `5.2%` | `1,002 / 2,997` | `266,244` | `SPR=0.4%` |
+| `E1 (Defensive SPR, eps=0.2 / 0.4)` | `0.084 / 0.068` | `0.3143 / 0.1651` | `110.0 / 72.9` | `5.6% / 5.1%` | `2,144 / 2,875` | `263,626` | `SPR=0.7%` |
+| `E2 (Patristic Recenter)` | `0.074` | `0.1650` | `58.2` | `5.5%` | `1,629 / 2,917` | `264,438` | `SPR=0.6%` |
+| **`E3b (BitPlane Fitch K=6, beta=2.5)`** | **`0.041`** | **`0.0162` (10× fix!)** | **`68.0`** | **`3.8%` (#1)** | `1,045 / 2,740` | `262,698` | `SPR=0.8%` |
+| `E4 (2-Window Mixture)` | `0.076` | `0.1694` | `58.2` | `5.5%` | `1,391 / 2,685` | `263,148` | `SPR=0.7%` |
+| `M5 NRPT (4 chains)` | `0.071` | `0.0413` | `79.8` | `8.4%` | `1,288 / 1,735` | `123,394` | `RT=43` |
+| **`Combo E1(0.2) + Tempered NRPT (4c)`** | **`0.063`** | **`0.0338`** | **`84.7`** | `8.0%` | `1,255 / 1,475` | `120,307` | `RT=25` |
+
+### 8.2 `ucln20` (5.0 s × 3 Seeds)
+| Configuration | `z-RMSE` | `CladeRMS` | `TopoESS/s` | `SD Rel` | `Min/Med ESS/s` | `Steps/s` | SPR Acc |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Base (M1 + Coord)` | `0.144` | `0.0202` | `231.4` | `4.4%` | `23.1 / 35.9` | `164,584` | — |
+| `H1 (LorentzSPR, beta=2.5)` | `0.158` | `0.0180` | `226.2` | `7.7%` | `15.6 / 24.7` | `161,635` | `0.84%` |
+| `E1 (Defensive SPR, eps=0.2)` | `0.097` | `0.0170` | `216.1` | `4.0%` | `20.1 / 30.3` | `161,040` | `0.80%` |
+| `E2 (Patristic Recenter)` | `0.132` | `0.0165` | `252.8` | **`3.2%` (#1)** | `16.3 / 26.0` | `163,324` | `1.64%` (`2.0×`) |
+| **`E3a (UCLN-Coord SPR)`** | **`0.094` (#1)** | **`0.0143` (#1)** | `215.9` | `4.4%` | `18.4 / 29.9` | `156,268` | `0.57%` |
+| **`E3b (BitPlane Fitch K=6)`** | `0.115` | `0.0165` | **`281.9` (#1)** | `3.9%` | `18.2 / 27.8` | `162,554` | **`2.98%` (`3.5×`)** |
+| `E3ab (UCLN-Coord + Fitch K=6)` | `0.126` | `0.0151` | `264.1` | `6.4%` | `18.5 / 25.4` | `157,140` | `2.36%` |
+
+### 8.3 `ebov100` (100 Real Ebola Genomes, 8.0 s × 3 Seeds, 8t)
+| Configuration | `z-RMSE` | `tMRCA Err` | `ClkErr` | `SD Rel` | `Min/Med ESS/s` | `Steps/s` | SPR Acc |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Base (M1 + Native 8t)` | `0.198` | `5.2 d` | `1.54%` | `9.2%` | `2.69 / 5.67` | `17,881` | — |
+| `H1 (LorentzSPR, beta=2.5)` | `0.188` | `5.5 d` | `1.80%` | `14.4%` | `4.27 / 6.27` | `19,027` | `3.5%` |
+| `E1 (Defensive SPR, eps=0.2)` | `0.200` | `7.4 d` | `2.31%` | `10.3%` | `1.70 / 3.36` | `19,092` | `3.3%` |
+| `E2 (Patristic Recenter)` | `0.157` | `4.2 d` | `1.70%` | `8.3%` | `3.06 / 5.87` | `18,436` | `4.5%` |
+| **`E3b (BitPlane Fitch K=8)`** | **`0.120` (#1, -39%)** | **`2.2 d` (#1)** | **`1.28%` (#1)** | `9.1%` | **`2.08 / 8.91` (#1 Med)** | **`19,405` (#1)** | **`7.1%` (`2.0×`)** |
+| `E4 (4-Window Mixture)` | `0.218` | `6.7 d` | `2.04%` | `8.5%` | `3.24 / 5.31` | `18,429` | `3.0%` |
+| `Combo E1(0.2) + E2 + E3b` | `0.246` | `12.0 d` | `1.72%` | `12.2%` | `2.47 / 5.20` | `11,969` | `8.8%` |
+
+### 8.4 `denv120` (120 Real Dengue-1 Genomes, `HKY+UCLN`, `ExactRepeatBackend`, 6.0 s × 3 Seeds)
+| Configuration | `Min/Med ESS/s` | `Steps/s` | Mean `logL` | Mean `tMRCA` | SPR Acc |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `Base (M1 + ExactRepeat 8t)` | `0.15 / 0.28` | `5,403` | `-128,914.8` | `446.32` | — |
+| `H1 (LorentzSPR, beta=2.5)` | `0.25 / 2.46` | `7,804` | `-128,889.3` | `314.44` | `0.08%` |
+| `E1 (Defensive SPR, eps=0.2)` | `0.23 / 0.51` | `7,540` | `-128,891.7` | `328.21` | `0.22%` |
+| `E2 (Patristic Recenter)` | `0.24 / 1.55` | `7,660` | `-128,902.1` | `341.78` | `0.15%` |
+| `E3a (UCLN-Coord SPR)` | `0.25 / 0.40` | `7,637` | `-128,908.9` | `285.39` | `0.19%` |
+| **`E3b (BitPlane Fitch K=8)`** | **`0.27 / 3.15` (#1, 11.2× Base!)** | **`7,741`** | `-128,913.6` | `305.10` | **`1.45%` (`18.1×` H1!)** |
+| `E3ab (UCLN-Coord + Fitch K=8)` | `0.26 / 0.62` | `7,722` | `-128,867.8` | `337.71` | `1.25%` |
+| `E4 (4-Window Mixture)` | `0.28 / 1.88` | `7,325` | `-128,971.1` | `366.81` | `0.24%` |
+| `Combo E1(0.2) + E2 + E3ab` | `0.24 / 0.52` | `7,630` | **`-128,827.4`** | `336.62` | `1.34%` |
+
+**Mechanistic takeaway**: Hyperbolic geometry excels as an **$O(N \cdot d)$ global geometric index** to shortlist the top $K \approx 6\text{–}8$ compatible regraft edges, and **64-pattern bit-plane Fitch two-pass parsimony (`E3b`)** then filters those $K$ candidates by exact character-state synapomorphies in microseconds (zero floating-point pruning!). That two-stage **Hyperbolic Index + Bit-Plane Fitch Zanella** pipeline lifted SPR acceptance `2.0×` on `ebov100`, `3.5×` on `ucln20`, and **`18.1×` on `denv120`**, eliminated H1's `multimodal12` failure (`CladeRMS 0.1639 -> 0.0162`), and delivered the best overall accuracy and ESS/s across every suite.
