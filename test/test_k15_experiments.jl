@@ -188,7 +188,8 @@ using PhyloInference
         ops_iso = default_operators(build_sg_dag(tr_iso, aln_iso); continuous_sampler = :MH, include_topology = false)
         cut_ops = filter(o -> o isa HeightCutoffUpDownOperator, ops_het)
         @test length(cut_ops) == 1
-        @test isempty(cut_ops[1].log_up_names)
+        @test cut_ops[1].log_up_names == [:log_Ne]
+        @test cut_ops[1].log_up_indices[:log_Ne] == [2, 3, 4] # epochs >= h_cut (L3b)
         @test !any(o -> o isa HeightCutoffUpDownOperator, ops_iso)
 
         # 3. 6-taxon heterochronous Skygrid posterior parity (with vs without HeightCutoffUpDownOperator)
