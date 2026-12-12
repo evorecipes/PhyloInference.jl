@@ -340,3 +340,193 @@ Find the Maximum A Posteriori (MAP) phylogeny and parameters maximizing
 optimization with NNI / Narrow-Exchange topology search.
 """
 fit_map(dag::ModelDAG; kwargs...) = _fit_point_estimate(dag; mode=:MAP, kwargs...)
+
+# ==============================================================================
+# H3: Sub-Second ML + Dated Warm-Start (`warmstart_timetree`)
+# ==============================================================================
+
+"""
+    WarmStartResult
+
+Result of [`warmstart_timetree`](@ref): a dated `TimeTree` and near-mode parameter
+estimates (`rate`, `Ne`, `kappa`, `alpha`, `freqs`) for initializing heterochronous
+Bayesian MCMC without lengthy burn-in drift.
+"""
+struct WarmStartResult
+    tree::TimeTree
+    unrooted_tree::UnrootedTree
+    rate::Float64
+    Ne::Float64
+    kappa::Float64
+    alpha::Float64
+    freqs::Vector{Float64}
+    ml_loglik::Float64
+    dated_loglik::Float64
+    elapsed_sec::Float64
+end
+
+function Base.show(io::IO, r::WarmStartResult)
+    print(io, "WarmStartResult(rate=$(round(r.rate, sigdigits=4)), Ne=$(round(r.Ne, sigdigits=4)), kappa=$(round(r.kappa, digits=3)), alpha=$(round(r.alpha, digits=3)), dated_ll=$(round(r.dated_loglik, digits=2)), elapsed=$(round(r.elapsed_sec, digits=3))s)")
+end
+
+"""
+    warmstart_timetree(aln::SiteAlignment, tip_dates::AbstractVector{<:Real};
+                       ncat::Int = 4, gamma_method::Symbol = :median,
+                       use_spr::Bool = false, max_rounds::Int = 3,
+                       max_lbfgs_iters::Int = 30, polish_timetree::Bool = true,
+                       polish_iters::Int = 25, min_gap::Float64 = 1e-3,
+                       min_rate::Float64 = 1e-6, max_rate::Float64 = 0.05,
+                       backend::AbstractLikelihoodBackend = AutoBackend(),
+                       rng::AbstractRNG = MersenneTwister(42)) -> WarmStartResult
+
+Construct a high-likelihood dated initial state for Bayesian phylodynamic MCMC in
+sub-second wall-clock time by combining:
+1. O(N log N) `adaptive_placement_tree` topology construction,
+2. Fast unrooted ML (`fit_ml` with directional Newton on `nt >= 40`) to optimize
+   topology, branch lengths, and substitution/rate parameters,
+3. Root-to-tip dating (`date_unrooted_tree`) + exact constant-coalescent MLE `Ne`,
+4. Optional analytical-gradient L-BFGS polish of `TimeTree` internal heights, clock
+   rate, and substitution parameters.
+"""
+function warmstart_timetree(
+    aln::SiteAlignment,
+    tip_dates::AbstractVector{<:Real};
+    ncat::Int = 4,
+    gamma_method::Symbol = :median,
+    optimize_topology::Bool = true,
+    use_spr::Bool = false,
+    max_rounds::Int = 1,
+    max_lbfgs_iters::Int = 15,
+    polish_timetree::Bool = true,
+    polish_iters::Int = 15,
+    min_gap::Float64 = 1e-3,
+    min_rate::Float64 = 1e-6,
+    max_rate::Float64 = 0.05,
+    backend::AbstractLikelihoodBackend = AutoBackend(),
+    rng::AbstractRNG = MersenneTwister(42)
+)::WarmStartResult
+    t0 = time()
+    nt = ntaxa(aln)
+    length(tip_dates) == nt || error("tip_dates length ($(length(tip_dates))) != ntips ($nt)")
+
+    ut0 = adaptive_placement_tree(aln; rng = rng)
+    emp_pi = clamp.(empirical_frequencies(aln), 1e-3, 1.0)
+    emp_pi ./= sum(emp_pi)
+
+    # Analytical-adjoint L-BFGS (`fit_ml` / `_optimize_continuous_lbfgs!`) requires
+    # `TreeLikelihoodCache` (`NativeBackend`) or `BeagleTreeLikelihoodCache`.
+    grad_backend = (backend isa ExactRepeatBackend || backend isa AutoBackend) ? NativeBackend() : backend
+
+    # 1. Fast unrooted ML for topology, branch lengths, kappa, alpha
+    dag_u = ModelDAG()
+    add_constant!(dag_u, :pi, emp_pi)
+    add_stochastic!(dag_u, :tree, Symbol[], _ -> UniformTreePrior(); init = copy(ut0))
+    if aln.alphabet isa Union{DNAAlphabet, RNAAlphabet}
+        add_stochastic!(dag_u, :kappa, Symbol[], _ -> LogNormal(log(2.0), 1.5); init = 2.0)
+        add_deterministic!(dag_u, :sub, [:kappa, :pi], x -> HKY85(x[:kappa], x[:pi]))
+    elseif aln.alphabet isa AAAlphabet
+        add_deterministic!(dag_u, :sub, Symbol[], _ -> LG())
+    else
+        add_stochastic!(dag_u, :kappa, Symbol[], _ -> LogNormal(log(2.0), 1.5); init = 2.0)
+        add_stochastic!(dag_u, :omega, Symbol[], _ -> LogNormal(log(0.3), 1.5); init = 0.3)
+        add_deterministic!(dag_u, :sub, [:kappa, :omega, :pi], x -> GY94(x[:kappa], x[:omega], x[:pi]))
+    end
+
+    use_gamma = (ncat > 1) && !(aln.alphabet isa CodonAlphabet)
+    if use_gamma
+        add_stochastic!(dag_u, :alpha, Symbol[], _ -> LogNormal(log(0.5), 1.5); init = 0.5)
+        add_deterministic!(dag_u, :rates, [:alpha], x -> DiscreteGamma(x[:alpha], ncat; method = gamma_method))
+    else
+        add_deterministic!(dag_u, :rates, Symbol[], _ -> ConstantSiteRates())
+    end
+    add_stochastic!(dag_u, :lik, [:tree, :sub, :rates],
+        x -> PhyloCTMC(x[:tree], x[:sub]; rate_model = x[:rates], backend = grad_backend))
+    clamp!(dag_u, :lik, aln)
+    evaluate!(dag_u; force_full = true)
+
+    res_ml = fit_ml(
+        dag_u;
+        optimize_topology = optimize_topology,
+        use_directional = (nt >= 40),
+        use_spr = use_spr,
+        max_rounds = max_rounds,
+        max_lbfgs_iters = max_lbfgs_iters,
+        tol = 1e-2
+    )
+
+    ut_ml = res_ml.trees[:tree]::UnrootedTree
+    kappa_hat = haskey(res_ml.params, :kappa) ? Float64(res_ml.params[:kappa]) : 2.0
+    alpha_hat = haskey(res_ml.params, :alpha) ? Float64(res_ml.params[:alpha]) : 0.5
+    omega_hat = haskey(res_ml.params, :omega) ? Float64(res_ml.params[:omega]) : 0.3
+    ml_ll = res_ml.loglikelihood
+
+    # 2. Root & date unrooted ML tree; scale-consistent initial rate & exact MLE Ne
+    tr_dated = date_unrooted_tree(ut_ml, tip_dates; min_gap = min_gap)
+    tot_gen = 0.0
+    r_u = root_node(ut_ml)
+    for u in 1:ntotal_nodes(ut_ml)
+        u == r_u && continue
+        tot_gen += max(ut_ml.branch_length[u], 0.0)
+    end
+    tot_time = 0.0
+    r_t = root_node(tr_dated)
+    for u in 1:ntotal_nodes(tr_dated)
+        u == r_t && continue
+        tot_time += max(tr_dated.branch_length[u], 0.0)
+    end
+    rate_hat = clamp(tot_gen / max(tot_time, 1e-6), min_rate, max_rate)
+    Ne_hat = clamp(coalescent_intensity(tr_dated) / max(nt - 1, 1), 1e-3, 1e6)
+
+    # 3. Optional fast analytical-gradient TimeTree polish (heights + rate + kappa/alpha)
+    dated_ll = -Inf
+    if polish_timetree
+        dag_t = ModelDAG()
+        add_constant!(dag_t, :pi, emp_pi)
+        add_stochastic!(dag_t, :Ne, Symbol[], _ -> LogNormal(log(Ne_hat), 2.0); init = Ne_hat)
+        add_stochastic!(dag_t, :tree, [:Ne], x -> ConstantCoalescentPrior(x[:Ne]); init = copy(tr_dated))
+        add_stochastic!(dag_t, :rate, Symbol[], _ -> LogNormal(log(rate_hat), 2.0); init = rate_hat)
+        add_deterministic!(dag_t, :clock, [:rate], x -> StrictClock(x[:rate]))
+
+        if aln.alphabet isa Union{DNAAlphabet, RNAAlphabet}
+            k0 = clamp(kappa_hat, 0.05, 200.0)
+            add_stochastic!(dag_t, :kappa, Symbol[], _ -> LogNormal(log(k0), 2.0); init = k0)
+            add_deterministic!(dag_t, :sub, [:kappa, :pi], x -> HKY85(x[:kappa], x[:pi]))
+        elseif aln.alphabet isa AAAlphabet
+            add_deterministic!(dag_t, :sub, Symbol[], _ -> LG())
+        else
+            k0 = clamp(kappa_hat, 0.05, 200.0)
+            w0 = clamp(omega_hat, 0.01, 20.0)
+            add_stochastic!(dag_t, :kappa, Symbol[], _ -> LogNormal(log(k0), 2.0); init = k0)
+            add_stochastic!(dag_t, :omega, Symbol[], _ -> LogNormal(log(w0), 2.0); init = w0)
+            add_deterministic!(dag_t, :sub, [:kappa, :omega, :pi], x -> GY94(x[:kappa], x[:omega], x[:pi]))
+        end
+
+        if use_gamma
+            a0 = clamp(alpha_hat, 0.02, 50.0)
+            add_stochastic!(dag_t, :alpha, Symbol[], _ -> LogNormal(log(a0), 2.0); init = a0)
+            add_deterministic!(dag_t, :rates, [:alpha], x -> DiscreteGamma(x[:alpha], ncat; method = gamma_method))
+        else
+            add_deterministic!(dag_t, :rates, Symbol[], _ -> ConstantSiteRates())
+        end
+        add_stochastic!(dag_t, :lik, [:tree, :sub, :rates, :clock],
+            x -> PhyloCTMC(x[:tree], x[:sub]; rate_model = x[:rates], clock = x[:clock], backend = grad_backend))
+        clamp!(dag_t, :lik, aln)
+
+        evaluate!(dag_t; force_full = true)
+        _optimize_continuous_lbfgs!(dag_t; include_prior = true, include_trees = true, max_iters = polish_iters, g_tol = 1e-2)
+        tr_dated = copy(dag_t[:tree]::TimeTree)
+        rate_hat = clamp(Float64(dag_t[:rate]), min_rate, max_rate)
+        Ne_hat = clamp(coalescent_intensity(tr_dated) / max(nt - 1, 1), 1e-3, 1e6)
+        if haskey(dag_t.nodes, :kappa); kappa_hat = Float64(dag_t[:kappa]); end
+        if haskey(dag_t.nodes, :alpha); alpha_hat = Float64(dag_t[:alpha]); end
+        dated_ll = loglikelihood(dag_t)
+    end
+
+    kappa_hat = clamp(kappa_hat, 0.1, 50.0)
+    alpha_hat = clamp(alpha_hat, 0.05, 20.0)
+
+    return WarmStartResult(
+        tr_dated, ut_ml, rate_hat, Ne_hat, kappa_hat, alpha_hat, emp_pi,
+        ml_ll, dated_ll, time() - t0
+    )
+end
