@@ -560,7 +560,31 @@ function _repeat_contract_dna4_ii!(
     return scaled_any
 end
 
-"""General arbitrary-state (DNA partial-ambig, 20-state AA, 61-state Codon) binary contraction on 1:nq."""
+@inline function _small_matvec_col!(
+    m::Matrix{Float64}, P::Array{Float64, 3}, f::Array{Float64, 3},
+    rc::Vector{Int32}, nq::Int, ns::Int, c::Int
+)
+    # Column-oriented SIMD matvec: m[s, q] = sum_j P[s, j, c] * f[j, rc[q], c]
+    # Zero gather copy and zero BLAS dispatch overhead for small nq (e.g. AA nq <= 16).
+    @inbounds for q in 1:nq
+        q_c = Int(rc[q])
+        f1 = f[1, q_c, c]
+        @simd for s in 1:ns
+            m[s, q] = P[s, 1, c] * f1
+        end
+        for j in 2:ns
+            fj = f[j, q_c, c]
+            fj == 0.0 && continue
+            @simd for s in 1:ns
+                m[s, q] = muladd(P[s, j, c], fj, m[s, q])
+            end
+        end
+    end
+end
+
+"""General arbitrary-state (DNA partial-ambig, 20-state AA, 61-state Codon) binary contraction on 1:nq.
+Exploits compact tip state lookups (O(ns) instead of O(ns^2) BLAS dgemm!) and avoids
+small-nq BLAS dispatch overhead via column-oriented SIMD matvec for AA/Codon."""
 function _repeat_contract_general!(
     cache::SiteRepeatLikelihoodCache,
     out_p::Array{Float64, 3}, out_sc::Matrix{Float64},
@@ -575,54 +599,145 @@ function _repeat_contract_general!(
     P2 = cache.P_bufs[c2]
     is_t1 = c1 <= nt
     is_t2 = c2 <= nt
+    comp1 = is_t1 && cache.tip_is_compact[c1]
+    comp2 = is_t2 && cache.tip_is_compact[c2]
+    scaled_any = false
+
+    # Fast Path 1: Compact Tip × Compact Tip -> pure O(ns) column lookup product (zero BLAS!)
+    if comp1 && comp2
+        st1 = cache.tip_uniq_state[c1]
+        st2 = cache.tip_uniq_state[c2]
+        @inbounds for c in 1:nc
+            for q in 1:nq
+                s1 = Int(st1[rc1[q]])
+                s2 = Int(st2[rc2[q]])
+                mmax = 0.0
+                for s in 1:ns
+                    v = P1[s, s1, c] * P2[s, s2, c]
+                    out_p[s, q, c] = v
+                    if v > mmax; mmax = v; end
+                end
+                if mmax > 0.0 && mmax < _SCALE_THRESHOLD
+                    invm = 1.0 / mmax
+                    @simd for s in 1:ns; out_p[s, q, c] *= invm; end
+                    out_sc[q, c] = log(mmax)
+                    scaled_any = true
+                else
+                    out_sc[q, c] = 0.0
+                end
+            end
+        end
+        return scaled_any
+    end
+
+    # Fast Path 2: Compact Tip × Internal (or Internal × Compact Tip) -> skip BLAS on tip side!
+    if (comp1 && !is_t2) || (comp2 && !is_t1)
+        P_t, st_t, rc_t, P_i, f_i, sc_i, rc_i = comp1 ?
+            (P1, cache.tip_uniq_state[c1], rc1, P2, cache.partials[c2][cache.active_slot[c2]], cache.cum_scales[c2][cache.active_slot[c2]], rc2) :
+            (P2, cache.tip_uniq_state[c2], rc2, P1, cache.partials[c1][cache.active_slot[c1]], cache.cum_scales[c1][cache.active_slot[c1]], rc1)
+        use_small = (ns <= 20 && nq <= 16) || (ns > 20 && nq <= 4)
+        in_i = view(cache.blas_in1, :, 1:nq)
+        m_i = view(cache.blas_msg1, :, 1:nq)
+        @inbounds for c in 1:nc
+            if use_small
+                _small_matvec_col!(cache.blas_msg1, P_i, f_i, rc_i, nq, ns, c)
+            else
+                for q in 1:nq
+                    qi = Int(rc_i[q])
+                    @simd for s in 1:ns; in_i[s, q] = f_i[s, qi, c]; end
+                end
+                mul!(m_i, view(P_i, :, 1:ns, c), in_i)
+            end
+            for q in 1:nq
+                st = Int(st_t[rc_t[q]])
+                mmax = 0.0
+                for s in 1:ns
+                    v = P_t[s, st, c] * cache.blas_msg1[s, q]
+                    out_p[s, q, c] = v
+                    if v > mmax; mmax = v; end
+                end
+                sc = sc_i[rc_i[q], c]
+                if mmax > 0.0 && mmax < _SCALE_THRESHOLD
+                    invm = 1.0 / mmax
+                    @simd for s in 1:ns; out_p[s, q, c] *= invm; end
+                    sc += log(mmax)
+                    scaled_any = true
+                end
+                out_sc[q, c] = sc
+            end
+        end
+        return scaled_any
+    end
+
+    # Fast Path 3: Internal × Internal (and general partial-ambiguity tips)
     f1_tip = is_t1 ? cache.tip_uniq_partials[c1] : nothing
     f2_tip = is_t2 ? cache.tip_uniq_partials[c2] : nothing
     f1_int = is_t1 ? nothing : cache.partials[c1][cache.active_slot[c1]]
     f2_int = is_t2 ? nothing : cache.partials[c2][cache.active_slot[c2]]
     sc1 = is_t1 ? nothing : cache.cum_scales[c1][cache.active_slot[c1]]
     sc2 = is_t2 ? nothing : cache.cum_scales[c2][cache.active_slot[c2]]
+    use_small = !is_t1 && !is_t2 && ((ns <= 20 && nq <= 16) || (ns > 20 && nq <= 4))
 
     in1 = view(cache.blas_in1, :, 1:nq)
     in2 = view(cache.blas_in2, :, 1:nq)
     m1 = view(cache.blas_msg1, :, 1:nq)
     m2 = view(cache.blas_msg2, :, 1:nq)
-    scaled_any = false
 
     @inbounds for c in 1:nc
-        if is_t1
-            ft1 = f1_tip::Matrix{Float64}
-            for q in 1:nq
-                q1 = rc1[q]
-                for s in 1:ns; in1[s, q] = ft1[s, q1]; end
-            end
+        if use_small
+            _small_matvec_col!(cache.blas_msg1, P1, f1_int::Array{Float64, 3}, rc1, nq, ns, c)
+            _small_matvec_col!(cache.blas_msg2, P2, f2_int::Array{Float64, 3}, rc2, nq, ns, c)
         else
-            fi1 = f1_int::Array{Float64, 3}
-            for q in 1:nq
-                q1 = rc1[q]
-                for s in 1:ns; in1[s, q] = fi1[s, q1, c]; end
+            if comp1
+                st1 = cache.tip_uniq_state[c1]
+                for q in 1:nq
+                    s1 = Int(st1[rc1[q]])
+                    @simd for s in 1:ns; m1[s, q] = P1[s, s1, c]; end
+                end
+            else
+                if is_t1
+                    ft1 = f1_tip::Matrix{Float64}
+                    for q in 1:nq
+                        q1 = rc1[q]
+                        @simd for s in 1:ns; in1[s, q] = ft1[s, q1]; end
+                    end
+                else
+                    fi1 = f1_int::Array{Float64, 3}
+                    for q in 1:nq
+                        q1 = rc1[q]
+                        @simd for s in 1:ns; in1[s, q] = fi1[s, q1, c]; end
+                    end
+                end
+                mul!(m1, view(P1, :, 1:ns, c), in1)
+            end
+            if comp2
+                st2 = cache.tip_uniq_state[c2]
+                for q in 1:nq
+                    s2 = Int(st2[rc2[q]])
+                    @simd for s in 1:ns; m2[s, q] = P2[s, s2, c]; end
+                end
+            else
+                if is_t2
+                    ft2 = f2_tip::Matrix{Float64}
+                    for q in 1:nq
+                        q2 = rc2[q]
+                        @simd for s in 1:ns; in2[s, q] = ft2[s, q2]; end
+                    end
+                else
+                    fi2 = f2_int::Array{Float64, 3}
+                    for q in 1:nq
+                        q2 = rc2[q]
+                        @simd for s in 1:ns; in2[s, q] = fi2[s, q2, c]; end
+                    end
+                end
+                mul!(m2, view(P2, :, 1:ns, c), in2)
             end
         end
-        if is_t2
-            ft2 = f2_tip::Matrix{Float64}
-            for q in 1:nq
-                q2 = rc2[q]
-                for s in 1:ns; in2[s, q] = ft2[s, q2]; end
-            end
-        else
-            fi2 = f2_int::Array{Float64, 3}
-            for q in 1:nq
-                q2 = rc2[q]
-                for s in 1:ns; in2[s, q] = fi2[s, q2, c]; end
-            end
-        end
-
-        mul!(m1, view(P1, :, 1:ns, c), in1)
-        mul!(m2, view(P2, :, 1:ns, c), in2)
 
         for q in 1:nq
             mmax = 0.0
             for s in 1:ns
-                v = m1[s, q] * m2[s, q]
+                v = cache.blas_msg1[s, q] * cache.blas_msg2[s, q]
                 out_p[s, q, c] = v
                 if v > mmax; mmax = v; end
             end
@@ -630,7 +745,7 @@ function _repeat_contract_general!(
                  (is_t2 ? 0.0 : (sc2::Matrix{Float64})[rc2[q], c])
             if mmax > 0.0 && mmax < _SCALE_THRESHOLD
                 invm = 1.0 / mmax
-                for s in 1:ns; out_p[s, q, c] *= invm; end
+                @simd for s in 1:ns; out_p[s, q, c] *= invm; end
                 sc += log(mmax)
                 scaled_any = true
             end
@@ -1296,6 +1411,42 @@ function tree_loglikelihood!(
     empty!(dense_dirty)
     pi_single = is_mix ? nothing : frequencies(sub_model)
     r = root_node(tree)
+
+    # I3: For high-state models (20-state AA, 61-state Codon), precompute dirty branch
+    # transition matrices P_bufs[v] in parallel across threads before Stage A!
+    if use_threads && ns >= 20 && length(dirty_nodes) >= 6
+        dirty_br = cache.stack_buf
+        n_db = 0
+        @inbounds for u in dirty_nodes
+            for v in tree.children[u]
+                sv = cache.subs_buf[v]
+                if sv < 0.0 || !isfinite(sv)
+                    cache.last_loglik = -Inf
+                    return -Inf
+                end
+                if model_changed || sv != last_P[v]
+                    n_db += 1
+                    dirty_br[n_db] = v
+                end
+            end
+        end
+        if n_db >= 6
+            Threads.@threads :static for idx in 1:n_db
+                @inbounds begin
+                    v = dirty_br[idx]
+                    sv = cache.subs_buf[v]
+                    P_v = cache.P_bufs[v]
+                    if is_mix
+                        _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
+                    else
+                        _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+                    end
+                    last_P[v] = sv
+                end
+            end
+            model_changed = false
+        end
+    end
 
     # Stage A: Resolve P_bufs & repeat maps in postorder; contract compressed lower nodes serially
     # and queue dense near-root nodes for single-barrier multi-threaded SIMD execution (Stage B)!

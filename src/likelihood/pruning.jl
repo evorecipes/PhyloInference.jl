@@ -1128,15 +1128,42 @@ function tree_loglikelihood!(
     # 1. Zero-allocation dirty postorder traversal + cached transition probability matrices!
     dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, force_full)
     last_P = cache.last_P_subs
-    @inbounds for u in dirty_nodes
-        cache.active_slot[u] = 3 - cache.active_slot[u]
-        for v in tree.children[u]
-            sv = cache.subs_buf[v]
-            if sv < 0.0 || !isfinite(sv)
-                cache.last_loglik = -Inf
-                return -Inf
+    nt_avail = cache.threaded ? Threads.nthreads() : 1
+    if nt_avail > 1 && ns >= 20 && length(dirty_nodes) >= 6
+        dirty_br = cache.stack_buf
+        n_db = 0
+        @inbounds for u in dirty_nodes
+            cache.active_slot[u] = 3 - cache.active_slot[u]
+            for v in tree.children[u]
+                sv = cache.subs_buf[v]
+                if sv < 0.0 || !isfinite(sv)
+                    cache.last_loglik = -Inf
+                    return -Inf
+                end
+                if model_changed || sv != last_P[v]
+                    n_db += 1
+                    dirty_br[n_db] = v
+                end
             end
-            if model_changed || sv != last_P[v]
+        end
+        if n_db >= 6
+            Threads.@threads :static for idx in 1:n_db
+                @inbounds begin
+                    v = dirty_br[idx]
+                    sv = cache.subs_buf[v]
+                    P_v = cache.P_bufs[v]
+                    if is_mix
+                        _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
+                    else
+                        _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+                    end
+                    last_P[v] = sv
+                end
+            end
+        else
+            @inbounds for idx in 1:n_db
+                v = dirty_br[idx]
+                sv = cache.subs_buf[v]
                 P_v = cache.P_bufs[v]
                 if is_mix
                     _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
@@ -1146,6 +1173,26 @@ function tree_loglikelihood!(
                 last_P[v] = sv
             end
         end
+    else
+        @inbounds for u in dirty_nodes
+            cache.active_slot[u] = 3 - cache.active_slot[u]
+            for v in tree.children[u]
+                sv = cache.subs_buf[v]
+                if sv < 0.0 || !isfinite(sv)
+                    cache.last_loglik = -Inf
+                    return -Inf
+                end
+                if model_changed || sv != last_P[v]
+                    P_v = cache.P_bufs[v]
+                    if is_mix
+                        _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
+                    else
+                        _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+                    end
+                    last_P[v] = sv
+                end
+            end
+        end
     end
 
     pi_single = is_mix ? nothing : frequencies(sub_model)
@@ -1153,7 +1200,6 @@ function tree_loglikelihood!(
 
     # 2. Execute branchless fused pruning + fast root contraction (single-barrier Threads.@threads)
     n_dirty = length(dirty_nodes)
-    nt_avail = cache.threaded ? Threads.nthreads() : 1
     work_est = n_dirty * np * nc * ns
 
     total_ll = if nt_avail > 1 && np >= 128 && work_est >= 40_000

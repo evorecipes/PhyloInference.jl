@@ -153,19 +153,27 @@ function transition_matrix!(P::AbstractMatrix{Float64}, c::ReversibleEigenCache,
     end
 
     # General S-state path (20 AA / 61 Codon): compute P = (U * diag(exp(λ t))) * Uinv
-    fill!(P, 0.0)
-    @inbounds for k in 1:ns
-        ek = exp(lam[k] * tf)
+    # Column-major j-outermost keeps P[:, j] hot in L1/registers with zero allocations and full thread safety!
+    @inbounds begin
         for j in 1:ns
-            ukj = ek * Uinv[k, j]
+            e1 = exp(lam[1] * tf) * Uinv[1, j]
             @simd for i in 1:ns
-                P[i, j] += U[i, k] * ukj
+                P[i, j] = U[i, 1] * e1
             end
         end
-    end
-    @inbounds for idx in eachindex(P)
-        if P[idx] < 0.0
-            P[idx] = 0.0
+        for k in 2:ns
+            ek = exp(lam[k] * tf)
+            for j in 1:ns
+                ukj = ek * Uinv[k, j]
+                @simd for i in 1:ns
+                    P[i, j] = muladd(U[i, k], ukj, P[i, j])
+                end
+            end
+        end
+        for idx in eachindex(P)
+            if P[idx] < 0.0
+                P[idx] = 0.0
+            end
         end
     end
     return P
