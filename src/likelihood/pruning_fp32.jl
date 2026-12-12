@@ -46,9 +46,17 @@ mutable struct Float32TreeLikelihoodCache <: AbstractLikelihoodCache
     saved_slot::Vector{Int}
     P_bufs::Vector{Array{Float32, 3}}
     P_tmp64::Matrix{Float64}
+    P_tmp64_thr::Vector{Matrix{Float64}}
+    P_work32_thr::Vector{Matrix{Float32}}
+    has_eig_f32::Bool
+    U_f32::Matrix{Float32}
+    Uinv_f32::Matrix{Float32}
+    lam_f32::Vector{Float32}
     last_P_subs::Vector{Float64}
     last_model_hash::UInt64
     msg_bufs::Vector{Array{Float32, 3}}
+    msg1_thr::Vector{Matrix{Float32}}
+    msg2_thr::Vector{Matrix{Float32}}
     subs_buf::Vector{Float64}
     stack_buf::Vector{Int}
     visited_buf::Vector{Bool}
@@ -94,7 +102,6 @@ function Float32TreeLikelihoodCache(
         aln_idx = taxa_map[tip_name]
         st_u = tip_states[u]
         is_comp = true
-        p_arr = Array{Float32, 3}(undef, ns, np, nc)
         tp_mat = pats.tip_partials[aln_idx]
         @inbounds for p in 1:np
             n_ones = 0
@@ -117,14 +124,23 @@ function Float32TreeLikelihoodCache(
                 st_u[p] = Int32(0)
                 is_comp = false
             end
-            for c in 1:nc, s in 1:ns
-                p_arr[s, p, c] = Float32(tp_mat[s, p])
-            end
         end
         tip_is_compact[u] = is_comp
-        sc_arr = zeros(Float32, np, nc)
-        partials[u] = (p_arr, p_arr)
-        cum_scales[u] = (sc_arr, sc_arr)
+        if is_comp
+            # L5c: Compact tips use tip_states[u] exclusively — zero tip-partial RAM!
+            empty_p = Array{Float32, 3}(undef, 0, 0, 0)
+            empty_sc = Matrix{Float32}(undef, 0, 0)
+            partials[u] = (empty_p, empty_p)
+            cum_scales[u] = (empty_sc, empty_sc)
+        else
+            p_arr = Array{Float32, 3}(undef, ns, np, nc)
+            @inbounds for c in 1:nc, p in 1:np, s in 1:ns
+                p_arr[s, p, c] = Float32(tp_mat[s, p])
+            end
+            sc_arr = zeros(Float32, np, nc)
+            partials[u] = (p_arr, p_arr)
+            cum_scales[u] = (sc_arr, sc_arr)
+        end
     end
 
     for u in (nt + 1):ntot
@@ -138,9 +154,14 @@ function Float32TreeLikelihoodCache(
             P_bufs[u][s, ns + 1, c] = 1.0f0
         end
     end
-    # Only allocate msg_bufs when ns != 4 (binary DNA4 kernels are 100% fused in registers!)
-    msg_bufs = ns == 4 ? [Array{Float32, 3}(undef, 0, 0, 0) for _ in 1:ntot] : [Array{Float32, 3}(undef, ns, np, nc) for _ in 1:ntot]
+    # L5a: Per-thread L1/L2-resident msg scratch replaces O(ntot * ns * np * nc) msg_bufs!
+    msg_bufs = [Array{Float32, 3}(undef, 0, 0, 0) for _ in 1:ntot]
     nt_max = max(1, Threads.nthreads())
+    msg_cols = ns == 4 ? 0 : np
+    msg1_thr = [Matrix{Float32}(undef, ns == 4 ? 0 : ns, msg_cols) for _ in 1:nt_max]
+    msg2_thr = [Matrix{Float32}(undef, ns == 4 ? 0 : ns, msg_cols) for _ in 1:nt_max]
+    P_tmp64_thr = [Matrix{Float64}(undef, ns, ns) for _ in 1:nt_max]
+    P_work32_thr = [Matrix{Float32}(undef, ns, ns) for _ in 1:nt_max]
 
     return Float32TreeLikelihoodCache(
         ns, np, nc, nt, ntot,
@@ -149,8 +170,10 @@ function Float32TreeLikelihoodCache(
         partials, cum_scales,
         ones(Int, ntot), ones(Int, ntot),
         P_bufs, Matrix{Float64}(undef, ns, ns),
+        P_tmp64_thr, P_work32_thr,
+        false, Matrix{Float32}(undef, ns, ns), Matrix{Float32}(undef, ns, ns), Vector{Float32}(undef, ns),
         fill(-1.0, ntot), UInt64(0),
-        msg_bufs,
+        msg_bufs, msg1_thr, msg2_thr,
         zeros(Float64, ntot),
         Vector{Int}(undef, ntot),
         falses(ntot),
@@ -190,6 +213,44 @@ function rollback_cache!(cache::Float32TreeLikelihoodCache)
     cache.last_loglik = cache.saved_loglik
     cache.any_scaled = cache.saved_any_scaled
     return cache
+end
+
+@inline function _compute_branch_P_f32_eig!(
+    P_v::Array{Float32, 3},
+    W::Matrix{Float32},
+    U::Matrix{Float32},
+    Uinv::Matrix{Float32},
+    lam::Vector{Float32},
+    rates::Vector{Float64},
+    sv::Float64,
+    nc::Int
+)
+    ns = size(P_v, 1)
+    @inbounds for c in 1:nc
+        t = Float32(sv * rates[c])
+        if t == 0.0f0
+            for j in 1:ns, i in 1:ns
+                P_v[i, j, c] = (i == j) ? 1.0f0 : 0.0f0
+            end
+        else
+            for k in 1:ns
+                ek = exp(t * lam[k])
+                @simd for i in 1:ns
+                    W[i, k] = U[i, k] * ek
+                end
+            end
+            P_c = view(P_v, :, 1:ns, c)
+            mul!(P_c, W, Uinv)
+            for j in 1:ns
+                @simd for i in 1:ns
+                    P_c[i, j] = ifelse(P_c[i, j] > 0.0f0, P_c[i, j], 0.0f0)
+                end
+            end
+        end
+        for i in 1:ns
+            P_v[i, ns + 1, c] = 1.0f0
+        end
+    end
 end
 
 @inline function _compute_branch_P_f32_single!(
@@ -470,19 +531,22 @@ end
 
 @inline function _fuse_bin_gen_f32_tip_int!(
     dst::Array{Float32, 3}, dst_sc::Matrix{Float32},
-    msg2::Array{Float32, 3},
+    msg2::Matrix{Float32},
     P1::Array{Float32, 3}, st1::Vector{Int32},
     P2::Array{Float32, 3}, ch2::Array{Float32, 3}, sc2::Matrix{Float32},
     p_lo::Int, p_hi::Int, ns::Int, nc::Int, track_scale::Bool
 )::Bool
     min_m = Inf32
+    p_len = p_hi - p_lo + 1
+    msg2_v = view(msg2, :, 1:p_len)
     @inbounds for c in 1:nc
-        mul!(view(msg2, :, p_lo:p_hi, c), view(P2, :, 1:ns, c), view(ch2, :, p_lo:p_hi, c))
-        for p in p_lo:p_hi
+        mul!(msg2_v, view(P2, :, 1:ns, c), view(ch2, :, p_lo:p_hi, c))
+        for q in 1:p_len
+            p = p_lo + q - 1
             s1 = st1[p]
             mmax = 0.0f0
             @simd for s in 1:ns
-                v = P1[s, s1, c] * msg2[s, p, c]
+                v = P1[s, s1, c] * msg2[s, q]
                 dst[s, p, c] = v
                 mmax = max(mmax, v)
             end
@@ -504,19 +568,23 @@ end
 
 @inline function _fuse_bin_gen_f32_int_int!(
     dst::Array{Float32, 3}, dst_sc::Matrix{Float32},
-    msg1::Array{Float32, 3}, msg2::Array{Float32, 3},
+    msg1::Matrix{Float32}, msg2::Matrix{Float32},
     P1::Array{Float32, 3}, ch1::Array{Float32, 3}, sc1::Matrix{Float32},
     P2::Array{Float32, 3}, ch2::Array{Float32, 3}, sc2::Matrix{Float32},
     p_lo::Int, p_hi::Int, ns::Int, nc::Int, track_scale::Bool
 )::Bool
     min_m = Inf32
+    p_len = p_hi - p_lo + 1
+    msg1_v = view(msg1, :, 1:p_len)
+    msg2_v = view(msg2, :, 1:p_len)
     @inbounds for c in 1:nc
-        mul!(view(msg1, :, p_lo:p_hi, c), view(P1, :, 1:ns, c), view(ch1, :, p_lo:p_hi, c))
-        mul!(view(msg2, :, p_lo:p_hi, c), view(P2, :, 1:ns, c), view(ch2, :, p_lo:p_hi, c))
-        for p in p_lo:p_hi
+        mul!(msg1_v, view(P1, :, 1:ns, c), view(ch1, :, p_lo:p_hi, c))
+        mul!(msg2_v, view(P2, :, 1:ns, c), view(ch2, :, p_lo:p_hi, c))
+        for q in 1:p_len
+            p = p_lo + q - 1
             mmax = 0.0f0
             @simd for s in 1:ns
-                v = msg1[s, p, c] * msg2[s, p, c]
+                v = msg1[s, q] * msg2[s, q]
                 dst[s, p, c] = v
                 mmax = max(mmax, v)
             end
@@ -541,7 +609,8 @@ end
     u::Int,
     ch::Vector{Int},
     p_lo::Int, p_hi::Int,
-    local_ns::BitVector
+    local_ns::BitVector,
+    msg_buf::Matrix{Float32}
 )::Bool
     ns = cache.nstates
     nc = cache.ncats
@@ -627,12 +696,14 @@ end
         else
             sl_v = cache.active_slot[v]
             chv = cache.partials[v][sl_v]
-            msgv = cache.msg_bufs[v]
+            p_len = p_hi - p_lo + 1
+            msgv = view(msg_buf, :, 1:p_len)
             for c in 1:nc
-                mul!(view(msgv, :, p_lo:p_hi, c), view(Pv, :, 1:ns, c), view(chv, :, p_lo:p_hi, c))
-                for p in p_lo:p_hi
+                mul!(msgv, view(Pv, :, 1:ns, c), view(chv, :, p_lo:p_hi, c))
+                for q in 1:p_len
+                    p = p_lo + q - 1
                     @simd for s in 1:ns
-                        dst[s, p, c] *= msgv[s, p, c]
+                        dst[s, p, c] *= msg_buf[s, q]
                     end
                 end
             end
@@ -659,7 +730,9 @@ function _prune_and_root_f32_range!(
     models::Union{Nothing, Vector{AbstractSubstitutionModel}},
     pi_single::Union{Nothing, Vector{Float64}},
     weights::Vector{Float64},
-    local_ns::BitVector
+    local_ns::BitVector,
+    msg1::Matrix{Float32},
+    msg2::Matrix{Float32}
 )::Tuple{Float64, Bool}
     ns = cache.nstates
     nc = cache.ncats
@@ -704,10 +777,10 @@ function _prune_and_root_f32_range!(
                     u_sc = _fuse_bin_gen_f32_tip_tip!(dst, dst_sc, P1, cache.tip_states[c1], P2, cache.tip_states[c2], p_lo, p_hi, ns, nc, false)
                 elseif comp1
                     sl2 = cache.active_slot[c2]
-                    u_sc = _fuse_bin_gen_f32_tip_int!(dst, dst_sc, cache.msg_bufs[c2], P1, cache.tip_states[c1], P2, cache.partials[c2][sl2], cache.cum_scales[c2][sl2], p_lo, p_hi, ns, nc, has_sc2) || has_sc2
+                    u_sc = _fuse_bin_gen_f32_tip_int!(dst, dst_sc, msg2, P1, cache.tip_states[c1], P2, cache.partials[c2][sl2], cache.cum_scales[c2][sl2], p_lo, p_hi, ns, nc, has_sc2) || has_sc2
                 elseif comp2
                     sl1 = cache.active_slot[c1]
-                    u_sc = _fuse_bin_gen_f32_tip_int!(dst, dst_sc, cache.msg_bufs[c1], P2, cache.tip_states[c2], P1, cache.partials[c1][sl1], cache.cum_scales[c1][sl1], p_lo, p_hi, ns, nc, has_sc1) || has_sc1
+                    u_sc = _fuse_bin_gen_f32_tip_int!(dst, dst_sc, msg1, P2, cache.tip_states[c2], P1, cache.partials[c1][sl1], cache.cum_scales[c1][sl1], p_lo, p_hi, ns, nc, has_sc1) || has_sc1
                 else
                     sl1 = cache.active_slot[c1]; sl2 = cache.active_slot[c2]
                     if has_sc1 && !has_sc2
@@ -717,11 +790,11 @@ function _prune_and_root_f32_range!(
                         sc1_z = cache.cum_scales[c1][sl1]
                         for c in 1:nc, p in p_lo:p_hi; sc1_z[p, c] = 0.0f0; end
                     end
-                    u_sc = _fuse_bin_gen_f32_int_int!(dst, dst_sc, cache.msg_bufs[c1], cache.msg_bufs[c2], P1, cache.partials[c1][sl1], cache.cum_scales[c1][sl1], P2, cache.partials[c2][sl2], cache.cum_scales[c2][sl2], p_lo, p_hi, ns, nc, has_any) || has_any
+                    u_sc = _fuse_bin_gen_f32_int_int!(dst, dst_sc, msg1, msg2, P1, cache.partials[c1][sl1], cache.cum_scales[c1][sl1], P2, cache.partials[c2][sl2], cache.cum_scales[c2][sl2], p_lo, p_hi, ns, nc, has_any) || has_any
                 end
             end
         else
-            u_sc = _fuse_multi_f32_slice!(cache, u, ch, p_lo, p_hi, local_ns)
+            u_sc = _fuse_multi_f32_slice!(cache, u, ch, p_lo, p_hi, local_ns, msg1)
         end
         local_ns[u] = u_sc
     end
@@ -877,70 +950,95 @@ function tree_loglikelihood!(
     if model_changed
         cache.last_model_hash = mhash
         fill!(cache.last_P_subs, -1.0)
+        cache.has_eig_f32 = false
+        if !is_mix && ns >= 8 && !(sub_model isa DiscreteTraitModel && !sub_model.symmetric)
+            try
+                ec = eigen_cache(sub_model)
+                @inbounds for j in 1:ns
+                    cache.lam_f32[j] = Float32(ec.lambda[j])
+                    for i in 1:ns
+                        cache.U_f32[i, j] = Float32(ec.U[i, j])
+                        cache.Uinv_f32[i, j] = Float32(ec.Uinv[i, j])
+                    end
+                end
+                cache.has_eig_f32 = true
+            catch
+                cache.has_eig_f32 = false
+            end
+        end
     end
 
     dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, force_full)
     last_P = cache.last_P_subs
     nt_avail = cache.threaded ? Threads.nthreads() : 1
+    n_dirty = length(dirty_nodes)
+    work_est = n_dirty * np * nc * ns
+    do_thr_prune = (nt_avail > 1 && np >= 128 && work_est >= 40_000)
+    do_thr_P = (nt_avail > 1 && ns >= 20 && n_dirty >= 6)
 
-    # Compute P_bufs (threaded across branches for ns >= 20, matching I3!)
-    if nt_avail > 1 && ns >= 20 && length(dirty_nodes) >= 6
-        dirty_br = cache.stack_buf
-        n_db = 0
-        @inbounds for u in dirty_nodes
-            cache.active_slot[u] = 3 - cache.active_slot[u]
-            for v in tree.children[u]
-                sv = cache.subs_buf[v]
-                if sv < 0.0 || !isfinite(sv)
-                    cache.last_loglik = -Inf
-                    return -Inf
-                end
-                if model_changed || sv != last_P[v]
-                    n_db += 1
-                    dirty_br[n_db] = v
+    # Single BLAS.set_num_threads(1) guard covering BOTH threaded P_bufs AND threaded pruning!
+    need_blas_guard = (ns > 4) && (do_thr_prune || do_thr_P)
+    old_blas_threads = need_blas_guard ? BLAS.get_num_threads() : 1
+    if need_blas_guard && old_blas_threads > 1
+        BLAS.set_num_threads(1)
+    end
+
+    total_ll = try
+        # 1. Compute P_bufs (pure-FP32 SGEMM eigensystem + preallocated per-thread scratch!)
+        if do_thr_P
+            dirty_br = cache.stack_buf
+            length(dirty_br) < cache.ntotal && resize!(dirty_br, cache.ntotal)
+            n_db = 0
+            @inbounds for u in dirty_nodes
+                cache.active_slot[u] = 3 - cache.active_slot[u]
+                for v in tree.children[u]
+                    sv = cache.subs_buf[v]
+                    if sv < 0.0 || !isfinite(sv)
+                        cache.last_loglik = -Inf
+                        return -Inf
+                    end
+                    if model_changed || sv != last_P[v]
+                        n_db += 1
+                        dirty_br[n_db] = v
+                    end
                 end
             end
-        end
-        if n_db >= 6
-            Threads.@threads :static for idx in 1:n_db
-                @inbounds begin
+            if n_db >= 6
+                n_pw = min(nt_avail, n_db)
+                while length(cache.P_work32_thr) < n_pw
+                    push!(cache.P_work32_thr, Matrix{Float32}(undef, ns, ns))
+                    push!(cache.P_tmp64_thr, Matrix{Float64}(undef, ns, ns))
+                end
+                use_eig = cache.has_eig_f32
+                Threads.@threads :static for tid in 1:n_pw
+                    b_lo = ((tid - 1) * n_db) ÷ n_pw + 1
+                    b_hi = (tid * n_db) ÷ n_pw
+                    W32_t = cache.P_work32_thr[tid]
+                    P64_t = cache.P_tmp64_thr[tid]
+                    @inbounds for idx in b_lo:b_hi
+                        v = dirty_br[idx]
+                        sv = cache.subs_buf[v]
+                        P_v = cache.P_bufs[v]
+                        if use_eig
+                            _compute_branch_P_f32_eig!(P_v, W32_t, cache.U_f32, cache.Uinv_f32, cache.lam_f32, rates, sv, nc)
+                        elseif is_mix
+                            _compute_branch_P_f32_mix!(P_v, P64_t, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
+                        else
+                            _compute_branch_P_f32_single!(P_v, P64_t, sub_model, rates, sv, nc)
+                        end
+                        last_P[v] = sv
+                    end
+                end
+            else
+                use_eig = cache.has_eig_f32
+                W32 = cache.P_work32_thr[1]
+                @inbounds for idx in 1:n_db
                     v = dirty_br[idx]
                     sv = cache.subs_buf[v]
                     P_v = cache.P_bufs[v]
-                    P_loc = Matrix{Float64}(undef, ns, ns)
-                    if is_mix
-                        _compute_branch_P_f32_mix!(P_v, P_loc, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
-                    else
-                        _compute_branch_P_f32_single!(P_v, P_loc, sub_model, rates, sv, nc)
-                    end
-                    last_P[v] = sv
-                end
-            end
-        else
-            @inbounds for idx in 1:n_db
-                v = dirty_br[idx]
-                sv = cache.subs_buf[v]
-                P_v = cache.P_bufs[v]
-                if is_mix
-                    _compute_branch_P_f32_mix!(P_v, cache.P_tmp64, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
-                else
-                    _compute_branch_P_f32_single!(P_v, cache.P_tmp64, sub_model, rates, sv, nc)
-                end
-                last_P[v] = sv
-            end
-        end
-    else
-        @inbounds for u in dirty_nodes
-            cache.active_slot[u] = 3 - cache.active_slot[u]
-            for v in tree.children[u]
-                sv = cache.subs_buf[v]
-                if sv < 0.0 || !isfinite(sv)
-                    cache.last_loglik = -Inf
-                    return -Inf
-                end
-                if model_changed || sv != last_P[v]
-                    P_v = cache.P_bufs[v]
-                    if is_mix
+                    if use_eig
+                        _compute_branch_P_f32_eig!(P_v, W32, cache.U_f32, cache.Uinv_f32, cache.lam_f32, rates, sv, nc)
+                    elseif is_mix
                         _compute_branch_P_f32_mix!(P_v, cache.P_tmp64, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
                     else
                         _compute_branch_P_f32_single!(P_v, cache.P_tmp64, sub_model, rates, sv, nc)
@@ -948,73 +1046,96 @@ function tree_loglikelihood!(
                     last_P[v] = sv
                 end
             end
-        end
-    end
-
-    pi_single = is_mix ? nothing : frequencies(sub_model)
-    n_dirty = length(dirty_nodes)
-    work_est = n_dirty * np * nc * ns
-
-    total_ll = if nt_avail > 1 && np >= 128 && work_est >= 40_000
-        n_workers = min(nt_avail, max(1, np ÷ 64))
-        if length(cache.local_ll) < n_workers
-            resize!(cache.local_ll, n_workers)
-            resize!(cache.worker_scaled, n_workers)
-            while length(cache.worker_node_scaled) < n_workers
-                push!(cache.worker_node_scaled, falses(cache.ntotal))
+        else
+            use_eig = cache.has_eig_f32
+            W32 = cache.P_work32_thr[1]
+            @inbounds for u in dirty_nodes
+                cache.active_slot[u] = 3 - cache.active_slot[u]
+                for v in tree.children[u]
+                    sv = cache.subs_buf[v]
+                    if sv < 0.0 || !isfinite(sv)
+                        cache.last_loglik = -Inf
+                        return -Inf
+                    end
+                    if model_changed || sv != last_P[v]
+                        P_v = cache.P_bufs[v]
+                        if use_eig
+                            _compute_branch_P_f32_eig!(P_v, W32, cache.U_f32, cache.Uinv_f32, cache.lam_f32, rates, sv, nc)
+                        elseif is_mix
+                            _compute_branch_P_f32_mix!(P_v, cache.P_tmp64, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
+                        else
+                            _compute_branch_P_f32_single!(P_v, cache.P_tmp64, sub_model, rates, sv, nc)
+                        end
+                        last_P[v] = sv
+                    end
+                end
             end
         end
-        old_blas_threads = (ns > 4) ? BLAS.get_num_threads() : 1
-        if ns > 4 && old_blas_threads > 1
-            BLAS.set_num_threads(1)
-        end
-        try
+
+        pi_single = is_mix ? nothing : frequencies(sub_model)
+
+        # 2. Prune + root reduction using per-thread L1/L2-resident msg1_thr, msg2_thr
+        if do_thr_prune
+            n_workers = min(nt_avail, max(1, np ÷ 64))
+            if length(cache.local_ll) < n_workers
+                resize!(cache.local_ll, n_workers)
+                resize!(cache.worker_scaled, n_workers)
+                while length(cache.worker_node_scaled) < n_workers
+                    push!(cache.worker_node_scaled, falses(cache.ntotal))
+                end
+                while length(cache.msg1_thr) < n_workers
+                    push!(cache.msg1_thr, Matrix{Float32}(undef, ns == 4 ? 0 : ns, ns == 4 ? 0 : np))
+                    push!(cache.msg2_thr, Matrix{Float32}(undef, ns == 4 ? 0 : ns, ns == 4 ? 0 : np))
+                end
+            end
             Threads.@threads :static for tid in 1:n_workers
                 p_lo = ((tid - 1) * np) ÷ n_workers + 1
                 p_hi = (tid * np) ÷ n_workers
                 ll_t, sc_t = _prune_and_root_f32_range!(
                     cache, tree, dirty_nodes, p_lo, p_hi,
-                    is_mix, models, pi_single, weights, cache.worker_node_scaled[tid]
+                    is_mix, models, pi_single, weights, cache.worker_node_scaled[tid],
+                    cache.msg1_thr[tid], cache.msg2_thr[tid]
                 )
                 cache.local_ll[tid] = ll_t
                 cache.worker_scaled[tid] = sc_t
             end
-        finally
-            if ns > 4 && old_blas_threads > 1
-                BLAS.set_num_threads(old_blas_threads)
+            s_ll = 0.0
+            any_sc = false
+            @inbounds for u in dirty_nodes
+                sl_u = cache.active_slot[u]
+                u_sc = false
+                for tid in 1:n_workers
+                    u_sc |= cache.worker_node_scaled[tid][u]
+                end
+                cache.node_scaled[sl_u, u] = u_sc
+                any_sc |= u_sc
             end
-        end
-        s_ll = 0.0
-        any_sc = false
-        @inbounds for u in dirty_nodes
-            sl_u = cache.active_slot[u]
-            u_sc = false
-            for tid in 1:n_workers
-                u_sc |= cache.worker_node_scaled[tid][u]
+            @inbounds for tid in 1:n_workers
+                s_ll += cache.local_ll[tid]
+                any_sc |= cache.worker_scaled[tid]
             end
-            cache.node_scaled[sl_u, u] = u_sc
-            any_sc |= u_sc
+            cache.any_scaled = any_sc
+            s_ll
+        else
+            wns = cache.worker_node_scaled[1]
+            ll_s, sc_s = _prune_and_root_f32_range!(
+                cache, tree, dirty_nodes, 1, np,
+                is_mix, models, pi_single, weights, wns,
+                cache.msg1_thr[1], cache.msg2_thr[1]
+            )
+            any_sc = sc_s
+            @inbounds for u in dirty_nodes
+                u_sc = wns[u]
+                cache.node_scaled[cache.active_slot[u], u] = u_sc
+                any_sc |= u_sc
+            end
+            cache.any_scaled = any_sc
+            ll_s
         end
-        @inbounds for tid in 1:n_workers
-            s_ll += cache.local_ll[tid]
-            any_sc |= cache.worker_scaled[tid]
+    finally
+        if need_blas_guard && old_blas_threads > 1
+            BLAS.set_num_threads(old_blas_threads)
         end
-        cache.any_scaled = any_sc
-        s_ll
-    else
-        wns = cache.worker_node_scaled[1]
-        ll_s, sc_s = _prune_and_root_f32_range!(
-            cache, tree, dirty_nodes, 1, np,
-            is_mix, models, pi_single, weights, wns
-        )
-        any_sc = sc_s
-        @inbounds for u in dirty_nodes
-            u_sc = wns[u]
-            cache.node_scaled[cache.active_slot[u], u] = u_sc
-            any_sc |= u_sc
-        end
-        cache.any_scaled = any_sc
-        ll_s
     end
 
     if !isfinite(total_ll)
