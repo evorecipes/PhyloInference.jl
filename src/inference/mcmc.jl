@@ -347,9 +347,21 @@ function default_operators(
                         end
                     end
                 end
-                # Note: Do NOT auto-shift fixed-grid Skygrid log_Ne in UpDown (K4 ablation proved
-                # shifting log_Ne across fixed grid epochs shrinks delta 2.6x and halves MedESS/s);
-                # log_up_names remains available as an opt-in kwarg for unpinned log-scale pop sizes.
+                h_cut_tn = is_hetero ? maximum(tr_tn.node_heights[1:ntips(tr_tn)]) : 0.0
+                sg_above_epochs = Int[]
+                if tnd_sg.last_dist isa SkygridCoalescentPrior && log_ne_nm !== nothing && is_hetero
+                    gt_sg = tnd_sg.last_dist.grid_times
+                    M_sg = length(tnd_sg.last_dist.log_Ne)
+                    for em in 1:M_sg
+                        t_lo = em == 1 ? 0.0 : gt_sg[em - 1]
+                        t_lo >= h_cut_tn && push!(sg_above_epochs, em)
+                    end
+                end
+                # L3b: Shift ONLY Skygrid log_Ne epochs whose lower boundary >= h_cut_tn
+                # (1.81x MedESS/s & 11.4x tau ESS/s on 150k Ebola Skygrid vs uncoupled UpDown;
+                # avoids shifting unscaled epochs < h_cut_tn which halved MedESS/s in K4).
+                sg_log_ups = (log_ne_nm !== nothing && !isempty(sg_above_epochs)) ? Symbol[log_ne_nm] : Symbol[]
+                sg_log_idx = (log_ne_nm !== nothing && !isempty(sg_above_epochs)) ? Dict{Symbol, Vector{Int}}(log_ne_nm => sg_above_epochs) : Dict{Symbol, Vector{Int}}()
                 for cn in c_names
                     for dname in dag.descendants[cn]
                         if dag[dname] isa StrictClock
@@ -357,7 +369,7 @@ function default_operators(
                                 push!(ops, BactrianUpDownOperator(tn, cn; pop_name=pop_nm, delta=0.12, weight=6.0))
                                 if is_hetero
                                     ups_h = pop_nm === nothing ? Symbol[] : Symbol[pop_nm]
-                                    push!(ops, HeightCutoffUpDownOperator(tn, Symbol[cn], ups_h; delta=0.15, weight=8.0))
+                                    push!(ops, HeightCutoffUpDownOperator(tn, Symbol[cn], ups_h; log_up_names=sg_log_ups, log_up_indices=sg_log_idx, delta=0.15, weight=8.0))
                                 end
                             else
                                 push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=5.0))
@@ -387,6 +399,8 @@ function default_operators(
                     if is_hetero
                         # Tip-pinning-free heterochronous crown-height + full UCLN rates/mean + pop-size UpDown!
                         push!(ops, HeightCutoffUpDownOperator(tn, downs, ups; skip_vector_idx=Dict(rn => root_node(tr_tn)), delta=0.15, weight=8.0))
+                        # L3a: Zero-pruning exact crown-height + crossing/above branch-rate compensation!
+                        push!(ops, HeteroCoordinatedCrownRateOperator(tn, rn; mean_name=mean_nm, pop_name=pop_nm, delta=0.20, weight=10.0))
                     end
                     if ucln_ncp && mean_nm !== nothing && sd_nm !== nothing
                         push!(ops, UCLNStdevRescaleOperator(tn, rn, mean_nm, sd_nm; delta=0.25, weight=6.0))

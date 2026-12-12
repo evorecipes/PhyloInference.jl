@@ -789,3 +789,372 @@ function expected_markov_jumps_and_rewards(
         rewards_subs = rewards_subs
     )
 end
+
+# ------------------------------------------------------------------------------
+# L2a: GLM-Parameterized Discrete Phylogeography (Lemey et al. 2014)
+#   log r_e = intercept + sum_{p=1}^P beta_p * delta_p * X[e, p]
+#   Supports K×K predictor matrices OR (n_edges × P) design matrices,
+#   predictor-level BSSVS indicators (compatible with BSSVSIndicatorPrior &
+#   BitFlipOperator), and full compatibility with expected_markov_jumps_and_rewards
+#   and markov_jump_skyline!
+# ------------------------------------------------------------------------------
+
+"""
+    glm_design_matrix(predictors::AbstractVector{<:AbstractMatrix{<:Real}};
+                      symmetric::Bool = false) -> Matrix{Float64}
+
+Flatten a vector of `P` predictor matrices (each `K × K`) into an `(n_edges × P)`
+design matrix ordered identically to [`DiscreteTraitModel`](@ref) off-diagonal rates
+(`i < j` row-major for `symmetric = true`; all `i != j` row-major for `symmetric = false`).
+"""
+function glm_design_matrix(
+    predictors::AbstractVector{<:AbstractMatrix{<:Real}};
+    symmetric::Bool = false
+)::Matrix{Float64}
+    P = length(predictors)
+    P >= 1 || error("glm_design_matrix requires at least 1 predictor matrix")
+    K = size(predictors[1], 1)
+    for (p, Xp) in enumerate(predictors)
+        size(Xp) == (K, K) || error("Predictor $p has size $(size(Xp)), expected ($K, $K)")
+    end
+    n_edges = symmetric ? ((K * (K - 1)) ÷ 2) : (K * (K - 1))
+    X = Matrix{Float64}(undef, n_edges, P)
+    for p in 1:P
+        Xp = predictors[p]
+        idx = 1
+        if symmetric
+            @inbounds for i in 1:(K - 1), j in (i + 1):K
+                X[idx, p] = Float64(Xp[i, j])
+                idx += 1
+            end
+        else
+            @inbounds for i in 1:K, j in 1:K
+                if i != j
+                    X[idx, p] = Float64(Xp[i, j])
+                    idx += 1
+                end
+            end
+        end
+    end
+    return X
+end
+
+"""
+    standardize_glm_predictors(X::AbstractMatrix{<:Real};
+                               log_transform::Bool = false,
+                               eps::Float64 = 1e-6) -> Matrix{Float64}
+
+Standardize each column of a GLM design matrix `X` (`n_edges × P`) to zero mean
+and unit standard deviation (optionally after `log(x + eps)` transformation,
+following Lemey et al. 2014). Constant columns are left centered at `0.0`.
+"""
+function standardize_glm_predictors(
+    X::AbstractMatrix{<:Real};
+    log_transform::Bool = false,
+    eps::Float64 = 1e-6
+)::Matrix{Float64}
+    n_edges, P = size(X)
+    Z = Matrix{Float64}(undef, n_edges, P)
+    for p in 1:P
+        col = log_transform ? [log(Float64(X[e, p]) + eps) for e in 1:n_edges] : Float64.(view(X, :, p))
+        mu = mean(col)
+        sd = std(col; corrected = false)
+        if sd > 1e-12
+            @inbounds for e in 1:n_edges
+                Z[e, p] = (col[e] - mu) / sd
+            end
+        else
+            @inbounds for e in 1:n_edges
+                Z[e, p] = col[e] - mu
+            end
+        end
+    end
+    return Z
+end
+
+"""
+    GLMDiscreteTraitModel(predictors, coeffs, freqs = nothing;
+                          alphabet, indicators = nothing,
+                          symmetric = false, normalize = true,
+                          intercept = 0.0) -> DiscreteTraitModel
+
+Construct a Lemey et al. (2014) log-linear Generalized Linear Model discrete
+trait substitution model with edge rates:
+`r_e = exp(intercept + sum_{p=1}^P coeffs[p] * delta[p] * X[e, p])`,
+where `predictors` is either an `(n_edges × P)` design matrix or a vector of `P`
+`K × K` covariate matrices, `coeffs` are the log-effect sizes `β_p`, and optional
+`indicators` (`δ_p ∈ {0, 1}`) perform predictor-level BSSVS variable selection
+(compatible with [`BSSVSIndicatorPrior`](@ref), [`BitFlipOperator`](@ref), and
+[`bssvs_bayes_factors`](@ref)).
+"""
+function GLMDiscreteTraitModel(
+    X::AbstractMatrix{<:Real},
+    coeffs::AbstractVector{<:Real},
+    freqs::Union{Nothing, AbstractVector{<:Real}} = nothing;
+    alphabet::DiscreteTraitAlphabet,
+    indicators::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    symmetric::Bool = false,
+    normalize::Bool = true,
+    intercept::Real = 0.0
+)::DiscreteTraitModel
+    K = nstates(alphabet)
+    n_edges_exp = symmetric ? ((K * (K - 1)) ÷ 2) : (K * (K - 1))
+    n_edges, P = size(X)
+    n_edges == n_edges_exp || error("GLM design matrix has $n_edges rows, expected $n_edges_exp for K=$K (symmetric=$symmetric)")
+    length(coeffs) == P || error("coeffs length ($(length(coeffs))) != number of predictors ($P)")
+    if indicators !== nothing
+        length(indicators) == P || error("indicators length ($(length(indicators))) != number of predictors ($P)")
+    end
+
+    beta_eff = Vector{Float64}(undef, P)
+    @inbounds for p in 1:P
+        beta_eff[p] = (indicators === nothing || indicators[p] > 0.5) ? Float64(coeffs[p]) : 0.0
+    end
+    ic = Float64(intercept)
+    rates = Vector{Float64}(undef, n_edges)
+    @inbounds for e in 1:n_edges
+        eta = ic
+        for p in 1:P
+            eta += Float64(X[e, p]) * beta_eff[p]
+        end
+        rates[e] = exp(clamp(eta, -50.0, 50.0))
+    end
+    return DiscreteTraitModel(
+        rates, freqs;
+        alphabet = alphabet,
+        symmetric = symmetric,
+        normalize = normalize,
+        check_connected = false
+    )
+end
+
+function GLMDiscreteTraitModel(
+    predictors::AbstractVector{<:AbstractMatrix{<:Real}},
+    coeffs::AbstractVector{<:Real},
+    freqs::Union{Nothing, AbstractVector{<:Real}} = nothing;
+    alphabet::DiscreteTraitAlphabet,
+    indicators::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    symmetric::Bool = false,
+    normalize::Bool = true,
+    intercept::Real = 0.0
+)::DiscreteTraitModel
+    X = glm_design_matrix(predictors; symmetric = symmetric)
+    return GLMDiscreteTraitModel(
+        X, coeffs, freqs;
+        alphabet = alphabet,
+        indicators = indicators,
+        symmetric = symmetric,
+        normalize = normalize,
+        intercept = intercept
+    )
+end
+
+# ------------------------------------------------------------------------------
+# L2b: Exact Temporal Markov Jump & Reward Skyline (Exact Forward-Backward
+#      Sub-Interval Van Loan Splitting over Calendar/Height Time Bins)
+# ------------------------------------------------------------------------------
+
+"""
+    markov_jump_skyline(tree::TimeTree, aln::SiteAlignment,
+                        sub_model::AbstractSubstitutionModel,
+                        clock::AbstractClockModel = NoClock();
+                        bin_edges::AbstractVector{<:Real},
+                        site::Int = 1) -> NamedTuple
+
+Compute **exact** analytical posterior expected Markov jump counts and
+waiting-time rewards within each time bin `[bin_edges[b], bin_edges[b+1]]`
+(in backward-time node-height units `h >= 0`, where `h = 0` is the latest tip).
+
+For every branch `v` spanning `[h_v, h_u]` that intersects a bin `[a, c]`,
+forward-backward transition propagation (`q_1' = q_top' P(s_1)` and
+`L_2 = P(s_rem) L_v`) followed by one Van Loan matrix exponential over the
+sub-interval yields the exact conditional expectation inside `[a, c]`.
+
+Sum rules guaranteed to machine precision (`~1e-13`) when `bin_edges` covers `[0, root_height]`:
+- `sum(jumps_bins, dims=3)[:, :, 1] == expected_markov_jumps_and_rewards(...).jumps`
+- `sum(rewards_bins, dims=2)[:, 1] == expected_markov_jumps_and_rewards(...).rewards_time`
+- `sum(rewards_bins[:, b]) == branch_length_bins[b]` for every bin `b`!
+"""
+function markov_jump_skyline(
+    tree::TimeTree,
+    aln::SiteAlignment,
+    sub_model::AbstractSubstitutionModel,
+    clock::AbstractClockModel = NoClock();
+    bin_edges::AbstractVector{<:Real},
+    site::Int = 1
+)
+    edges = Float64.(bin_edges)
+    B_nbins = length(edges) - 1
+    B_nbins >= 1 || error("bin_edges must have length >= 2")
+    issorted(edges) || error("bin_edges must be sorted ascending in height units")
+
+    K = nstates(sub_model)
+    nstates(aln) == K || error("Alignment states ($(nstates(aln))) != model states ($K)")
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    pid = aln.patterns.site_to_pattern[site]
+    taxa_map = Dict(t => i for (i, t) in enumerate(aln.taxa))
+    Q = rate_matrix(sub_model)
+    r = root_node(tree)
+
+    subs = branch_substitutions(clock, tree)
+    P_list = [Matrix{Float64}(undef, K, K) for _ in 1:ntot]
+    for u in 1:ntot
+        u == r && continue
+        transition_matrix!(P_list[u], sub_model, subs[u])
+    end
+
+    # Downward partials L and child messages M
+    L = zeros(Float64, K, ntot)
+    M = zeros(Float64, K, ntot)
+    for u in 1:nt
+        aln_idx = taxa_map[tree.tip_labels[u]]
+        @inbounds for s in 1:K
+            L[s, u] = aln.patterns.tip_partials[aln_idx][s, pid]
+        end
+    end
+    for u in postorder_nodes(tree)
+        u <= nt && continue
+        @inbounds for s in 1:K; L[s, u] = 1.0; end
+        for v in tree.children[u]
+            mul!(view(M, :, v), P_list[v], view(L, :, v))
+            @inbounds for s in 1:K
+                L[s, u] *= M[s, v]
+            end
+        end
+        mmax = maximum(view(L, :, u))
+        if mmax > 0.0 && mmax < 1e-20
+            L[:, u] ./= mmax
+        end
+    end
+
+    # Upward partials U
+    U = zeros(Float64, K, ntot)
+    pi_r = frequencies(sub_model)
+    @inbounds for s in 1:K
+        U[s, r] = pi_r[s]
+    end
+    q_tmp = zeros(Float64, K)
+    q_slice = zeros(Float64, K)
+    L_slice = zeros(Float64, K)
+    P_tmp = Matrix{Float64}(undef, K, K)
+    Bmat = zeros(Float64, 2K, 2K)
+    A_T = zeros(Float64, K, K)
+
+    jumps_bins = zeros(Float64, K, K, B_nbins)
+    rewards_bins = zeros(Float64, K, B_nbins)
+    bl_bins = zeros(Float64, B_nbins)
+
+    for u in preorder_nodes(tree)
+        ch = tree.children[u]
+        isempty(ch) && continue
+        hu = tree.node_heights[u]
+        for v in ch
+            @inbounds for a in 1:K
+                qv = U[a, u]
+                for w in ch
+                    w == v && continue
+                    qv *= M[a, w]
+                end
+                q_tmp[a] = qv
+            end
+            Pv = P_list[v]
+            mul!(view(U, :, v), transpose(Pv), q_tmp)
+            mmax = maximum(view(U, :, v))
+            if mmax > 0.0 && mmax < 1e-20
+                U[:, v] ./= mmax
+            end
+
+            hv = tree.node_heights[v]
+            bl_v = hu - hv
+            sv = subs[v]
+            bl_v > 0.0 || continue
+
+            # Find overlapping bin range
+            b_lo = max(1, searchsortedlast(edges, hv))
+            b_lo > B_nbins && continue
+            if edges[b_lo + 1] <= hv
+                b_lo += 1
+            end
+            b_hi = min(B_nbins, searchsortedfirst(edges, hu) - 1)
+            b_lo <= b_hi || continue
+
+            Z_v = 0.0
+            @inbounds for b in 1:K
+                lb = L[b, v]
+                lb == 0.0 && continue
+                for a in 1:K
+                    Z_v += q_tmp[a] * Pv[a, b] * lb
+                end
+            end
+            Z_v > 0.0 || continue
+            inv_Z = 1.0 / Z_v
+            rate_v = sv / bl_v
+
+            for bi in b_lo:b_hi
+                a_h = max(hv, edges[bi])
+                c_h = min(hu, edges[bi + 1])
+                dt_slice = c_h - a_h
+                dt_slice > 0.0 || continue
+                bl_bins[bi] += dt_slice
+
+                if sv <= 0.0
+                    @inbounds for st in 1:K
+                        rewards_bins[st, bi] += q_tmp[st] * L[st, v] * inv_Z * dt_slice
+                    end
+                    continue
+                end
+
+                # Forward time along branch from parent hu down to child hv:
+                # slice is [t1, t2] = [hu - c_h, hu - a_h] inside [0, bl_v]
+                s1 = rate_v * (hu - c_h)
+                s_slice = rate_v * dt_slice
+                s_rem = rate_v * (a_h - hv)
+
+                if s1 > 0.0
+                    transition_matrix!(P_tmp, sub_model, s1)
+                    mul!(q_slice, transpose(P_tmp), q_tmp)
+                else
+                    copyto!(q_slice, q_tmp)
+                end
+                if s_rem > 0.0
+                    transition_matrix!(P_tmp, sub_model, s_rem)
+                    mul!(L_slice, P_tmp, view(L, :, v))
+                else
+                    @inbounds for st in 1:K
+                        L_slice[st] = L[st, v]
+                    end
+                end
+
+                @inbounds for x in 1:K, y in 1:K
+                    A_T[y, x] = q_slice[x] * L_slice[y] * inv_Z
+                end
+                fill!(Bmat, 0.0)
+                @inbounds for j in 1:K, i in 1:K
+                    sQ = s_slice * Q[i, j]
+                    Bmat[i, j] = sQ
+                    Bmat[K + i, K + j] = sQ
+                    Bmat[i, K + j] = s_slice * A_T[i, j]
+                end
+                E = exp(Bmat)
+                t_scale = dt_slice / s_slice
+                @inbounds for i in 1:K
+                    gii = max(0.0, E[i, K + i])
+                    rewards_bins[i, bi] += gii * t_scale
+                    for j in 1:K
+                        if i != j && Q[i, j] > 0.0
+                            jumps_bins[i, j, bi] += max(0.0, Q[i, j] * E[j, K + i])
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    return (
+        bin_edges = edges,
+        jumps_bins = jumps_bins,
+        rewards_bins = rewards_bins,
+        branch_length_bins = bl_bins
+    )
+end
