@@ -431,6 +431,7 @@ mutable struct HeightCutoffUpDownOperator <: AbstractPhyloOperator
     down_names::Vector{Symbol}
     up_names::Vector{Symbol}
     log_up_names::Vector{Symbol}
+    log_up_indices::Dict{Symbol, Vector{Int}}
     skip_vector_idx::Dict{Symbol, Int}
     delta::Float64
     m::Float64
@@ -442,12 +443,13 @@ function HeightCutoffUpDownOperator(
     down_names::Vector{Symbol},
     up_names::Vector{Symbol} = Symbol[];
     log_up_names::Vector{Symbol} = Symbol[],
+    log_up_indices::Dict{Symbol, Vector{Int}} = Dict{Symbol, Vector{Int}}(),
     skip_vector_idx::Dict{Symbol, Int} = Dict{Symbol, Int}(),
     delta::Float64 = 0.15,
     m::Float64 = 0.95,
     weight::Float64 = 8.0
 )
-    return HeightCutoffUpDownOperator(tree_name, down_names, up_names, log_up_names, skip_vector_idx, delta, m, weight, OperatorStats())
+    return HeightCutoffUpDownOperator(tree_name, down_names, up_names, log_up_names, log_up_indices, skip_vector_idx, delta, m, weight, OperatorStats())
 end
 
 function step_operator!(op::HeightCutoffUpDownOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
@@ -531,7 +533,16 @@ function step_operator!(op::HeightCutoffUpDownOperator, dag::ModelDAG, rng::Abst
     for nm in op.log_up_names
         val = dag[nm]
         if val isa AbstractVector{<:Real}
-            set_value!(dag, nm, Float64.(val) .+ u)
+            idxs = get(op.log_up_indices, nm, nothing)
+            if idxs !== nothing
+                vnew = copy(Float64.(val))
+                for i in idxs
+                    1 <= i <= length(vnew) && (vnew[i] += u)
+                end
+                set_value!(dag, nm, vnew)
+            else
+                set_value!(dag, nm, Float64.(val) .+ u)
+            end
         else
             set_value!(dag, nm, Float64(val) + u)
         end
@@ -1479,6 +1490,187 @@ function step_operator!(op::CoordinatedSubtreeRateOperator, dag::ModelDAG, rng::
     end
 end
 
+"""
+    HeteroCoordinatedCrownRateOperator(tree_name, rates_name;
+        mean_name = nothing, pop_name = nothing, delta = 0.20, m = 0.95, weight = 10.0)
+
+Zero-pruning exact heterochronous crown-height + relaxed-clock rate operator.
+Fixes `h_cut = maximum(tip_heights)` and scales:
+- every internal node `v` with `h_v > h_cut`: `h'_v = h_cut + c * (h_v - h_cut)` (`c = exp(u)`),
+- every branch `k` entirely above `h_cut`: `r'_k = r_k / c`,
+- every branch `k` crossing `h_cut` (`h_k <= h_cut < h_p`): `r'_k = r_k * (bl_k / bl'_k)`,
+- every branch `k` below `h_cut`: untouched,
+- optional `mean_name`: `m' = m * exp(-alpha * u)` (where `alpha` depends only on the
+  sign of `h_v - h_cut`, which is invariant under the map for all `u`),
+- optional `pop_name`: `Ne' = Ne * c`.
+
+Expected substitutions `bl'_k * r'_k == bl_k * r_k` remain **identically invariant**
+across 100% of branches, requiring **zero sequence pruning** with an exact triangular Jacobian.
+"""
+mutable struct HeteroCoordinatedCrownRateOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    rates_name::Symbol
+    mean_name::Union{Nothing, Symbol}
+    pop_name::Union{Nothing, Symbol}
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+HeteroCoordinatedCrownRateOperator(
+    tree_name::Symbol, rates_name::Symbol;
+    mean_name::Union{Nothing, Symbol} = nothing,
+    pop_name::Union{Nothing, Symbol} = nothing,
+    delta::Float64 = 0.20, m::Float64 = 0.95, weight::Float64 = 10.0
+) = HeteroCoordinatedCrownRateOperator(tree_name, rates_name, mean_name, pop_name, delta, m, weight, OperatorStats())
+
+function step_operator!(op::HeteroCoordinatedCrownRateOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    nt = ntips(tr)
+    ntot = ntotal_nodes(tr)
+    r_idx = root_node(tr)
+    rates_old = dag[op.rates_name]::Vector{Float64}
+    length(rates_old) == ntot || return false
+
+    h_cut = 0.0
+    @inbounds for i in 1:nt
+        hi = tr.node_heights[i]
+        hi > h_cut && (h_cut = hi)
+    end
+    h_cut > 0.0 || return false
+
+    n_above = 0
+    @inbounds for v in (nt + 1):ntot
+        tr.node_heights[v] > h_cut && (n_above += 1)
+    end
+    n_above >= 1 || return false
+
+    u = op.delta * bactrian_draw(rng, op.m)
+    c = exp(u)
+    inv_c = exp(-u)
+    (isfinite(c) && isfinite(inv_c)) || return false
+
+    rates_new = copy(rates_old)
+    log_hr = n_above * u
+    n_above_edges = 0
+    n_cross_edges = 0
+
+    @inbounds for k in 1:ntot
+        k == r_idx && continue
+        p = tr.parent[k]
+        hp = tr.node_heights[p]
+        hk = tr.node_heights[k]
+        if hk > h_cut
+            rk_new = rates_old[k] * inv_c
+            (isfinite(rk_new) && rk_new > 1e-12 && rk_new < 1e4) || return false
+            rates_new[k] = rk_new
+            log_hr -= u
+            n_above_edges += 1
+        elseif hp > h_cut
+            hp_new = h_cut + c * (hp - h_cut)
+            bl_old = hp - hk
+            bl_new = hp_new - hk
+            (bl_old > 1e-12 && bl_new > 1e-12 && isfinite(bl_new)) || return false
+            ratio_k = bl_old / bl_new
+            rk_new = rates_old[k] * ratio_k
+            (isfinite(rk_new) && rk_new > 1e-12 && rk_new < 1e4) || return false
+            rates_new[k] = rk_new
+            log_hr += log(ratio_k)
+            n_cross_edges += 1
+        end
+    end
+
+    m_new = 0.0
+    if op.mean_name !== nothing
+        m_old = Float64(dag[op.mean_name])
+        (m_old > 0.0 && isfinite(m_old)) || return false
+        alpha_s = (n_above_edges + 0.5 * n_cross_edges) / max(1, ntot - 1)
+        m_new = m_old * exp(-alpha_s * u)
+        (isfinite(m_new) && m_new > 1e-12 && m_new < 1e4) || return false
+        mnd = dag.nodes[op.mean_name]
+        if mnd isa StochasticNode && mnd.last_dist isa UnivariateDistribution
+            (m_new > minimum(mnd.last_dist) && m_new < maximum(mnd.last_dist)) || return false
+        end
+        log_hr -= alpha_s * u
+    end
+
+    pop_new = 0.0
+    if op.pop_name !== nothing
+        p_old = Float64(dag[op.pop_name])
+        (p_old > 0.0 && isfinite(p_old)) || return false
+        pop_new = p_old * c
+        (isfinite(pop_new) && pop_new > 1e-12 && pop_new < 1e12) || return false
+        pnd = dag.nodes[op.pop_name]
+        if pnd isa StochasticNode && pnd.last_dist isa UnivariateDistribution
+            (pop_new > minimum(pnd.last_dist) && pop_new < maximum(pnd.last_dist)) || return false
+        end
+        log_hr += u
+    end
+
+    # Zero-pruning evaluation (expected substitutions bl_k * r_k invariant on ALL branches!)
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    @inbounds for v in (nt + 1):ntot
+        hv = tr.node_heights[v]
+        if hv > h_cut
+            tr.node_heights[v] = h_cut + c * (hv - h_cut)
+        end
+    end
+    sync_branch_lengths!(tr)
+
+    tnd = dag.nodes[op.tree_name]::StochasticNode
+    tnd.dirty = true
+    rnd = dag.nodes[op.rates_name]::StochasticNode
+    rnd.value = rates_new
+    rnd.dirty = true
+    if op.mean_name !== nothing
+        mnd = dag.nodes[op.mean_name]::StochasticNode
+        mnd.value = m_new
+        mnd.dirty = true
+    end
+    if op.pop_name !== nothing
+        pnd = dag.nodes[op.pop_name]::StochasticNode
+        pnd.value = pop_new
+        pnd.dirty = true
+    end
+
+    changed_syms = Symbol[op.tree_name, op.rates_name]
+    op.mean_name !== nothing && push!(changed_syms, op.mean_name)
+    op.pop_name !== nothing && push!(changed_syms, op.pop_name)
+    for sym in changed_syms
+        for dname in dag.descendants[sym]
+            dnd = dag.nodes[dname]
+            if dnd isa DeterministicNode
+                dnd.value = dnd.fn(dag)
+                dnd.dirty = false
+            elseif dnd isa StochasticNode
+                if dnd.last_dist isa PhyloCTMC
+                    dnd.last_dist = dnd.dist_fn(dag)
+                else
+                    dnd.dirty = true
+                end
+            end
+        end
+    end
+    for name in dag.order
+        nd = dag.nodes[name]
+        if nd isa StochasticNode && nd.dirty && !(nd.last_dist isa PhyloCTMC)
+            nd.logp = _eval_stochastic_logp(nd, dag)
+            nd.dirty = false
+        end
+    end
+
+    lj_new = logjoint(dag)
+    if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + log_hr)
+        op.stats.accepted += 1
+        return true
+    else
+        rollback!(dag)
+        return false
+    end
+end
+
 # ==============================================================================
 # J2b: Joint Symplectic HMC over (Tree Heights, UCLN Mean/Stdev, Branch Rates)
 # ==============================================================================
@@ -2347,6 +2539,7 @@ tune_operator!(op::UCLNStdevRescaleOperator, ar::Float64) = (op.delta = _adapt_s
 tune_operator!(op::UCLNRateSwapOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
 tune_operator!(op::UCLNNonCenteredHMCOperator, ar::Float64) = (op.step_size = _adapt_scale(op.step_size, ar; target=0.65, lo=0.005, hi=1.5))
 tune_operator!(op::CoordinatedSubtreeRateOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
+tune_operator!(op::HeteroCoordinatedCrownRateOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
 tune_operator!(op::UCLNJointHeightRateHMCOperator, ar::Float64) = (op.step_size = _adapt_scale(op.step_size, ar; target=0.65, lo=0.002, hi=1.5))
 function tune_operator!(op::SkygridBlockOperator, ar::Float64)
     if op.ncp_proposed >= 10
