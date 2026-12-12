@@ -24,4 +24,5 @@ using PhyloInference
     include("test_h14_experiments.jl")
     include("test_i15_experiments.jl")
     include("test_j15_experiments.jl")
+    include("test_k15_experiments.jl")
 end
