@@ -321,3 +321,495 @@ function step_operator!(op::AVMVNOperator, dag::ModelDAG, rng::AbstractRNG)::Boo
     end
     return acc
 end
+
+# ==============================================================================
+# M2a: Zero-Pruning StructuredCoalescentBlockOperator
+# Joint correlated Adaptive Variance Multivariate Normal block over ALL non-tree
+# continuous parents (scalars AND vectors, traversing through DeterministicNodes)
+# of any `AbstractStructuredCoalescentPrior`, executing `n_inner` fast inner MH
+# steps per outer step with ZERO sequence pruning and ZERO full-DAG checkpointing.
+# ==============================================================================
+
+"""
+    StructuredCoalescentBlockOperator(dag::ModelDAG, tree_name::Symbol;
+                                      param_names = nothing, weight = 12.0,
+                                      n_inner = 5, init_scale = 1.0,
+                                      init_std = 0.12, beta_mix = 0.05,
+                                      warmup_n = 0, update_every = 10,
+                                      adapt = true)
+
+Zero-pruning correlated AVMVN block operator over all non-tree continuous
+parameters (both scalar `Real` and vector `AbstractVector{<:Real}` stochastic
+nodes) feeding into an `AbstractStructuredCoalescentPrior` on `tree_name`.
+
+Because none of these parameters have `PhyloCTMC` or clamped descendants, each
+inner MH step re-evaluates only the local demographic/structured-coalescent
+subgraph (`O(1)` local rollback, zero sequence pruning, zero `TimeTree` copies).
+Covariance adaptation freezes automatically at the end of burn-in to preserve
+exact detailed balance.
+"""
+mutable struct StructuredCoalescentBlockOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    param_names::Vector{Symbol}
+    is_vector::Vector{Bool}
+    offsets::Vector{Int}
+    lengths::Vector{Int}
+    transforms::Vector{Int8}
+    lowers::Vector{Float64}
+    uppers::Vector{Float64}
+    eval_order::Vector{Symbol}
+    det_eval_syms::Vector{Symbol}
+    stoch_eval_syms::Vector{Symbol}
+    dim::Int
+    n_inner::Int
+    weight::Float64
+    scale::Float64
+    beta_mix::Float64
+    warmup_n::Int
+    update_every::Int
+    adapt::Bool
+    n_obs::Int
+    mu::Vector{Float64}
+    M2::Matrix{Float64}
+    L::Matrix{Float64}
+    # Scratch buffers
+    z_curr::Vector{Float64}
+    z_prop::Vector{Float64}
+    dz::Vector{Float64}
+    eps_buf::Vector{Float64}
+    cov_buf::Matrix{Float64}
+    stats::OperatorStats
+end
+
+function _sc_classify_univariate(d::UnivariateDistribution)::Tuple{Bool, Int8, Float64, Float64}
+    d isa ContinuousUnivariateDistribution || return (false, Int8(0), 0.0, 0.0)
+    lo = Float64(minimum(d))
+    hi = Float64(maximum(d))
+    if lo == 0.0 && isinf(hi)
+        return (true, _AVMVN_LOG, 0.0, Inf)
+    elseif isfinite(lo) && isfinite(hi) && hi > lo
+        return (true, _AVMVN_LOGIT, lo, hi)
+    else
+        return (true, _AVMVN_ID, lo, hi)
+    end
+end
+
+function _discover_sc_block_params(
+    dag::ModelDAG,
+    tree_name::Symbol;
+    param_names::Union{Nothing, AbstractVector{Symbol}} = nothing
+)
+    evaluate!(dag)
+    haskey(dag.nodes, tree_name) || error("Tree node :$tree_name not found in ModelDAG")
+    tnd = dag.nodes[tree_name]
+    tnd isa StochasticNode || error("Node :$tree_name is not a StochasticNode")
+
+    order_pos = Dict(n => i for (i, n) in enumerate(dag.order))
+
+    cands = if param_names !== nothing
+        Symbol[p for p in param_names]
+    else
+        # Walk backwards from tree_name.parents through DeterministicNodes to collect
+        # all ancestor StochasticNodes feeding into the structured coalescent prior.
+        found = Set{Symbol}()
+        visited = Set{Symbol}()
+        stack = copy(tnd.parents)
+        while !isempty(stack)
+            u = pop!(stack)
+            u in visited && continue
+            push!(visited, u)
+            nd = dag.nodes[u]
+            if nd isa DeterministicNode
+                for p in nd.parents
+                    push!(stack, p)
+                end
+            elseif nd isa StochasticNode
+                if !nd.clamped && !nd.fixed
+                    push!(found, u)
+                end
+            end
+        end
+        res = collect(found)
+        sort!(res; by = s -> order_pos[s])
+        res
+    end
+
+    pnames = Symbol[]
+    is_vec = Bool[]
+    offsets = Int[]
+    lengths = Int[]
+    trf = Int8[]
+    los = Float64[]
+    his = Float64[]
+
+    cur_off = 1
+    for cn in cands
+        nd = dag.nodes[cn]
+        nd isa StochasticNode || continue
+        (nd.clamped || nd.fixed) && continue
+        # Strict zero-pruning safety check: no clamped or PhyloCTMC descendant allowed
+        has_ctmc_or_clamped = false
+        for dnd in dag.descendant_nodes[cn]
+            if dnd isa StochasticNode && (dnd.clamped || dnd.last_dist isa PhyloCTMC)
+                has_ctmc_or_clamped = true
+                break
+            end
+        end
+        has_ctmc_or_clamped && continue
+
+        dist = nd.last_dist
+        val = nd.value
+        if val isa Real && dist isa UnivariateDistribution
+            ok, t, lo, hi = _sc_classify_univariate(dist)
+            ok || continue
+            push!(pnames, cn)
+            push!(is_vec, false)
+            push!(offsets, cur_off)
+            push!(lengths, 1)
+            push!(trf, t)
+            push!(los, lo)
+            push!(his, hi)
+            cur_off += 1
+        elseif val isa AbstractVector{<:Real} && length(val) >= 1
+            nv = length(val)
+            if dist isa Distributions.Product && length(dist.v) == nv
+                ok_all = true
+                ts_loc = Int8[]; los_loc = Float64[]; his_loc = Float64[]
+                for j in 1:nv
+                    ok, t, lo, hi = _sc_classify_univariate(dist.v[j])
+                    if !ok
+                        ok_all = false
+                        break
+                    end
+                    push!(ts_loc, t); push!(los_loc, lo); push!(his_loc, hi)
+                end
+                ok_all || continue
+                push!(pnames, cn)
+                push!(is_vec, true)
+                push!(offsets, cur_off)
+                push!(lengths, nv)
+                append!(trf, ts_loc); append!(los, los_loc); append!(his, his_loc)
+                cur_off += nv
+            elseif dist isa ContinuousMultivariateDistribution && !(dist isa Dirichlet)
+                push!(pnames, cn)
+                push!(is_vec, true)
+                push!(offsets, cur_off)
+                push!(lengths, nv)
+                for _ in 1:nv
+                    push!(trf, _AVMVN_ID); push!(los, -Inf); push!(his, Inf)
+                end
+                cur_off += nv
+            end
+        end
+    end
+
+    # Build topological evaluation subgraph for the selected parameter nodes
+    eval_set = Set{Symbol}()
+    for cn in pnames
+        push!(eval_set, cn)
+        for dsym in dag.descendants[cn]
+            push!(eval_set, dsym)
+        end
+    end
+    eval_order = collect(eval_set)
+    sort!(eval_order; by = s -> order_pos[s])
+    det_syms = Symbol[s for s in eval_order if dag.nodes[s] isa DeterministicNode]
+    stoch_syms = Symbol[s for s in eval_order if dag.nodes[s] isa StochasticNode]
+    return (pnames, is_vec, offsets, lengths, trf, los, his, eval_order, det_syms, stoch_syms, cur_off - 1)
+end
+
+function StructuredCoalescentBlockOperator(
+    dag::ModelDAG,
+    tree_name::Symbol;
+    param_names::Union{Nothing, AbstractVector{Symbol}} = nothing,
+    weight::Float64 = 12.0,
+    n_inner::Int = 5,
+    init_scale::Float64 = 1.0,
+    init_std::Float64 = 0.12,
+    beta_mix::Float64 = 0.05,
+    warmup_n::Int = 0,
+    update_every::Int = 10,
+    adapt::Bool = true
+)
+    pnames, is_vec, offsets, lengths, trf, los, his, eval_order, det_syms, stoch_syms, d =
+        _discover_sc_block_params(dag, tree_name; param_names = param_names)
+    d >= 1 || error("StructuredCoalescentBlockOperator found no eligible continuous non-CTMC parents for :$tree_name")
+    wn = warmup_n > 0 ? warmup_n : max(25, 6 * d)
+    L0 = Matrix{Float64}(I, d, d) .* (init_std / sqrt(Float64(d)))
+    return StructuredCoalescentBlockOperator(
+        tree_name, pnames, is_vec, offsets, lengths, trf, los, his,
+        eval_order, det_syms, stoch_syms,
+        d, max(1, n_inner), weight, init_scale, beta_mix, wn, max(1, update_every), adapt,
+        0, zeros(Float64, d), zeros(Float64, d, d), L0,
+        zeros(Float64, d), zeros(Float64, d), zeros(Float64, d), zeros(Float64, d),
+        zeros(Float64, d, d), OperatorStats()
+    )
+end
+
+function tune_operator!(op::StructuredCoalescentBlockOperator, acc_rate::Float64)
+    op.adapt || return nothing
+    op.scale = _adapt_scale(op.scale, acc_rate; target = 0.234, lo = 0.05, hi = 10.0)
+    return nothing
+end
+
+function _scblock_read_z!(z::Vector{Float64}, op::StructuredCoalescentBlockOperator, dag::ModelDAG)::Bool
+    @inbounds for p_i in eachindex(op.param_names)
+        nm = op.param_names[p_i]
+        off = op.offsets[p_i]
+        len = op.lengths[p_i]
+        if op.is_vector[p_i]
+            v = dag[nm]::AbstractVector{<:Real}
+            for j in 1:len
+                k = off + j - 1
+                x = Float64(v[j])
+                t = op.transforms[k]
+                if t == _AVMVN_LOG
+                    (x > 0.0 && isfinite(x)) || return false
+                    z[k] = log(x)
+                elseif t == _AVMVN_LOGIT
+                    lo = op.lowers[k]; hi = op.uppers[k]
+                    u = (x - lo) / (hi - lo)
+                    (u > 1e-14 && u < 1.0 - 1e-14) || return false
+                    z[k] = _logit_safe(u)
+                else
+                    isfinite(x) || return false
+                    z[k] = x
+                end
+            end
+        else
+            k = off
+            x = Float64(dag[nm])
+            t = op.transforms[k]
+            if t == _AVMVN_LOG
+                (x > 0.0 && isfinite(x)) || return false
+                z[k] = log(x)
+            elseif t == _AVMVN_LOGIT
+                lo = op.lowers[k]; hi = op.uppers[k]
+                u = (x - lo) / (hi - lo)
+                (u > 1e-14 && u < 1.0 - 1e-14) || return false
+                z[k] = _logit_safe(u)
+            else
+                isfinite(x) || return false
+                z[k] = x
+            end
+        end
+    end
+    return true
+end
+
+function _scblock_welford_update!(op::StructuredCoalescentBlockOperator, z::Vector{Float64})
+    d = op.dim
+    n = op.n_obs + 1
+    op.n_obs = n
+    mu = op.mu
+    M2 = op.M2
+    dz = op.eps_buf
+    inv_n = 1.0 / Float64(n)
+    @inbounds for i in 1:d
+        delta = z[i] - mu[i]
+        dz[i] = delta
+        mu[i] += delta * inv_n
+    end
+    if n > 1
+        @inbounds for j in 1:d
+            delta2_j = z[j] - mu[j]
+            for i in 1:d
+                M2[i, j] += dz[i] * delta2_j
+            end
+        end
+    end
+    if n >= op.warmup_n && (n == op.warmup_n || (n % op.update_every == 0))
+        inv_nm1 = 1.0 / Float64(n - 1)
+        s_opt = (1.0 - op.beta_mix) * (2.38^2 / Float64(d)) * inv_nm1
+        s_iso = op.beta_mix * (0.1^2 / Float64(d)) + 1e-8
+        C = op.cov_buf
+        @inbounds for j in 1:d, i in 1:d
+            C[i, j] = 0.5 * (M2[i, j] + M2[j, i]) * s_opt
+        end
+        @inbounds for i in 1:d
+            C[i, i] += s_iso
+        end
+        F = cholesky(Symmetric(C); check = false)
+        if issuccess(F)
+            copyto!(op.L, F.L)
+        else
+            fill!(op.L, 0.0)
+            @inbounds for i in 1:d
+                op.L[i, i] = sqrt(max(C[i, i], 1e-8))
+            end
+        end
+    end
+    return nothing
+end
+
+function step_operator!(op::StructuredCoalescentBlockOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    _any_dirty(dag) && evaluate!(dag)
+    d = op.dim
+    z_curr = op.z_curr
+    z_prop = op.z_prop
+    dz = op.dz
+    eps = op.eps_buf
+
+    _scblock_read_z!(z_curr, op, dag) || return false
+
+    # Local subgraph log-density (exact invariant complement: all other nodes untouched!)
+    lp_curr = 0.0
+    @inbounds for sym in op.stoch_eval_syms
+        lp_curr += (dag.nodes[sym]::StochasticNode).logp
+    end
+
+    n_p = length(op.param_names)
+    n_det = length(op.det_eval_syms)
+    n_st = length(op.stoch_eval_syms)
+
+    # Local O(1) rollback slots (no TimeTree copy, no TreeLikelihoodCache checkpoint!)
+    saved_pvals = Vector{Any}(undef, n_p)
+    saved_dvals = Vector{Any}(undef, n_det)
+    saved_lps = Vector{Float64}(undef, n_st)
+    saved_dists = Vector{Any}(undef, n_st)
+
+    any_acc = false
+    for _ in 1:op.n_inner
+        op.stats.proposed += 1
+        L = op.L
+        sc = op.scale
+        @inbounds for i in 1:d
+            eps[i] = randn(rng)
+        end
+        @inbounds for i in 1:d
+            s = 0.0
+            for j in 1:i
+                s += L[i, j] * eps[j]
+            end
+            dz[i] = sc * s
+            z_prop[i] = z_curr[i] + dz[i]
+        end
+
+        # Validate & compute Jacobian before mutating DAG
+        valid = true
+        log_hr = 0.0
+        @inbounds for k in 1:d
+            t = op.transforms[k]
+            zp = z_prop[k]
+            if t == _AVMVN_LOG
+                x_new = exp(zp)
+                if !(isfinite(x_new) && x_new > 0.0)
+                    valid = false; break
+                end
+                log_hr += dz[k]
+            elseif t == _AVMVN_LOGIT
+                u_old = _logistic_safe(z_curr[k])
+                u_new = _logistic_safe(zp)
+                if !(u_new > 1e-14 && u_new < 1.0 - 1e-14)
+                    valid = false; break
+                end
+                log_hr += log(u_new * (1.0 - u_new)) - log(u_old * (1.0 - u_old))
+            else
+                if !isfinite(zp)
+                    valid = false; break
+                end
+            end
+        end
+        if !valid
+            op.adapt && _scblock_welford_update!(op, z_curr)
+            continue
+        end
+
+        # Save local subgraph state
+        @inbounds for i in 1:n_p
+            saved_pvals[i] = dag.nodes[op.param_names[i]].value
+        end
+        @inbounds for i in 1:n_det
+            saved_dvals[i] = dag.nodes[op.det_eval_syms[i]].value
+        end
+        @inbounds for i in 1:n_st
+            snd = dag.nodes[op.stoch_eval_syms[i]]::StochasticNode
+            saved_lps[i] = snd.logp
+            saved_dists[i] = snd.last_dist
+        end
+
+        # Write proposed parameter values
+        @inbounds for p_i in 1:n_p
+            nm = op.param_names[p_i]
+            off = op.offsets[p_i]
+            len = op.lengths[p_i]
+            nd = dag.nodes[nm]::StochasticNode
+            if op.is_vector[p_i]
+                v_new = Vector{Float64}(undef, len)
+                for j in 1:len
+                    k = off + j - 1
+                    t = op.transforms[k]
+                    zp = z_prop[k]
+                    if t == _AVMVN_LOG
+                        v_new[j] = exp(zp)
+                    elseif t == _AVMVN_LOGIT
+                        v_new[j] = op.lowers[k] + (op.uppers[k] - op.lowers[k]) * _logistic_safe(zp)
+                    else
+                        v_new[j] = zp
+                    end
+                end
+                nd.value = v_new
+            else
+                k = off
+                t = op.transforms[k]
+                zp = z_prop[k]
+                nd.value = if t == _AVMVN_LOG
+                    exp(zp)
+                elseif t == _AVMVN_LOGIT
+                    op.lowers[k] + (op.uppers[k] - op.lowers[k]) * _logistic_safe(zp)
+                else
+                    zp
+                end
+            end
+        end
+
+        # Evaluate ONLY local demographic/structured-coalescent subgraph (ZERO pruning!)
+        lp_prop = 0.0
+        ok_eval = true
+        for sym in op.eval_order
+            nd = dag.nodes[sym]
+            if nd isa DeterministicNode
+                nd.value = nd.fn(dag)
+                nd.dirty = false
+            elseif nd isa StochasticNode
+                lp_i = _eval_stochastic_logp(nd, dag; force_full = false)
+                nd.logp = lp_i
+                nd.dirty = false
+                if !isfinite(lp_i)
+                    ok_eval = false
+                    break
+                end
+                lp_prop += lp_i
+            end
+        end
+
+        if ok_eval && isfinite(lp_prop) && log(rand(rng)) < (lp_prop - lp_curr + log_hr)
+            op.stats.accepted += 1
+            any_acc = true
+            lp_curr = lp_prop
+            copyto!(z_curr, z_prop)
+            op.adapt && _scblock_welford_update!(op, z_curr)
+        else
+            # Local O(1) rollback
+            @inbounds for i in 1:n_p
+                pnd = dag.nodes[op.param_names[i]]::StochasticNode
+                pnd.value = saved_pvals[i]
+                pnd.dirty = false
+            end
+            @inbounds for i in 1:n_det
+                dnd = dag.nodes[op.det_eval_syms[i]]::DeterministicNode
+                dnd.value = saved_dvals[i]
+                dnd.dirty = false
+            end
+            @inbounds for i in 1:n_st
+                snd = dag.nodes[op.stoch_eval_syms[i]]::StochasticNode
+                snd.logp = saved_lps[i]
+                snd.last_dist = saved_dists[i]
+                snd.dirty = false
+            end
+            op.adapt && _scblock_welford_update!(op, z_curr)
+        end
+    end
+
+    return any_acc
+end

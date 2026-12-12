@@ -82,7 +82,10 @@ function default_operators(
     ucln_joint_hmc::Bool = false,
     ucln_joint_hmc_weight::Float64 = 4.0,
     ucln_joint_hmc_leapfrog::Int = 4,
-    skygrid_block::Bool = true
+    skygrid_block::Bool = true,
+    sc_block::Bool = true,
+    sc_block_weight::Float64 = 16.0,
+    sc_block_n_inner::Int = 5
 )
     evaluate!(dag; force_full=true)
     use_bactrian = (proposal_kernel == :bactrian)
@@ -419,6 +422,13 @@ function default_operators(
                 if skygrid_block && tnd_sg.last_dist isa SkygridCoalescentPrior && log_ne_nm !== nothing
                     push!(ops, SkygridBlockOperator(tn, log_ne_nm, tau_nm; weight=12.0))
                 end
+                # M2a: Auto-wire zero-pruning correlated AVMVN block for Structured Coalescent priors
+                if sc_block && tnd_sg.last_dist isa AbstractStructuredCoalescentPrior
+                    _, _, _, _, _, _, _, _, _, _, sc_d = _discover_sc_block_params(dag, tn)
+                    if sc_d >= 2
+                        push!(ops, StructuredCoalescentBlockOperator(dag, tn; weight=sc_block_weight, n_inner=sc_block_n_inner))
+                    end
+                end
             end
         end
         if avmvn
@@ -482,10 +492,10 @@ end
             end
         end
     end
-    # Freeze NUTS and AVMVN adaptation after burnin for exact detailed balance
+    # Freeze NUTS, AVMVN, and StructuredCoalescentBlock adaptation after burnin for exact detailed balance
     if state.iter == sampler.burnin + 1
         for op in sampler.operators
-            if op isa NUTSOperator || op isa AVMVNOperator
+            if op isa NUTSOperator || op isa AVMVNOperator || op isa StructuredCoalescentBlockOperator
                 op.adapt = false
             end
         end
