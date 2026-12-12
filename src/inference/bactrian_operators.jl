@@ -1221,15 +1221,19 @@ end
                          delta = 0.35, m = 0.95, scale = 1.1, weight = 12.0)
 
 Zero-pruning exact block MCMC operator for Gill et al. (2013) `SkygridCoalescentPrior`
-combining two exact moves:
-1. **Exact Newton-Laplace GMRF Independence Block** on `log_Ne` given `(tree, tau)`:
+combining three exact moves:
+1. **Exact Conjugate Gamma Gibbs Update** on `tau | log_Ne` (when `tau_name` has a `Gamma`
+   or `Exponential` prior and enters only the `SkygridCoalescentPrior` GMRF precision):
+   draws `tau' ~ Gamma(alpha + (M - 1)/2, 1 / (beta + 0.5 * sum((x_{m+1} - x_m)^2)))`
+   with 100% exact acceptance, paired symmetrically with the Laplace GMRF block.
+2. **Exact Newton-Laplace GMRF Independence Block** on `log_Ne` given `(tree, tau)`:
    solves the strictly log-concave tridiagonal conditional mode `x*` (independent of
    current `log_Ne`) and proposes `x' ~ MvNormal(x*, scale^2 * H(x*)^{-1})`, achieving
    near-independent draws across all `M` epochs in ~5 µs with zero sequence pruning.
-2. **Exact Non-Centered GMRF Precision Rescale** on `(tau, log_Ne)` (when `tau_name !== nothing`):
+3. **Exact Non-Centered GMRF Precision Rescale** on `(tau, log_Ne)` (when `tau_name !== nothing`):
    proposes `tau' = tau * exp(u)` and `x'_m = x_bar + exp(-u/2) * (x_m - x_bar)`, with
    exact log-Hastings ratio `u - 0.5 * (M - 1) * u` analytically cancelling the entire
-   `(M - 1)`-dimensional GMRF precision funnel.
+   `(M - 1)`-dimensional GMRF precision funnel for large `M`.
 """
 mutable struct SkygridBlockOperator <: AbstractPhyloOperator
     tree_name::Symbol
@@ -1240,11 +1244,13 @@ mutable struct SkygridBlockOperator <: AbstractPhyloOperator
     scale::Float64
     weight::Float64
     stats::OperatorStats
+    ncp_proposed::Int
+    ncp_accepted::Int
 end
 SkygridBlockOperator(
     tree_name::Symbol, log_ne_name::Symbol, tau_name::Union{Nothing, Symbol} = nothing;
     delta::Float64 = 0.35, m::Float64 = 0.95, scale::Float64 = 1.1, weight::Float64 = 12.0
-) = SkygridBlockOperator(tree_name, log_ne_name, tau_name, delta, m, scale, weight, OperatorStats())
+) = SkygridBlockOperator(tree_name, log_ne_name, tau_name, delta, m, scale, weight, OperatorStats(), 0, 0)
 
 function _skygrid_update_nonctmc!(dag::ModelDAG, changed_nodes::Tuple)
     for nm in changed_nodes
@@ -1292,120 +1298,219 @@ function _skygrid_laplace_proposal!(op::SkygridBlockOperator, dag::ModelDAG, rng
     x_init_val = clamp(log(max(tot_A / tot_c, 1e-4)), -15.0, 15.0)
     x_star = fill(x_init_val, M)
 
-    # Extract per-coordinate prior 1st and 2nd derivatives (supports Product AND AbstractMvNormal!)
+    # Detect diagonal prior (DiagNormal or Distributions.Product) for O(M) tridiagonal Cholesky!
+    is_diag_norm = pdist isa DiagNormal && length(pdist) == M
     has_prod_prior = pdist isa Distributions.Product && length(pdist.v) == M
-    has_mvnorm = pdist isa AbstractMvNormal && length(pdist) == M
-    mv_mu = has_mvnorm ? Vector{Float64}(mean(pdist)) : Float64[]
-    mv_prec = has_mvnorm ? Matrix{Float64}(inv(cov(pdist))) : Matrix{Float64}(undef, 0, 0)
-    g = zeros(Float64, M)
-    H = zeros(Float64, M, M)
+    is_tridiag = is_diag_norm || has_prod_prior || !(pdist isa AbstractMvNormal)
 
-    # 10 damped Newton iterations to exact conditional mode x* (independent of x_old!)
-    for _ in 1:10
-        fill!(g, 0.0)
-        fill!(H, 0.0)
-        @inbounds for m in 1:M
-            xm = x_star[m]
-            em = exp(-xm)
-            # Coalescent term: -c_m * x_m - A_m * exp(-x_m)
-            g[m] = -c_cnt[m] + A_int[m] * em
-            H[m, m] = A_int[m] * em
-            if has_prod_prior
-                dm = pdist.v[m]
-                if dm isa Normal
-                    inv_v = 1.0 / (dm.σ * dm.σ)
-                    g[m] -= (xm - dm.μ) * inv_v
-                    H[m, m] += inv_v
-                else
-                    if xm > minimum(dm) && xm < maximum(dm)
+    if is_tridiag
+        # O(M) zero-matrix tridiagonal Newton + bidiagonal Cholesky fast path
+        dn_mu = is_diag_norm ? mean(pdist) : nothing
+        dn_inv_var = is_diag_norm ? (1.0 ./ var(pdist)) : nothing
+        g = Vector{Float64}(undef, M)
+        hd = Vector{Float64}(undef, M)
+        ld = Vector{Float64}(undef, M)
+        le = Vector{Float64}(undef, max(M - 1, 0))
+        y = Vector{Float64}(undef, M)
+        step = Vector{Float64}(undef, M)
+        he_val = use_gmrf ? -tau : 0.0
+
+        @inline function _fill_tridiag_gh!(compute_g::Bool)
+            @inbounds for m in 1:M
+                xm = x_star[m]
+                em = exp(-xm)
+                gm = -c_cnt[m] + A_int[m] * em
+                hm = A_int[m] * em + 1e-4
+                if is_diag_norm
+                    iv = dn_inv_var[m]
+                    hm += iv
+                    compute_g && (gm -= (xm - dn_mu[m]) * iv)
+                elseif has_prod_prior
+                    dm = pdist.v[m]
+                    if dm isa Normal
+                        inv_v = 1.0 / (dm.σ * dm.σ)
+                        hm += inv_v
+                        compute_g && (gm -= (xm - dm.μ) * inv_v)
+                    elseif xm > minimum(dm) && xm < maximum(dm)
                         f1(v) = logpdf(dm, v)
-                        g1 = ForwardDiff.derivative(f1, xm)
+                        if compute_g
+                            g1 = ForwardDiff.derivative(f1, xm)
+                            isfinite(g1) && (gm += g1)
+                        end
                         h1 = -ForwardDiff.derivative(v -> ForwardDiff.derivative(f1, v), xm)
-                        isfinite(g1) && (g[m] += g1)
-                        (isfinite(h1) && h1 > 0.0) && (H[m, m] += h1)
+                        (isfinite(h1) && h1 > 0.0) && (hm += h1)
                     end
                 end
+                if use_gmrf
+                    if m > 1
+                        hm += tau
+                        compute_g && (gm -= tau * (xm - x_star[m - 1]))
+                    end
+                    if m < M
+                        hm += tau
+                        compute_g && (gm += tau * (x_star[m + 1] - xm))
+                    end
+                end
+                hd[m] = hm
+                compute_g && (g[m] = gm)
             end
-            H[m, m] += 1e-4
         end
-        if has_mvnorm
+
+        @inline function _factor_tridiag!()::Bool
+            @inbounds begin
+                hd[1] > 0.0 || return false
+                ld[1] = sqrt(hd[1])
+                for m in 1:(M - 1)
+                    lem = he_val / ld[m]
+                    le[m] = lem
+                    rem = hd[m + 1] - lem * lem
+                    rem > 0.0 || return false
+                    ld[m + 1] = sqrt(rem)
+                end
+            end
+            return true
+        end
+
+        for _ in 1:10
+            _fill_tridiag_gh!(true)
+            max_g = 0.0
+            @inbounds for m in 1:M
+                ag = abs(g[m])
+                ag > max_g && (max_g = ag)
+            end
+            max_g < 1e-9 && break
+            _factor_tridiag!() || return false
+            # Forward solve L * y = g
+            @inbounds begin
+                y[1] = g[1] / ld[1]
+                for m in 2:M
+                    y[m] = (g[m] - le[m - 1] * y[m - 1]) / ld[m]
+                end
+                # Backward solve L' * step = y
+                step[M] = y[M] / ld[M]
+                max_s = abs(step[M])
+                for m in (M - 1):-1:1
+                    sm = (y[m] - le[m] * step[m + 1]) / ld[m]
+                    step[m] = sm
+                    asm = abs(sm)
+                    asm > max_s && (max_s = asm)
+                end
+                alpha_s = max_s > 2.0 ? (2.0 / max_s) : 1.0
+                for m in 1:M
+                    x_star[m] = clamp(x_star[m] + alpha_s * step[m], -25.0, 25.0)
+                end
+            end
+        end
+
+        # Final exact Hessian factorization at x_star
+        _fill_tridiag_gh!(false)
+        _factor_tridiag!() || return false
+
+        # Sample x_new = x_star + scale * (L' \ z) and compute exact quadratic forms in O(M)
+        sc = op.scale
+        inv_sc2 = 1.0 / (sc * sc)
+        dx_new = Vector{Float64}(undef, M)
+        x_new = Vector{Float64}(undef, M)
+        q_new_quad = 0.0
+        @inbounds begin
+            zM = randn(rng)
+            q_new_quad += zM * zM
+            dx_new[M] = sc * zM / ld[M]
+            for m in (M - 1):-1:1
+                zm = randn(rng)
+                q_new_quad += zm * zm
+                dx_new[m] = (sc * zm - le[m] * dx_new[m + 1]) / ld[m]
+            end
+            for m in 1:M
+                xn = x_star[m] + dx_new[m]
+                (isfinite(xn) && abs(xn) < 30.0) || return false
+                x_new[m] = xn
+            end
+            # q_old_quad = inv_sc2 * ||L' * (x_old - x_star)||^2
+            q_old_s = 0.0
+            for m in 1:(M - 1)
+                v = ld[m] * (x_old[m] - x_star[m]) + le[m] * (x_old[m + 1] - x_star[m + 1])
+                q_old_s += v * v
+            end
+            vM = ld[M] * (x_old[M] - x_star[M])
+            q_old_s += vM * vM
+            q_old_quad = inv_sc2 * q_old_s
+        end
+        log_hr = -0.5 * (q_old_quad - q_new_quad)
+    else
+        # Dense fallback for general correlated AbstractMvNormal priors
+        mv_mu = Vector{Float64}(mean(pdist))
+        mv_prec = Matrix{Float64}(inv(cov(pdist)))
+        g = zeros(Float64, M)
+        H = zeros(Float64, M, M)
+
+        for _ in 1:10
+            fill!(g, 0.0)
+            fill!(H, 0.0)
+            @inbounds for m in 1:M
+                xm = x_star[m]
+                em = exp(-xm)
+                g[m] = -c_cnt[m] + A_int[m] * em
+                H[m, m] = A_int[m] * em + 1e-4
+            end
             @inbounds for j in 1:M, i in 1:M
                 pij = mv_prec[i, j]
                 H[i, j] += pij
                 g[i] -= pij * (x_star[j] - mv_mu[j])
             end
+            if use_gmrf
+                @inbounds for m in 1:(M - 1)
+                    diff = x_star[m + 1] - x_star[m]
+                    g[m] += tau * diff
+                    g[m + 1] -= tau * diff
+                    H[m, m] += tau
+                    H[m + 1, m + 1] += tau
+                    H[m, m + 1] -= tau
+                    H[m + 1, m] -= tau
+                end
+            end
+            maximum(abs, g) < 1e-9 && break
+            F = cholesky(Symmetric(H); check = false)
+            issuccess(F) || return false
+            step = F \ g
+            max_s = maximum(abs, step)
+            alpha_s = max_s > 2.0 ? (2.0 / max_s) : 1.0
+            @inbounds for m in 1:M
+                x_star[m] = clamp(x_star[m] + alpha_s * step[m], -25.0, 25.0)
+            end
+        end
+
+        fill!(H, 0.0)
+        @inbounds for m in 1:M
+            H[m, m] = A_int[m] * exp(-x_star[m]) + 1e-4
+        end
+        @inbounds for j in 1:M, i in 1:M
+            H[i, j] += mv_prec[i, j]
         end
         if use_gmrf
             @inbounds for m in 1:(M - 1)
-                diff = x_star[m + 1] - x_star[m]
-                g[m] += tau * diff
-                g[m + 1] -= tau * diff
                 H[m, m] += tau
                 H[m + 1, m + 1] += tau
                 H[m, m + 1] -= tau
                 H[m + 1, m] -= tau
             end
         end
-        max_g = maximum(abs, g)
-        max_g < 1e-9 && break
-        F = cholesky(Symmetric(H); check = false)
-        issuccess(F) || return false
-        step = F \ g
-        max_s = maximum(abs, step)
-        alpha_s = max_s > 2.0 ? (2.0 / max_s) : 1.0
-        @inbounds for m in 1:M
-            x_star[m] = clamp(x_star[m] + alpha_s * step[m], -25.0, 25.0)
-        end
-    end
 
-    # Recompute exact Hessian at x_star (symmetric positive definite)
-    fill!(H, 0.0)
-    @inbounds for m in 1:M
-        xm = x_star[m]
-        H[m, m] = A_int[m] * exp(-xm) + 1e-4
-        if has_prod_prior
-            dm = pdist.v[m]
-            if dm isa Normal
-                H[m, m] += 1.0 / (dm.σ * dm.σ)
-            elseif xm > minimum(dm) && xm < maximum(dm)
-                h1 = -ForwardDiff.derivative(v -> ForwardDiff.derivative(z -> logpdf(dm, z), v), xm)
-                (isfinite(h1) && h1 > 0.0) && (H[m, m] += h1)
-            end
-        end
-    end
-    if has_mvnorm
-        @inbounds for j in 1:M, i in 1:M
-            H[i, j] += mv_prec[i, j]
-        end
-    end
-    if use_gmrf
-        @inbounds for m in 1:(M - 1)
-            H[m, m] += tau
-            H[m + 1, m + 1] += tau
-            H[m, m + 1] -= tau
-            H[m + 1, m] -= tau
-        end
-    end
+        inv_sc2 = 1.0 / (op.scale * op.scale)
+        F_H = cholesky(Symmetric(H); check = false)
+        issuccess(F_H) || return false
 
-    # Precision of proposal q(x) = N(x*, scale^2 * H^{-1}) is P_prop = H / scale^2
-    inv_sc2 = 1.0 / (op.scale * op.scale)
-    F_H = cholesky(Symmetric(H); check = false)
-    issuccess(F_H) || return false
+        z = randn(rng, M)
+        dx_new = op.scale .* (F_H.U \ z)
+        x_new = x_star .+ dx_new
+        all(v -> isfinite(v) && abs(v) < 30.0, x_new) || return false
 
-    # Sample z ~ N(0, I), x_new = x_star + scale * (U \ z) where H = U' * U!
-    z = randn(rng, M)
-    dx_new = op.scale .* (F_H.U \ z)
-    x_new = x_star .+ dx_new
-    all(v -> isfinite(v) && abs(v) < 30.0, x_new) || return false
-
-    # Exact Gaussian log-density ratio: log q(x_old) - log q(x_new)
-    # = -0.5 * inv_sc2 * ((x_old - x_star)' H (x_old - x_star) - (x_new - x_star)' H (x_new - x_star))
-    dx_old = x_old .- x_star
-    # Since dx_new = scale * U \ z, inv_sc2 * dx_new' H dx_new == dot(z, z)!
-    q_new_quad = dot(z, z)
-    U_dx_old = F_H.U * dx_old
-    q_old_quad = inv_sc2 * dot(U_dx_old, U_dx_old)
-    log_hr = -0.5 * (q_old_quad - q_new_quad)
+        dx_old = x_old .- x_star
+        q_new_quad = dot(z, z)
+        U_dx_old = F_H.U * dx_old
+        q_old_quad = inv_sc2 * dot(U_dx_old, U_dx_old)
+        log_hr = -0.5 * (q_old_quad - q_new_quad)
+    end
 
     lj_old = logjoint(dag)
     checkpoint!(dag)
@@ -1413,12 +1518,70 @@ function _skygrid_laplace_proposal!(op::SkygridBlockOperator, dag::ModelDAG, rng
     _skygrid_update_nonctmc!(dag, (op.log_ne_name,))
     lj_new = logjoint(dag)
     if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + log_hr)
-        op.stats.accepted += 1
         return true
     else
         rollback!(dag)
         return false
     end
+end
+
+function _skygrid_can_gibbs_tau(op::SkygridBlockOperator, dag::ModelDAG)::Tuple{Bool, Float64, Float64}
+    tau_nm = op.tau_name
+    tau_nm === nothing && return (false, 0.0, 0.0)
+    tnd_tau = dag.nodes[tau_nm]
+    tnd_tau isa StochasticNode || return (false, 0.0, 0.0)
+    d_tau = tnd_tau.last_dist
+    alpha_0 = 0.0
+    beta_0 = 0.0
+    if d_tau isa Gamma
+        alpha_0 = Float64(shape(d_tau))
+        beta_0 = 1.0 / Float64(scale(d_tau))
+    elseif d_tau isa Exponential
+        alpha_0 = 1.0
+        beta_0 = 1.0 / Float64(scale(d_tau))
+    else
+        return (false, 0.0, 0.0)
+    end
+    tnd = dag.nodes[op.tree_name]
+    tnd isa StochasticNode || return (false, 0.0, 0.0)
+    sg = tnd.last_dist
+    (sg isa SkygridCoalescentPrior && sg.include_gmrf_prior) || return (false, 0.0, 0.0)
+    # Verify tau enters SkygridCoalescentPrior directly (no nonlinear reparameterization)
+    # and affects no other StochasticNode besides op.tree_name.
+    tau_val = Float64(dag[tau_nm])
+    abs(Float64(sg.precision) - tau_val) <= 1e-12 * max(1.0, abs(tau_val)) || return (false, 0.0, 0.0)
+    for dname in dag.descendants[tau_nm]
+        dnd = dag.nodes[dname]
+        if dnd isa StochasticNode && dname != op.tree_name
+            return (false, 0.0, 0.0)
+        end
+    end
+    return (true, alpha_0, beta_0)
+end
+
+function _skygrid_gibbs_tau!(op::SkygridBlockOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    ok, alpha_0, beta_0 = _skygrid_can_gibbs_tau(op, dag)
+    ok || return false
+    tau_nm = op.tau_name::Symbol
+    x = dag[op.log_ne_name]::Vector{Float64}
+    M = length(x)
+    M >= 2 || return false
+
+    quad = 0.0
+    @inbounds for m in 1:(M - 1)
+        d = x[m + 1] - x[m]
+        quad += d * d
+    end
+    alpha_post = alpha_0 + 0.5 * (M - 1)
+    beta_post = beta_0 + 0.5 * quad
+    (isfinite(alpha_post) && isfinite(beta_post) && alpha_post > 0.0 && beta_post > 0.0) || return false
+
+    tau_new = rand(rng, Gamma(alpha_post, 1.0 / beta_post))
+    (isfinite(tau_new) && tau_new > 1e-12 && tau_new < 1e9) || return false
+
+    set_value!(dag, tau_nm, tau_new)
+    _skygrid_update_nonctmc!(dag, (tau_nm,))
+    return true
 end
 
 function _skygrid_ncp_precision!(op::SkygridBlockOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
@@ -1430,6 +1593,7 @@ function _skygrid_ncp_precision!(op::SkygridBlockOperator, dag::ModelDAG, rng::A
     M = length(x_old)
     M >= 2 || return false
 
+    op.ncp_proposed += 1
     u = op.delta * bactrian_draw(rng, op.m)
     tau_new = tau_old * exp(u)
     (isfinite(tau_new) && tau_new > 1e-8 && tau_new < 1e6) || return false
@@ -1459,7 +1623,7 @@ function _skygrid_ncp_precision!(op::SkygridBlockOperator, dag::ModelDAG, rng::A
     _skygrid_update_nonctmc!(dag, (tau_nm, op.log_ne_name))
     lj_new = logjoint(dag)
     if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + log_hr)
-        op.stats.accepted += 1
+        op.ncp_accepted += 1
         return true
     else
         rollback!(dag)
@@ -1469,11 +1633,31 @@ end
 
 function step_operator!(op::SkygridBlockOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
-    if op.tau_name !== nothing && rand(rng) < 0.45
-        return _skygrid_ncp_precision!(op, dag, rng)
+    acc = false
+    if op.tau_name !== nothing
+        u = rand(rng)
+        if u < 0.45
+            # Symmetric random-order exact Conjugate Gibbs tau + Laplace block log_Ne cycle!
+            if rand(rng) < 0.5
+                a1 = _skygrid_gibbs_tau!(op, dag, rng)
+                a2 = _skygrid_laplace_proposal!(op, dag, rng)
+                acc = a1 || a2
+            else
+                a1 = _skygrid_laplace_proposal!(op, dag, rng)
+                a2 = _skygrid_gibbs_tau!(op, dag, rng)
+                acc = a1 || a2
+            end
+        elseif u < 0.75
+            # Non-centered precision funnel rescale (breaks large-M / flat-Ne Gibbs slowdown)
+            acc = _skygrid_ncp_precision!(op, dag, rng)
+        else
+            acc = _skygrid_laplace_proposal!(op, dag, rng)
+        end
     else
-        return _skygrid_laplace_proposal!(op, dag, rng)
+        acc = _skygrid_laplace_proposal!(op, dag, rng)
     end
+    acc && (op.stats.accepted += 1)
+    return acc
 end
 
 """
@@ -1533,7 +1717,16 @@ tune_operator!(op::BactrianTreeScaleOperator, ar::Float64) = (op.delta = _adapt_
 tune_operator!(op::UCLNStdevRescaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.30, lo=0.01, hi=2.0))
 tune_operator!(op::UCLNRateSwapOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
 tune_operator!(op::UCLNNonCenteredHMCOperator, ar::Float64) = (op.step_size = _adapt_scale(op.step_size, ar; target=0.65, lo=0.005, hi=1.5))
-tune_operator!(op::SkygridBlockOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.55, lo=0.02, hi=2.5))
+function tune_operator!(op::SkygridBlockOperator, ar::Float64)
+    if op.ncp_proposed >= 10
+        ncp_ar = op.ncp_accepted / op.ncp_proposed
+        op.delta = _adapt_scale(op.delta, ncp_ar; target=0.35, lo=0.02, hi=2.5)
+        op.ncp_proposed = 0
+        op.ncp_accepted = 0
+    elseif op.tau_name !== nothing
+        op.delta = _adapt_scale(op.delta, ar; target=0.55, lo=0.02, hi=2.5)
+    end
+end
 tune_operator!(op::BactrianUpDownOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
 tune_operator!(op::BactrianSubtreeSlideOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.25, lo=1e-4, hi=50.0))
 tune_operator!(op::CoordinatedHeightRateOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.35, lo=0.02, hi=6.0))
