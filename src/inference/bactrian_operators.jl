@@ -736,6 +736,96 @@ function step_operator!(op::CoordinatedHeightRateOperator, dag::ModelDAG, rng::A
     end
 end
 
+"""
+    UCLNStdevRescaleOperator(tree_name, rates_name, mean_name, stdev_name;
+                             skip_index = -1, delta = 0.25, m = 0.95, weight = 6.0)
+
+Exact non-centered (z-score-preserving) funnel-breaking operator for `UCLNClock`.
+Jointly proposes `sd' = sd * exp(u)` and rescales every branch rate
+`log r'_k = μ' + (sd'/sd) * (log r_k - μ)` (where `μ = log(mean_rate) - 0.5 * sd^2`),
+keeping every standardized normal deviate `z_k = (log r_k - μ) / sd` strictly constant.
+
+Exact log-Hastings ratio for the lower-triangular bijection `(sd, r) -> (sd', r')`:
+`log |det J| = (m_active + 1) * u + sum_{k active} (log r'_k - log r_k)`,
+which analytically cancels ALL `m_active` branch-rate LogNormal prior ratios to 0,
+eliminating Neal's funnel (`sd -> 0`) regardless of tree size `N`.
+"""
+mutable struct UCLNStdevRescaleOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    rates_name::Symbol
+    mean_name::Symbol
+    stdev_name::Symbol
+    skip_index::Int # -1 = auto (0 if ProductDistribution over all ntot, else root_node(tr))
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+UCLNStdevRescaleOperator(
+    tree_name::Symbol, rates_name::Symbol, mean_name::Symbol, stdev_name::Symbol;
+    skip_index::Int = -1, delta::Float64 = 0.25, m::Float64 = 0.95, weight::Float64 = 6.0
+) = UCLNStdevRescaleOperator(tree_name, rates_name, mean_name, stdev_name, skip_index, delta, m, weight, OperatorStats())
+
+function step_operator!(op::UCLNStdevRescaleOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    sd_old = Float64(dag[op.stdev_name])
+    mean_r = Float64(dag[op.mean_name])
+    (sd_old > 0.0 && mean_r > 0.0) || return false
+    rates_old = dag[op.rates_name]::Vector{Float64}
+    n = length(rates_old)
+    n >= 1 || return false
+
+    u = op.delta * bactrian_draw(rng, op.m)
+    ratio = exp(u)
+    sd_new = sd_old * ratio
+    (isfinite(sd_new) && sd_new > 1e-8 && sd_new < 50.0) || return false
+
+    # Check open-support bounds on stdev prior before mutating
+    snd = dag.nodes[op.stdev_name]
+    if snd isa StochasticNode && snd.last_dist isa UnivariateDistribution
+        dist = snd.last_dist
+        (sd_new > minimum(dist) && sd_new < maximum(dist)) || return false
+    end
+
+    # Always skip the unused root slot by default (matching BactrianVectorScaleOperator & BactrianUpDownOperator)
+    skip = op.skip_index < 0 ? root_node(dag[op.tree_name]::TimeTree) : op.skip_index
+
+    mu_old = log(mean_r) - 0.5 * sd_old * sd_old
+    mu_new = log(mean_r) - 0.5 * sd_new * sd_new
+
+    rates_new = Vector{Float64}(undef, n)
+    sum_dlogr = 0.0
+    m_active = 0
+    @inbounds for k in 1:n
+        rk = rates_old[k]
+        if k == skip
+            rates_new[k] = rk
+            continue
+        end
+        (rk > 0.0 && isfinite(rk)) || return false
+        lr_old = log(rk)
+        lr_new = mu_new + ratio * (lr_old - mu_old)
+        (isfinite(lr_new) && lr_new > -50.0 && lr_new < 50.0) || return false
+        r_new = exp(lr_new)
+        (r_new > 0.0 && isfinite(r_new)) || return false
+        rates_new[k] = r_new
+        sum_dlogr += (lr_new - lr_old)
+        m_active += 1
+    end
+    m_active >= 1 || return false
+
+    log_hr = (m_active + 1) * u + sum_dlogr
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    set_value!(dag, op.stdev_name, sd_new)
+    set_value!(dag, op.rates_name, rates_new)
+    tr = dag[op.tree_name]::TimeTree
+    mark_all_dirty!(tr)
+    acc = _mh_accept_general!(dag, lj_old, log_hr, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
 # Burn-in auto-tuning for Bactrian operators
 tune_operator!(op::BactrianScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=3.0))
 tune_operator!(op::BactrianSlideOperator, ar::Float64) = (op.width = _adapt_scale(op.width, ar; target=0.35, lo=1e-4, hi=10.0))
@@ -743,6 +833,7 @@ tune_operator!(op::BactrianVectorScaleOperator, ar::Float64) = (op.delta = _adap
 tune_operator!(op::BactrianNodeHeightOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.35, lo=0.02, hi=6.0))
 tune_operator!(op::BactrianRootHeightScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
 tune_operator!(op::BactrianTreeScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
+tune_operator!(op::UCLNStdevRescaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.30, lo=0.01, hi=2.0))
 tune_operator!(op::BactrianUpDownOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
 tune_operator!(op::BactrianSubtreeSlideOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.25, lo=1e-4, hi=50.0))
 tune_operator!(op::CoordinatedHeightRateOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.35, lo=0.02, hi=6.0))

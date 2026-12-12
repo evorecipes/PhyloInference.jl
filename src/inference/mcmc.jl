@@ -71,7 +71,9 @@ function default_operators(
     lorentz_weight::Union{Nothing, Float64} = nothing,
     avmvn::Bool = false,
     avmvn_tree::Bool = false,
-    avmvn_weight::Float64 = 8.0
+    avmvn_weight::Float64 = 8.0,
+    coord_hr_weight::Union{Nothing, Float64} = nothing,
+    ucln_ncp::Bool = true
 )
     evaluate!(dag; force_full=true)
     use_bactrian = (proposal_kernel == :bactrian)
@@ -165,7 +167,8 @@ function default_operators(
                     push!(ops, BactrianRootHeightScaleOperator(tn; delta=0.25, weight=3.0))
                     push!(ops, BactrianTreeScaleOperator(tn; delta=0.12, weight=3.0))
                     if haskey(relaxed_rate_nodes, tn)
-                        push!(ops, CoordinatedHeightRateOperator(tn, relaxed_rate_nodes[tn]; sigma=0.60, weight=max(12.0, 0.5 * nt)))
+                        chw = something(coord_hr_weight, max(8.0, 0.20 * nt))
+                        chw > 0.0 && push!(ops, CoordinatedHeightRateOperator(tn, relaxed_rate_nodes[tn]; sigma=0.60, weight=chw))
                     end
                 else
                     push!(ops, NodeHeightOperator(tn; weight=max(12.0, 0.5 * nt)))
@@ -323,16 +326,24 @@ function default_operators(
                 if haskey(relaxed_rate_nodes, tn) && use_bactrian
                     rn = relaxed_rate_nodes[tn]
                     downs = Symbol[rn]
+                    mean_nm = nothing
+                    sd_nm = nothing
                     for p in dag.nodes[rn].parents
                         if p in c_names && dag[p] isa Real && minimum(dag.nodes[p].last_dist) == 0.0
                             sname = lowercase(String(p))
                             if occursin("mean", sname) || occursin("rate", sname)
                                 push!(downs, p)
+                                mean_nm === nothing && (mean_nm = p)
+                            elseif occursin("sd", sname) || occursin("stdev", sname) || occursin("sigma", sname) || occursin("std", sname)
+                                sd_nm === nothing && (sd_nm = p)
                             end
                         end
                     end
                     ups = pop_nm === nothing ? Symbol[] : Symbol[pop_nm]
                     push!(ops, BactrianUpDownOperator(tn, downs, ups; skip_vector_idx=Dict(rn => root_node(dag[tn])), delta=0.10, weight=6.0))
+                    if ucln_ncp && mean_nm !== nothing && sd_nm !== nothing
+                        push!(ops, UCLNStdevRescaleOperator(tn, rn, mean_nm, sd_nm; delta=0.25, weight=6.0))
+                    end
                 end
             end
         end

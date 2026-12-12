@@ -96,6 +96,30 @@ function branch_substitutions!(subs::AbstractVector{Float64}, c::UncorrelatedRel
     return subs
 end
 
+"""
+    BranchRatePrior(dist::UnivariateDistribution, ntot::Int, root_idx::Int)
+
+Exact `2n - 2` independent branch-rate prior distribution over a `ntot`-length
+`branch_rates` vector that skips the unused `root_idx` slot (matching BEAST's
+relaxed-clock branch-rate prior without ghost-slot bias on hyperparameters).
+"""
+struct BranchRatePrior{D<:UnivariateDistribution} <: ContinuousMultivariateDistribution
+    dist::D
+    ntot::Int
+    root_idx::Int
+end
+Base.length(p::BranchRatePrior) = p.ntot
+function Distributions._logpdf(p::BranchRatePrior, x::AbstractVector{<:Real})
+    s = 0.0
+    @inbounds for u in 1:p.ntot
+        u == p.root_idx && continue
+        xu = x[u]
+        xu > 0.0 || return -Inf
+        s += logpdf(p.dist, xu)
+    end
+    return s
+end
+
 """Log-prior density of all non-root branch rates under `c.dist`."""
 function clock_logprior(c::UncorrelatedRelaxedClock, tree::AbstractPhyloTree)
     r = root_node(tree)
