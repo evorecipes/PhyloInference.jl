@@ -757,6 +757,14 @@ end
 #   (e.g. TwoDemeSIRStructuredCoalescentPrior), preserving full ForwardDiff AD
 # ------------------------------------------------------------------------------
 
+struct _Flat2DemeTrajectory{T<:Real}
+    heights::Vector{Float64}
+    F11::Vector{T}; F12::Vector{T}; F21::Vector{T}; F22::Vector{T}
+    G12::Vector{T}; G21::Vector{T}
+    Y1::Vector{T}; Y2::Vector{T}
+    constant::Bool
+end
+
 @inline _tip_p1_val(S::AbstractMatrix{Float64}, u::Int)::Float64 = @inbounds S[u, 1]
 @inline _tip_p1_val(ts::AbstractVector{Int}, u::Int)::Float64 = @inbounds (ts[u] == 1 ? 1.0 : 0.0)
 
@@ -996,7 +1004,7 @@ end
 
 function _integrate_pl_rk4_2deme!(
     p1::Vector{R},
-    traj::DemographicTrajectory{T},
+    traj::Union{DemographicTrajectory, _Flat2DemeTrajectory},
     h0::R,
     h1::R,
     n_ext::Int,
@@ -1006,7 +1014,7 @@ function _integrate_pl_rk4_2deme!(
     is_mascot::Bool,
     enforce_pop_bound::Bool,
     k1::Vector{R}, k2::Vector{R}, k3::Vector{R}, k4::Vector{R}, ptmp::Vector{R}
-)::R where {R<:Real, T<:Real}
+)::R where {R<:Real}
     h0_v = ForwardDiff.value(h0)
     h1_v = ForwardDiff.value(h1)
     (h1_v <= h0_v || n_ext == 0) && return zero(R)
@@ -1083,7 +1091,7 @@ function _structured_coalescent_logpdf_2deme(
     heights::AbstractVector{S},
     tree::TimeTree,
     tip_src,
-    traj::Union{Nothing, DemographicTrajectory},
+    traj::Union{Nothing, DemographicTrajectory, _Flat2DemeTrajectory},
     const_fgy::Union{Nothing, NTuple{8, R}},
     is_mascot::Bool,
     min_substeps::Int,
@@ -1127,7 +1135,7 @@ function _structured_coalescent_logpdf_2deme(
     end
 
     if use_const_exact
-        F11c, F12c, F21c, F22c, G12c, G21c, Y1c, Y2c = const_fgy !== nothing ? const_fgy : _interp_fgy_2deme(R, traj::DemographicTrajectory, zero(R))
+        F11c, F12c, F21c, F22c, G12c, G21c, Y1c, Y2c = const_fgy !== nothing ? const_fgy : _interp_fgy_2deme(R, traj, zero(R))
     end
 
     n_ext = 0
@@ -1147,7 +1155,7 @@ function _structured_coalescent_logpdf_2deme(
                 )
             else
                 _integrate_pl_rk4_2deme!(
-                    p1, traj::DemographicTrajectory, h_prev, h_cur, n_ext,
+                    p1, traj, h_prev, h_cur, n_ext,
                     min_substeps, step_size_res, min_y, is_mascot, enforce_pop_bound,
                     k1, k2, k3, k4, ptmp
                 )
@@ -1171,7 +1179,7 @@ function _structured_coalescent_logpdf_2deme(
             F11, F12, F21, F22, _, _, Y1, Y2 = if use_const_exact
                 (F11c, F12c, F21c, F22c, G12c, G21c, Y1c, Y2c)
             else
-                _interp_fgy_2deme(R, traj::DemographicTrajectory, h_cur)
+                _interp_fgy_2deme(R, traj, h_cur)
             end
 
             if enforce_pop_bound
@@ -1226,6 +1234,582 @@ function _structured_coalescent_logpdf_2deme(
     end
 
     return loglik
+end
+
+# ------------------------------------------------------------------------------
+# L1a: Zero-Allocation M0-Collapsed Matrix-Exponential Boole Kernel for
+#      Constant D >= 3 Structured Coalescent (:PL2, enforce_pop_bound = false)
+#      - Collapses all n_ext lineages into a single D×D pair matrix M0 = a*a' - P*P'
+#      - Integrates dL(t) = tr(Phi_sym * E(t) * M0 * E(t)') via 5-pt Boole quadrature
+#        with pure-Julia Dual-safe Horner-Taylor scaling-and-squaring expm!
+#      - Applies P[:, 1:n_ext] <- E(dt) * P[:, 1:n_ext] in ONE pass per interval!
+# ------------------------------------------------------------------------------
+
+@inline function _matmul_small!(C::Matrix{R}, A::Matrix{R}, B::Matrix{R}, m::Int) where {R<:Real}
+    @inbounds for j in 1:m
+        for i in 1:m
+            s = zero(R)
+            for k in 1:m
+                s += A[i, k] * B[k, j]
+            end
+            C[i, j] = s
+        end
+    end
+    return nothing
+end
+
+@inline function _matmul_small_t!(C::Matrix{R}, A::Matrix{R}, B::Matrix{R}, m::Int) where {R<:Real}
+    @inbounds for j in 1:m
+        for i in 1:m
+            s = zero(R)
+            for k in 1:m
+                s += A[i, k] * B[j, k]
+            end
+            C[i, j] = s
+        end
+    end
+    return nothing
+end
+
+# Pure-Julia Dual-safe zero-allocation exp(scale * A) for small m×m matrices
+function _small_expm!(
+    E_out::Matrix{R},
+    A::Matrix{R},
+    scale::R,
+    m::Int,
+    As::Matrix{R},
+    W1::Matrix{R},
+    W2::Matrix{R}
+) where {R<:Real}
+    sv = abs(ForwardDiff.value(scale))
+    norm1 = 0.0
+    @inbounds for j in 1:m
+        cs = 0.0
+        for i in 1:m
+            cs += abs(ForwardDiff.value(A[i, j]))
+        end
+        cs > norm1 && (norm1 = cs)
+    end
+    norm1 *= sv
+    s = norm1 > 0.10 ? ceil(Int, log2(norm1 / 0.10)) : 0
+    s = clamp(s, 0, 24)
+    fac = scale / R(1 << s)
+    @inbounds for j in 1:m, i in 1:m
+        As[i, j] = A[i, j] * fac
+    end
+
+    # Order-8 Horner Taylor polynomial: truncation error for ||As||_1 <= 0.10 is <= 2.7e-15
+    @inbounds for j in 1:m, i in 1:m
+        W1[i, j] = As[i, j] * R(1.0 / 8.0)
+    end
+    @inbounds for i in 1:m
+        W1[i, i] += one(R)
+    end
+    for k in 7:-1:1
+        invk = R(1.0 / k)
+        _matmul_small!(W2, As, W1, m)
+        @inbounds for j in 1:m, i in 1:m
+            W1[i, j] = W2[i, j] * invk
+        end
+        @inbounds for i in 1:m
+            W1[i, i] += one(R)
+        end
+    end
+
+    for _ in 1:s
+        _matmul_small!(W2, W1, W1, m)
+        @inbounds copyto!(W1, W2)
+    end
+    @inbounds copyto!(E_out, W1)
+    return nothing
+end
+
+function _small_matpow!(E_out::Matrix{R}, BaseM::Matrix{R}, n::Int, m::Int, W1::Matrix{R}, W2::Matrix{R}) where {R<:Real}
+    @inbounds for j in 1:m, i in 1:m
+        E_out[i, j] = (i == j) ? one(R) : zero(R)
+        W1[i, j] = BaseM[i, j]
+    end
+    k = n
+    while k > 0
+        if (k & 1) == 1
+            _matmul_small!(W2, E_out, W1, m)
+            @inbounds copyto!(E_out, W2)
+        end
+        k >>= 1
+        if k > 0
+            _matmul_small!(W2, W1, W1, m)
+            @inbounds copyto!(W1, W2)
+        end
+    end
+    return nothing
+end
+
+@inline function _const_d_hazard(M::Matrix{R}, Phi_sym::Matrix{R}, m::Int)::R where {R<:Real}
+    s = zero(R)
+    @inbounds for l in 1:m, k in 1:m
+        s += Phi_sym[k, l] * M[k, l]
+    end
+    return s
+end
+
+mutable struct _SCConstDScratchF64
+    m::Int
+    order::Vector{Int}
+    node_to_col::Vector{Int}
+    col_to_node::Vector{Int}
+    P::Matrix{Float64}
+    Rmat::Matrix{Float64}
+    Phi_sym::Matrix{Float64}
+    M::Matrix{Float64}
+    Mtmp::Matrix{Float64}
+    Eq::Matrix{Float64}
+    Estep::Matrix{Float64}
+    Etot::Matrix{Float64}
+    W1::Matrix{Float64}
+    W2::Matrix{Float64}
+    W3::Matrix{Float64}
+    avec::Vector{Float64}
+    pcol::Vector{Float64}
+    pu_Y::Vector{Float64}
+    pv_Y::Vector{Float64}
+    pa::Vector{Float64}
+    Yeff::Vector{Float64}
+    Fmat::Matrix{Float64}
+end
+
+function _SCConstDScratchF64(m::Int, nt::Int, ntot::Int)
+    return _SCConstDScratchF64(
+        m,
+        Vector{Int}(undef, ntot), Vector{Int}(undef, ntot), Vector{Int}(undef, nt),
+        Matrix{Float64}(undef, m, nt),
+        Matrix{Float64}(undef, m, m), Matrix{Float64}(undef, m, m),
+        Matrix{Float64}(undef, m, m), Matrix{Float64}(undef, m, m),
+        Matrix{Float64}(undef, m, m), Matrix{Float64}(undef, m, m), Matrix{Float64}(undef, m, m),
+        Matrix{Float64}(undef, m, m), Matrix{Float64}(undef, m, m), Matrix{Float64}(undef, m, m),
+        Vector{Float64}(undef, m), Vector{Float64}(undef, m),
+        Vector{Float64}(undef, m), Vector{Float64}(undef, m), Vector{Float64}(undef, m),
+        Vector{Float64}(undef, m), Matrix{Float64}(undef, m, m)
+    )
+end
+
+const _SCCONSTD_TLS_SCRATCH = Vector{Union{Nothing, _SCConstDScratchF64}}(fill(nothing, 64))
+
+@inline function _get_scconstd_scratch_f64(m::Int, nt::Int, ntot::Int)::_SCConstDScratchF64
+    tid = Threads.threadid()
+    if tid <= length(_SCCONSTD_TLS_SCRATCH)
+        sc = _SCCONSTD_TLS_SCRATCH[tid]
+        if sc === nothing || sc.m != m || size(sc.P, 2) < nt || length(sc.order) < ntot
+            sc = _SCConstDScratchF64(m, max(nt, sc === nothing ? nt : size(sc.P, 2)), max(ntot, sc === nothing ? ntot : length(sc.order)))
+            _SCCONSTD_TLS_SCRATCH[tid] = sc
+        end
+        return sc
+    end
+    return _SCConstDScratchF64(m, nt, ntot)
+end
+
+function _structured_coalescent_logpdf_const_general_d(
+    ::Type{R},
+    heights::AbstractVector{S},
+    tree::TimeTree,
+    tip_src,
+    m::Int,
+    F_in,
+    G_in,
+    Y_in::AbstractVector,
+    min_y::Float64;
+    island_M = nothing
+)::R where {R<:Real, S<:Real}
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+
+    if R === Float64
+        sc = _get_scconstd_scratch_f64(m, nt, ntot)
+        order = sc.order; node_to_col = sc.node_to_col; col_to_node = sc.col_to_node
+        P = sc.P; Rmat = sc.Rmat; Phi_sym = sc.Phi_sym
+        M = sc.M; Mtmp = sc.Mtmp; Eq = sc.Eq; Estep = sc.Estep; Etot = sc.Etot
+        W1 = sc.W1; W2 = sc.W2; W3 = sc.W3
+        avec = sc.avec; pcol = sc.pcol; pu_Y = sc.pu_Y; pv_Y = sc.pv_Y; pa = sc.pa
+        Yeff = sc.Yeff; Fmat = sc.Fmat
+        @inbounds for i in 1:ntot
+            order[i] = i
+            node_to_col[i] = 0
+        end
+        @inbounds for i in 1:nt
+            col_to_node[i] = 0
+        end
+        sort!(view(order, 1:ntot); by = u -> (ForwardDiff.value(heights[u]), u > nt))
+    else
+        order = collect(1:ntot)
+        sort!(order; by = u -> (ForwardDiff.value(heights[u]), u > nt))
+        node_to_col = zeros(Int, ntot)
+        col_to_node = zeros(Int, nt)
+        P = Matrix{R}(undef, m, nt)
+        Rmat = Matrix{R}(undef, m, m); Phi_sym = Matrix{R}(undef, m, m)
+        M = Matrix{R}(undef, m, m); Mtmp = Matrix{R}(undef, m, m)
+        Eq = Matrix{R}(undef, m, m); Estep = Matrix{R}(undef, m, m); Etot = Matrix{R}(undef, m, m)
+        W1 = Matrix{R}(undef, m, m); W2 = Matrix{R}(undef, m, m); W3 = Matrix{R}(undef, m, m)
+        avec = Vector{R}(undef, m); pcol = Vector{R}(undef, m)
+        pu_Y = Vector{R}(undef, m); pv_Y = Vector{R}(undef, m); pa = Vector{R}(undef, m)
+        Yeff = Vector{R}(undef, m); Fmat = Matrix{R}(undef, m, m)
+    end
+
+    @inbounds for k in 1:m
+        yk = R(Y_in[k])
+        Yeff[k] = yk > min_y ? yk : R(min_y)
+    end
+    if island_M !== nothing
+        @inbounds for l in 1:m
+            inv_Yl = one(R) / Yeff[l]
+            yl_raw = R(Y_in[l])
+            for k in 1:m
+                if k == l
+                    Fmat[k, k] = R(0.5) * yl_raw
+                    Rmat[k, k] = zero(R)
+                else
+                    Fmat[k, l] = zero(R)
+                    Rmat[k, l] = (yl_raw * R(island_M[l, k])) * inv_Yl
+                end
+            end
+        end
+    else
+        @inbounds for l in 1:m
+            inv_Yl = one(R) / Yeff[l]
+            for k in 1:m
+                fkl = R(F_in[k, l])
+                Fmat[k, l] = fkl
+                if k == l
+                    Rmat[k, l] = zero(R)
+                else
+                    Rmat[k, l] = (fkl + R(G_in[k, l])) * inv_Yl
+                end
+            end
+        end
+    end
+    max_rate = 0.0
+    @inbounds for k in 1:m
+        s = zero(R)
+        for l in 1:m
+            l != k && (s += Rmat[l, k])
+        end
+        Rmat[k, k] = -s
+        sv = ForwardDiff.value(s)
+        sv > max_rate && (max_rate = sv)
+    end
+    @inbounds for l in 1:m, k in 1:m
+        inv_Ykl = one(R) / (Yeff[k] * Yeff[l])
+        Phi_sym[k, l] = R(0.5) * (Fmat[k, l] + Fmat[l, k]) * inv_Ykl
+    end
+
+    n_ext = 0
+    loglik = zero(R)
+    L_accum = zero(R)
+    h_prev = R(heights[order[1]])
+
+    for idx_e in 1:ntot
+        @inbounds u = order[idx_e]
+        @inbounds h_cur = R(heights[u])
+
+        if n_ext > 0 && ForwardDiff.value(h_cur) > ForwardDiff.value(h_prev)
+            dt = h_cur - h_prev
+            dt_v = ForwardDiff.value(dt)
+            if n_ext == 1
+                _small_expm!(Etot, Rmat, dt, m, W3, W1, W2)
+                @inbounds for k in 1:m
+                    s = zero(R)
+                    for l in 1:m
+                        s += Etot[k, l] * P[l, 1]
+                    end
+                    pcol[k] = s
+                end
+                @inbounds for k in 1:m
+                    P[k, 1] = pcol[k]
+                end
+            else
+                @inbounds for k in 1:m
+                    avec[k] = zero(R)
+                    for l in 1:m
+                        M[k, l] = zero(R)
+                    end
+                end
+                @inbounds for z in 1:n_ext
+                    for k in 1:m
+                        pkz = P[k, z]
+                        avec[k] += pkz
+                        for l in 1:m
+                            M[k, l] -= pkz * P[l, z]
+                        end
+                    end
+                end
+                @inbounds for l in 1:m, k in 1:m
+                    M[k, l] += avec[k] * avec[l]
+                end
+
+                n_pan = max_rate > 0.0 ? clamp(ceil(Int, dt_v * max_rate / 0.20), 1, 2048) : 1
+                h_step = dt / n_pan
+                h_q = R(0.25) * h_step
+                _small_expm!(Eq, Rmat, h_q, m, W3, W1, W2)
+
+                dL = zero(R)
+                w_boole = h_step / R(90)
+                f0 = _const_d_hazard(M, Phi_sym, m)
+                for _ in 1:n_pan
+                    _matmul_small!(Mtmp, Eq, M, m); _matmul_small_t!(M, Mtmp, Eq, m); f1 = _const_d_hazard(M, Phi_sym, m)
+                    _matmul_small!(Mtmp, Eq, M, m); _matmul_small_t!(M, Mtmp, Eq, m); f2 = _const_d_hazard(M, Phi_sym, m)
+                    _matmul_small!(Mtmp, Eq, M, m); _matmul_small_t!(M, Mtmp, Eq, m); f3 = _const_d_hazard(M, Phi_sym, m)
+                    _matmul_small!(Mtmp, Eq, M, m); _matmul_small_t!(M, Mtmp, Eq, m); f4 = _const_d_hazard(M, Phi_sym, m)
+                    dL += w_boole * (R(7) * f0 + R(32) * f1 + R(12) * f2 + R(32) * f3 + R(7) * f4)
+                    f0 = f4
+                end
+                L_accum += dL
+
+                _matmul_small!(Mtmp, Eq, Eq, m)
+                _matmul_small!(Estep, Mtmp, Mtmp, m)
+                if n_pan == 1
+                    @inbounds copyto!(Etot, Estep)
+                else
+                    _small_matpow!(Etot, Estep, n_pan, m, W1, W2)
+                end
+                @inbounds for z in 1:n_ext
+                    for k in 1:m
+                        s = zero(R)
+                        for l in 1:m
+                            s += Etot[k, l] * P[l, z]
+                        end
+                        pcol[k] = s
+                    end
+                    for k in 1:m
+                        P[k, z] = pcol[k]
+                    end
+                end
+            end
+        end
+
+        if u <= nt
+            n_ext += 1
+            @inbounds node_to_col[u] = n_ext
+            @inbounds col_to_node[n_ext] = u
+            if tip_src isa AbstractVector{Int}
+                @inbounds st = tip_src[u]
+                @inbounds for k in 1:m
+                    P[k, n_ext] = (k == st) ? one(R) : zero(R)
+                end
+            else
+                @inbounds for k in 1:m
+                    P[k, n_ext] = R(tip_src[u, k])
+                end
+            end
+        else
+            @inbounds chs = tree.children[u]
+            length(chs) == 2 || error("Structured coalescent requires binary TimeTree")
+            @inbounds c1 = chs[1]; c2 = chs[2]
+            @inbounds col1 = node_to_col[c1]
+            @inbounds col2 = node_to_col[c2]
+            (col1 > 0 && col2 > 0) || return R(-Inf)
+
+            @inbounds for k in 1:m
+                inv_Yk = one(R) / Yeff[k]
+                pu_Y[k] = P[k, col1] * inv_Yk
+                pv_Y[k] = P[k, col2] * inv_Yk
+            end
+            corate = zero(R)
+            @inbounds for k in 1:m
+                f_pv = zero(R); f_pu = zero(R)
+                for l in 1:m
+                    fkl = Fmat[k, l]
+                    f_pv += fkl * pv_Y[l]
+                    f_pu += fkl * pu_Y[l]
+                end
+                pak = pu_Y[k] * f_pv + pv_Y[k] * f_pu
+                pa[k] = pak
+                corate += pak
+            end
+
+            cr_v = ForwardDiff.value(corate)
+            (cr_v > 0.0 && isfinite(cr_v) && isfinite(ForwardDiff.value(L_accum))) || return R(-Inf)
+            loglik += log(corate) - L_accum
+            L_accum = zero(R)
+
+            inv_cr = one(R) / corate
+            @inbounds for k in 1:m
+                P[k, col1] = pa[k] * inv_cr
+            end
+            @inbounds node_to_col[c1] = 0
+            @inbounds node_to_col[u] = col1
+            @inbounds col_to_node[col1] = u
+
+            if col2 != n_ext
+                @inbounds last_node = col_to_node[n_ext]
+                @inbounds for k in 1:m
+                    P[k, col2] = P[k, n_ext]
+                end
+                @inbounds col_to_node[col2] = last_node
+                @inbounds node_to_col[last_node] = col2
+            end
+            @inbounds node_to_col[c2] = 0
+            @inbounds col_to_node[n_ext] = 0
+            n_ext -= 1
+        end
+
+        h_prev = h_cur
+    end
+
+    return loglik
+end
+
+# ------------------------------------------------------------------------------
+# L1b: Zero-Allocation Flat-Buffer Forward ODE Solver for TwoDemeSIR
+# ------------------------------------------------------------------------------
+
+const _FLAT2DEME_TLS_F64 = Vector{Union{Nothing, _Flat2DemeTrajectory{Float64}}}(fill(nothing, 64))
+
+@inline function _get_flat2deme_traj_f64(K::Int)::_Flat2DemeTrajectory{Float64}
+    tid = Threads.threadid()
+    if tid <= length(_FLAT2DEME_TLS_F64)
+        trj = _FLAT2DEME_TLS_F64[tid]
+        if trj === nothing || length(trj.heights) != K
+            trj = _Flat2DemeTrajectory{Float64}(
+                Vector{Float64}(undef, K),
+                Vector{Float64}(undef, K), Vector{Float64}(undef, K), Vector{Float64}(undef, K), Vector{Float64}(undef, K),
+                Vector{Float64}(undef, K), Vector{Float64}(undef, K),
+                Vector{Float64}(undef, K), Vector{Float64}(undef, K), false
+            )
+            _FLAT2DEME_TLS_F64[tid] = trj
+        end
+        return trj
+    end
+    return _Flat2DemeTrajectory{Float64}(
+        Vector{Float64}(undef, K),
+        Vector{Float64}(undef, K), Vector{Float64}(undef, K), Vector{Float64}(undef, K), Vector{Float64}(undef, K),
+        Vector{Float64}(undef, K), Vector{Float64}(undef, K),
+        Vector{Float64}(undef, K), Vector{Float64}(undef, K), false
+    )
+end
+
+@inline function _interp_fgy_2deme(::Type{R}, traj::_Flat2DemeTrajectory, h::S) where {R<:Real, S<:Real}
+    hs = traj.heights
+    K = length(hs)
+    hv = ForwardDiff.value(h)
+    if hv <= hs[1]
+        @inbounds return (
+            R(traj.F11[1]), R(traj.F12[1]), R(traj.F21[1]), R(traj.F22[1]),
+            R(traj.G12[1]), R(traj.G21[1]), R(traj.Y1[1]), R(traj.Y2[1])
+        )
+    elseif hv >= hs[K]
+        @inbounds return (
+            R(traj.F11[K]), R(traj.F12[K]), R(traj.F21[K]), R(traj.F22[K]),
+            R(traj.G12[K]), R(traj.G21[K]), R(traj.Y1[K]), R(traj.Y2[K])
+        )
+    end
+    idx = clamp(searchsortedlast(hs, hv), 1, K - 1)
+    h_lo = hs[idx]; h_hi = hs[idx + 1]
+    w = R((h - h_lo) / max(h_hi - h_lo, 1e-15))
+    omw = one(R) - w
+    @inbounds return (
+        omw * traj.F11[idx] + w * traj.F11[idx + 1],
+        omw * traj.F12[idx] + w * traj.F12[idx + 1],
+        omw * traj.F21[idx] + w * traj.F21[idx + 1],
+        omw * traj.F22[idx] + w * traj.F22[idx + 1],
+        omw * traj.G12[idx] + w * traj.G12[idx + 1],
+        omw * traj.G21[idx] + w * traj.G21[idx + 1],
+        omw * traj.Y1[idx] + w * traj.Y1[idx + 1],
+        omw * traj.Y2[idx] + w * traj.Y2[idx + 1]
+    )
+end
+
+function _choose_nsubsteps(
+    traj::_Flat2DemeTrajectory,
+    h0_val::Float64,
+    h1_val::Float64,
+    min_substeps::Int,
+    step_size_res::Float64,
+    min_y::Float64
+)::Int
+    span = h1_val - h0_val
+    span <= 0.0 && return 0
+    n_grid = min_substeps
+    K = length(traj.heights)
+    if K > 1
+        dt_grid = (traj.heights[K] - traj.heights[1]) / (K - 1)
+        if dt_grid > 0.0
+            n_grid = max(n_grid, ceil(Int, span / (dt_grid / max(1.0, step_size_res))))
+        end
+    end
+    hmid = 0.5 * (h0_val + h1_val)
+    idx = clamp(searchsortedlast(traj.heights, hmid), 1, K)
+    @inbounds y1 = max(ForwardDiff.value(traj.Y1[idx]), min_y)
+    @inbounds y2 = max(ForwardDiff.value(traj.Y2[idx]), min_y)
+    @inbounds r1 = (ForwardDiff.value(traj.F21[idx]) + ForwardDiff.value(traj.G21[idx])) / y1
+    @inbounds r2 = (ForwardDiff.value(traj.F12[idx]) + ForwardDiff.value(traj.G12[idx])) / y2
+    max_rate = max(r1, r2)
+    n_stab = max_rate > 0.0 ? ceil(Int, span * max_rate / 0.35) : 1
+    return clamp(max(n_grid, n_stab), min_substeps, 4096)
+end
+
+function _solve_two_deme_sir_flat(u0, params, t0::Float64, t1::Float64, nsteps::Int)
+    T = promote_type(_param_eltype(params), _param_eltype(u0))
+    K = nsteps + 1
+    traj = if T === Float64
+        _get_flat2deme_traj_f64(K)
+    else
+        _Flat2DemeTrajectory{T}(
+            Vector{Float64}(undef, K),
+            Vector{T}(undef, K), Vector{T}(undef, K), Vector{T}(undef, K), Vector{T}(undef, K),
+            Vector{T}(undef, K), Vector{T}(undef, K),
+            Vector{T}(undef, K), Vector{T}(undef, K), false
+        )
+    end
+    b11 = T(params.beta11); b22 = T(params.beta22)
+    b12 = T(params.beta12); b21 = T(params.beta21)
+    g1 = T(params.gamma1); g2 = T(params.gamma2)
+    m12 = T(params.m12); m21 = T(params.m21)
+    invN1 = one(T) / T(params.N1); invN2 = one(T) / T(params.N2)
+
+    S1 = T(u0[1]); I1 = T(u0[2]); S2 = T(u0[3]); I2 = T(u0[4])
+    dt = (t1 - t0) / nsteps
+    hdt = 0.5 * dt
+    sdt = dt / 6.0
+    z = zero(T)
+
+    @inline function _rec!(fwd_idx::Int, s1, i1, s2, i2, t_cur::Float64)
+        bi = K - fwd_idx + 1
+        @inbounds begin
+            traj.heights[bi] = max(0.0, t1 - t_cur)
+            traj.F11[bi] = max(z, b11 * s1 * i1 * invN1)
+            traj.F21[bi] = max(z, b21 * s1 * i2 * invN1)
+            traj.F22[bi] = max(z, b22 * s2 * i2 * invN2)
+            traj.F12[bi] = max(z, b12 * s2 * i1 * invN2)
+            traj.G12[bi] = max(z, m12 * i1)
+            traj.G21[bi] = max(z, m21 * i2)
+            traj.Y1[bi] = max(z, i1)
+            traj.Y2[bi] = max(z, i2)
+        end
+        return nothing
+    end
+
+    @inline function _rhs(s1, i1, s2, i2)
+        inf11 = b11 * s1 * i1 * invN1
+        inf21 = b21 * s1 * i2 * invN1
+        inf22 = b22 * s2 * i2 * invN2
+        inf12 = b12 * s2 * i1 * invN2
+        mg12 = m12 * i1
+        mg21 = m21 * i2
+        return (-(inf11 + inf21), (inf11 + inf21) - g1 * i1 - mg12 + mg21, -(inf22 + inf12), (inf22 + inf12) - g2 * i2 + mg12 - mg21)
+    end
+
+    _rec!(1, S1, I1, S2, I2, t0)
+    for step in 1:nsteps
+        k1s1, k1i1, k1s2, k1i2 = _rhs(S1, I1, S2, I2)
+        k2s1, k2i1, k2s2, k2i2 = _rhs(S1 + hdt*k1s1, I1 + hdt*k1i1, S2 + hdt*k1s2, I2 + hdt*k1i2)
+        k3s1, k3i1, k3s2, k3i2 = _rhs(S1 + hdt*k2s1, I1 + hdt*k2i1, S2 + hdt*k2s2, I2 + hdt*k2i2)
+        k4s1, k4i1, k4s2, k4i2 = _rhs(S1 + dt*k3s1, I1 + dt*k3i1, S2 + dt*k3s2, I2 + dt*k3i2)
+        S1 += sdt * (k1s1 + 2*k2s1 + 2*k3s1 + k4s1)
+        I1 += sdt * (k1i1 + 2*k2i1 + 2*k3i1 + k4i1)
+        S2 += sdt * (k1s2 + 2*k2s2 + 2*k3s2 + k4s2)
+        I2 += sdt * (k1i2 + 2*k2i2 + 2*k3i2 + k4i2)
+        _rec!(step + 1, S1, I1, S2, I2, t0 + step * dt)
+    end
+    @inbounds traj.heights[1] = 0.0
+    return traj
 end
 
 """
@@ -1295,6 +1879,13 @@ function structured_coalescent_logpdf(
                 is_mascot, min_substeps, step_size_res, min_y, enforce_pop_bound
             )
         end
+    end
+
+    # L1a specialized M0-collapsed matrix-exponential Boole kernel for constant D >= 3 :PL2
+    if use_2deme_fast && m >= 3 && (traj.constant || length(traj.heights) == 1) && !is_ql && !is_mascot && !enforce_pop_bound
+        return _structured_coalescent_logpdf_const_general_d(
+            R, heights, tree, sample_states, m, traj.Fs[1], traj.Gs[1], traj.Ys[1], min_y
+        )
     end
 
     # Sort all nodes ascending by primal height; tips (false) before internal coals (true)
@@ -1817,14 +2408,35 @@ const _NativeStructuredCoalescentPrior = Union{
 
 function tree_logpdf(p::_NativeStructuredCoalescentPrior, tree::TimeTree)
     is_valid_timetree(tree) || return -Inf
-    if p isa IslandStructuredCoalescentPrior && length(p.Ne) == 2 && p.likelihood === :PL2 && p.tip_states !== nothing && p.sample_states === nothing
+    if p isa IslandStructuredCoalescentPrior && p.likelihood === :PL2 && p.tip_states !== nothing && p.sample_states === nothing
+        m = length(p.Ne)
         T = eltype(p.Ne)
         R = typeof(float(zero(T)))
-        Ne1 = R(p.Ne[1]); Ne2 = R(p.Ne[2])
-        const_fgy = (R(0.5) * Ne1, zero(R), zero(R), R(0.5) * Ne2, Ne2 * R(p.M[2, 1]), Ne1 * R(p.M[1, 2]), Ne1, Ne2)
+        if m == 2
+            Ne1 = R(p.Ne[1]); Ne2 = R(p.Ne[2])
+            const_fgy = (R(0.5) * Ne1, zero(R), zero(R), R(0.5) * Ne2, Ne2 * R(p.M[2, 1]), Ne1 * R(p.M[1, 2]), Ne1, Ne2)
+            return _structured_coalescent_logpdf_2deme(
+                R, tree.node_heights, tree, p.tip_states, nothing, const_fgy,
+                false, p.min_substeps, 2.0, p.min_y, false
+            )
+        elseif m >= 3
+            return _structured_coalescent_logpdf_const_general_d(
+                R, tree.node_heights, tree, p.tip_states, m, nothing, nothing, p.Ne, p.min_y;
+                island_M = p.M
+            )
+        end
+    elseif p isa ODEStructuredCoalescentPrior && p.ode_rhs! === _two_deme_sir_rhs! && p.fgy_fn === _two_deme_sir_fgy && p.likelihood !== :QL && p.tip_states !== nothing && p.sample_states === nothing
+        t_end = p.t1 === nothing ? tree.max_tip_date : p.t1
+        t_start = p.t0 < t_end ? p.t0 : (t_end - max(root_height(tree) * 1.25, 1.0))
+        traj_f = _solve_two_deme_sir_flat(p.u0, p.params, Float64(t_start), Float64(t_end), p.nsteps)
+        R = eltype(traj_f.Y1)
+        if p.time_of_origin_boundary_condition && root_height(tree) > traj_f.heights[end]
+            return R(-Inf)
+        end
         return _structured_coalescent_logpdf_2deme(
-            R, tree.node_heights, tree, p.tip_states, nothing, const_fgy,
-            false, p.min_substeps, 2.0, p.min_y, false
+            R, tree.node_heights, tree, p.tip_states, traj_f, nothing,
+            (p.likelihood === :MASCOT || p.likelihood === :PL1),
+            p.min_substeps, p.step_size_res, p.min_y, true
         )
     end
     traj = demographic_trajectory(p, tree)
@@ -1841,7 +2453,8 @@ function tree_logpdf(p::_NativeStructuredCoalescentPrior, tree::TimeTree)
 end
 
 function tree_logpdf(p::_NativeStructuredCoalescentPrior, heights::AbstractVector{<:Real}, tree::TimeTree)
-    if p isa IslandStructuredCoalescentPrior && length(p.Ne) == 2 && p.likelihood === :PL2 && p.tip_states !== nothing && p.sample_states === nothing
+    if p isa IslandStructuredCoalescentPrior && p.likelihood === :PL2 && p.tip_states !== nothing && p.sample_states === nothing
+        m = length(p.Ne)
         R = promote_type(typeof(float(zero(eltype(heights)))), typeof(float(zero(eltype(p.Ne)))))
         nt = ntips(tree); ntot = ntotal_nodes(tree)
         @inbounds for u in (nt + 1):ntot
@@ -1851,12 +2464,19 @@ function tree_logpdf(p::_NativeStructuredCoalescentPrior, heights::AbstractVecto
                 ForwardDiff.value(heights[c]) < hu_v || return R(-Inf)
             end
         end
-        Ne1 = R(p.Ne[1]); Ne2 = R(p.Ne[2])
-        const_fgy = (R(0.5) * Ne1, zero(R), zero(R), R(0.5) * Ne2, Ne2 * R(p.M[2, 1]), Ne1 * R(p.M[1, 2]), Ne1, Ne2)
-        return _structured_coalescent_logpdf_2deme(
-            R, heights, tree, p.tip_states, nothing, const_fgy,
-            false, p.min_substeps, 2.0, p.min_y, false
-        )
+        if m == 2
+            Ne1 = R(p.Ne[1]); Ne2 = R(p.Ne[2])
+            const_fgy = (R(0.5) * Ne1, zero(R), zero(R), R(0.5) * Ne2, Ne2 * R(p.M[2, 1]), Ne1 * R(p.M[1, 2]), Ne1, Ne2)
+            return _structured_coalescent_logpdf_2deme(
+                R, heights, tree, p.tip_states, nothing, const_fgy,
+                false, p.min_substeps, 2.0, p.min_y, false
+            )
+        elseif m >= 3
+            return _structured_coalescent_logpdf_const_general_d(
+                R, heights, tree, p.tip_states, m, nothing, nothing, p.Ne, p.min_y;
+                island_M = p.M
+            )
+        end
     end
     traj = demographic_trajectory(p, tree)
     S = _sc_sample_states(p, tree, ndemes(traj))
