@@ -28,12 +28,31 @@ function Base.show(io::IO, r::PhyloFitResult)
     print(io, "PhyloFitResult(:$(r.mode), loglik=$(round(r.loglikelihood, digits=4)), logjoint=$(round(r.logjoint, digits=4)), rounds=$(r.n_rounds), converged=$(r.converged))")
 end
 
+function _find_alpha_z_indices(dag::ModelDAG, ldp)::Vector{Int}
+    idxs = Int[]
+    for sp in ldp.specs
+        if sp.kind == :continuous && sp.dim == 1 && sp.bijector isa LogBijector
+            is_alpha = false
+            for dname in dag.descendants[sp.name]
+                dnd = dag.nodes[dname]
+                if dnd isa DeterministicNode && (dnd.value isa DiscreteGamma || dnd.value isa GammaInvariant)
+                    is_alpha = true
+                    break
+                end
+            end
+            is_alpha && push!(idxs, sp.offset)
+        end
+    end
+    return idxs
+end
+
 function _optimize_continuous_lbfgs!(
     dag::ModelDAG;
     include_prior::Bool,
     include_trees::Bool = true,
     max_iters::Int = 80,
-    g_tol::Float64 = 1e-4
+    g_tol::Float64 = 1e-4,
+    min_alpha::Float64 = 0.0
 )
     ldp = compile_continuous_block(
         dag;
@@ -44,7 +63,13 @@ function _optimize_continuous_lbfgs!(
     D = LogDensityProblems.dimension(ldp)
     D == 0 && return (include_prior ? logjoint(dag) : loglikelihood(dag))
 
+    alpha_idxs = min_alpha > 0.0 ? _find_alpha_z_indices(dag, ldp) : Int[]
+    z_alpha_lo = min_alpha > 0.0 ? log(min_alpha) : -Inf
+
     z0 = pack_unconstrained(ldp)
+    for ai in alpha_idxs
+        z0[ai] < z_alpha_lo && (z0[ai] = z_alpha_lo)
+    end
     best_z = copy(z0)
     best_val = LogDensityProblems.logdensity(ldp, z0)
 
@@ -57,10 +82,19 @@ function _optimize_continuous_lbfgs!(
             val, grad = LogDensityProblems.logdensity_and_gradient(ldp, z)
             copyto!(last_z, z)
             if isfinite(val) && all(isfinite, grad)
-                last_val = val
+                pen = 0.0
+                for ai in alpha_idxs
+                    if z[ai] < z_alpha_lo
+                        diff = z_alpha_lo - z[ai]
+                        pen += 1e4 * diff * diff
+                        grad[ai] += 2e4 * diff
+                    end
+                end
+                eff_val = val - pen
+                last_val = eff_val
                 copyto!(last_grad, grad)
-                if val > best_val
-                    best_val = val
+                if eff_val > best_val
+                    best_val = eff_val
                     copyto!(best_z, z)
                 end
             else
@@ -84,6 +118,9 @@ function _optimize_continuous_lbfgs!(
         Optim.Options(iterations = max_iters, g_tol = g_tol, allow_f_increases = true)
     )
 
+    for ai in alpha_idxs
+        best_z[ai] < z_alpha_lo && (best_z[ai] = z_alpha_lo)
+    end
     unpack_unconstrained!(ldp, best_z)
     evaluate!(dag; force_full=true)
     return include_prior ? logjoint(dag) : loglikelihood(dag)
@@ -209,6 +246,41 @@ function _narrow_exchange_sweep_timetree!(dag::ModelDAG, tree_name::Symbol; incl
     return improved_any
 end
 
+function _random_nni_perturb!(tr::UnrootedTree, k::Int, rng::AbstractRNG)
+    nt = ntips(tr)
+    ntot = ntotal_nodes(tr)
+    cands = Int[]
+    for u in (nt + 2):ntot
+        p = tr.parent[u]
+        p == 0 && continue
+        length(tr.children[u]) >= 2 || continue
+        any(x -> x != u, tr.children[p]) && push!(cands, u)
+    end
+    isempty(cands) && return false
+    applied = 0
+    for _ in 1:k
+        u = cands[rand(rng, 1:length(cands))]
+        p = tr.parent[u]
+        p == 0 && continue
+        ch_u = tr.children[u]
+        length(ch_u) >= 2 || continue
+        other_p = [x for x in tr.children[p] if x != u]
+        isempty(other_p) && continue
+        c = ch_u[rand(rng, 1:2)]
+        sib = other_p[rand(rng, 1:length(other_p))]
+        _replace_child!(tr.children, u, c, sib)
+        _replace_child!(tr.children, p, sib, c)
+        tr.parent[sib] = u
+        tr.parent[c] = p
+        if tr.branch_length[u] < 0.01
+            tr.branch_length[u] = 0.02
+        end
+        applied += 1
+    end
+    mark_all_dirty!(tr)
+    return applied > 0
+end
+
 function _fit_point_estimate(
     dag_in::ModelDAG;
     mode::Symbol,
@@ -217,12 +289,20 @@ function _fit_point_estimate(
     use_spr::Bool = false,
     max_rounds::Int = 10,
     max_lbfgs_iters::Int = 80,
-    tol::Float64 = 1e-4
+    tol::Float64 = 1e-4,
+    perturbation_rounds::Int = 0,
+    perturbation_strength::Union{Nothing, Int} = nothing,
+    perturbation_frac::Float64 = 0.35,
+    candidate_pool::Int = 4,
+    min_alpha::Float64 = 0.02,
+    rng::AbstractRNG = MersenneTwister(42)
 )
     include_prior = (mode == :MAP)
+    eff_min_alpha = (mode == :ML && min_alpha > 0.0) ? min_alpha : 0.0
     dag = deepcopy(dag_in)
     evaluate!(dag; force_full=true)
     t_names = tree_nodes(dag)
+    c_names = continuous_nodes(dag)
     has_unrooted_only = !isempty(t_names) && all(tn -> dag[tn] isa UnrootedTree, t_names)
     max_nt = isempty(t_names) ? 0 : maximum(ntips(dag[tn]) for tn in t_names)
     # Empirical crossover from R2 ablation: analytical-adjoint L-BFGS is faster for
@@ -230,6 +310,7 @@ function _fit_point_estimate(
     # 4-subtree NNI is ~58x faster on large / low-divergence unrooted trees (>= 80t)!
     run_dir = use_directional === nothing ? (has_unrooted_only && max_nt >= 80) : (use_directional && has_unrooted_only)
 
+    score_fn() = include_prior ? logjoint(dag) : loglikelihood(dag)
     prev_obj = -Inf
     converged = false
     n_rounds = 0
@@ -241,7 +322,7 @@ function _fit_point_estimate(
             for tn in t_names
                 directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
             end
-            obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35))
+            obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
             topo_changed = false
             if optimize_topology
                 for tn in t_names
@@ -251,23 +332,27 @@ function _fit_point_estimate(
                     for tn in t_names
                         directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
                     end
-                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35))
+                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
                 end
             end
         else
-            obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters)
+            obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters, min_alpha=eff_min_alpha)
             topo_changed = false
             if optimize_topology
                 for tn in t_names
                     tr = dag[tn]
                     if tr isa UnrootedTree
-                        topo_changed |= _nni_sweep_unrooted!(dag, tn; include_prior=include_prior)
+                        if perturbation_rounds > 0
+                            topo_changed |= directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true)
+                        else
+                            topo_changed |= _nni_sweep_unrooted!(dag, tn; include_prior=include_prior)
+                        end
                     elseif tr isa TimeTree
                         topo_changed |= _narrow_exchange_sweep_timetree!(dag, tn; include_prior=include_prior)
                     end
                 end
                 if topo_changed
-                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters)
+                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters, min_alpha=eff_min_alpha)
                 end
             end
         end
@@ -283,9 +368,9 @@ function _fit_point_estimate(
                     for tn in t_names
                         directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
                     end
-                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35))
+                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
                 else
-                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters)
+                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters, min_alpha=eff_min_alpha)
                 end
             end
         end
@@ -301,6 +386,91 @@ function _fit_point_estimate(
     if run_dir
         for tn in t_names
             directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+        end
+    end
+
+    # J3: Opt-in IQ-TREE-style stochastic NNI perturbation + top-K candidate tree pool
+    if perturbation_rounds > 0 && optimize_topology && has_unrooted_only && length(t_names) == 1 && max_nt >= 5
+        tn = t_names[1]
+        evaluate!(dag; force_full=true)
+        cur_score = score_fn()
+        cur_tree = copy(dag[tn]::UnrootedTree)
+        cur_params = Dict{Symbol, Any}(cn => deepcopy(dag[cn]) for cn in c_names)
+
+        pool_k = max(1, candidate_pool)
+        pool = [(score = cur_score, bips = bipartitions(cur_tree), tree = cur_tree, params = cur_params)]
+        best_score = cur_score
+        best_tree = copy(cur_tree)
+        best_params = deepcopy(cur_params)
+
+        n_int_edges = max(1, ninternal(cur_tree) - 1)
+        k_pert = perturbation_strength === nothing ?
+            clamp(max(4, round(Int, perturbation_frac * n_int_edges)), 1, n_int_edges) :
+            clamp(perturbation_strength, 1, n_int_edges)
+
+        for pr in 1:perturbation_rounds
+            # Select a candidate from the top-K pool (alternating top and pool exploration)
+            pick_idx = ((pr - 1) % length(pool)) + 1
+            base_cand = pool[pick_idx]
+
+            # Restore base candidate into DAG and apply stochastic NNI perturbation
+            tr_pert = copy(base_cand.tree)
+            _random_nni_perturb!(tr_pert, k_pert, rng)
+            set_value!(dag, tn, tr_pert)
+            for cn in c_names
+                set_value!(dag, cn, deepcopy(base_cand.params[cn]))
+            end
+            mark_all_dirty!(dag[tn])
+            evaluate!(dag; force_full=true)
+
+            # Fast directional NNI + branch Newton hill-climbing to local optimum
+            for _ in 1:15
+                directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+                tc = directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true)
+                !tc && break
+            end
+            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+            _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 20), min_alpha=eff_min_alpha)
+            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+            evaluate!(dag; force_full=true)
+
+            cand_score = score_fn()
+            cand_tree = copy(dag[tn]::UnrootedTree)
+            cand_params = Dict{Symbol, Any}(cn => deepcopy(dag[cn]) for cn in c_names)
+            cand_bips = bipartitions(cand_tree)
+
+            # Update global best (guarantees monotonic improvement!)
+            if isfinite(cand_score) && cand_score > best_score + 1e-6
+                best_score = cand_score
+                best_tree = copy(cand_tree)
+                best_params = deepcopy(cand_params)
+            end
+
+            # Deduplicate and maintain top-K candidate pool
+            if isfinite(cand_score)
+                dup_idx = findfirst(e -> e.bips == cand_bips, pool)
+                if dup_idx === nothing
+                    push!(pool, (score = cand_score, bips = cand_bips, tree = cand_tree, params = cand_params))
+                elseif cand_score > pool[dup_idx].score
+                    pool[dup_idx] = (score = cand_score, bips = cand_bips, tree = cand_tree, params = cand_params)
+                end
+                sort!(pool; by = e -> e.score, rev = true)
+                length(pool) > pool_k && resize!(pool, pool_k)
+            end
+        end
+
+        # Restore global best and run one final clean polish
+        set_value!(dag, tn, best_tree)
+        for cn in c_names
+            set_value!(dag, cn, deepcopy(best_params[cn]))
+        end
+        mark_all_dirty!(dag[tn])
+        evaluate!(dag; force_full=true)
+        if run_dir
+            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+            _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
+        else
+            _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=min(max_lbfgs_iters, 40), min_alpha=eff_min_alpha)
         end
     end
 
