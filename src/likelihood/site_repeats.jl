@@ -30,6 +30,19 @@ struct ExactRepeatBackend <: AbstractLikelihoodBackend
 end
 ExactRepeatBackend(; threaded::Bool = true) = ExactRepeatBackend(threaded)
 
+"""
+    AutoBackend(; threaded::Bool = true)
+
+Adaptive exact likelihood backend that selects between [`NativeBackend`](@ref)
+and [`ExactRepeatBackend`](@ref) based on dataset dimensions `(ntips, npatterns)`
+and available thread count so both high-pattern medium-taxa and large-taxa
+datasets achieve peak throughput with 100% bit-exact Float64 likelihoods.
+"""
+struct AutoBackend <: AbstractLikelihoodBackend
+    threaded::Bool
+end
+AutoBackend(; threaded::Bool = true) = AutoBackend(threaded)
+
 mutable struct _NodeRepeatMap
     nuniq::Int
     topo_sig::UInt64
@@ -65,6 +78,8 @@ mutable struct SiteRepeatLikelihoodCache <: AbstractLikelihoodCache
     rmaps::Vector{NTuple{2, _NodeRepeatMap}}
     active_slot::Vector{Int}
     saved_slot::Vector{Int}
+    rmap_slot::Vector{Int}
+    saved_rmap_slot::Vector{Int}
     # Cached branch transition probability matrices P_bufs[u] (ns × (ns+1) × nc)
     P_bufs::Vector{Array{Float64, 3}}
     last_P_subs::Vector{Float64}
@@ -77,12 +92,19 @@ mutable struct SiteRepeatLikelihoodCache <: AbstractLikelihoodCache
     ht_key::Vector{UInt64}
     ht_val::Vector{Int32}
     cur_stamp::Int32
-    # Scratch buffers for pruning, BLAS (ns > 4), root weights, and threading
+    # Scratch buffers for pruning, level-parallel scheduling, BLAS (ns > 4), root weights, and threading
     subs_buf::Vector{Float64}
     stack_buf::Vector{Int}
     visited_buf::Vector{Bool}
     dirty_postorder::Vector{Int}
+    node_level::Vector{Int}
+    level_counts::Vector{Int}
+    level_offsets::Vector{Int}
+    level_nodes::Vector{Int}
+    level_rmaps::Vector{_NodeRepeatMap}
     root_uniq_weights::Vector{Float64}
+    root_weights_sig::UInt64
+    root_weights_node::Int
     blas_in1::Matrix{Float64}  # ns × np (gathered unique child1 cols for ns > 4)
     blas_in2::Matrix{Float64}  # ns × np
     blas_msg1::Matrix{Float64} # ns × np
@@ -91,6 +113,7 @@ mutable struct SiteRepeatLikelihoodCache <: AbstractLikelihoodCache
     worker_scaled::Vector{Bool}
     any_scaled::Bool
     saved_any_scaled::Bool
+    ever_scaled::Bool
     threaded::Bool
     last_loglik::Float64
     saved_loglik::Float64
@@ -212,16 +235,19 @@ function SiteRepeatLikelihoodCache(
         tip_nuniq, tip_pat_to_uniq, tip_uniq_partials, tip_uniq_state, tip_is_compact, tip_topo_sig,
         partials, cum_scales, rmaps,
         ones(Int, ntot), ones(Int, ntot),
+        ones(Int, ntot), ones(Int, ntot),
         P_bufs, fill(-1.0, ntot), UInt64(0),
         zeros(Int32, _DIRECT_TABLE_MAX), zeros(Int32, _DIRECT_TABLE_MAX),
         UInt64(ht_size - 1), zeros(Int32, ht_size), zeros(UInt64, ht_size), zeros(Int32, ht_size),
         Int32(0),
         zeros(Float64, ntot), Vector{Int}(undef, ntot), falses(ntot), sizehint!(Int[], ntot),
-        zeros(Float64, np),
+        zeros(Int, ntot), zeros(Int, ntot + 1), zeros(Int, ntot + 2), Vector{Int}(undef, ntot),
+        Vector{_NodeRepeatMap}(undef, ntot),
+        zeros(Float64, np), UInt64(0), 0,
         Matrix{Float64}(undef, ns, np), Matrix{Float64}(undef, ns, np),
         Matrix{Float64}(undef, ns, np), Matrix{Float64}(undef, ns, np),
         zeros(Float64, nw), falses(nw),
-        false, false, threaded, -Inf, -Inf
+        false, false, false, threaded, -Inf, -Inf
     )
 end
 
@@ -229,8 +255,25 @@ make_likelihood_cache(b::ExactRepeatBackend, aln::SiteAlignment, tree::AbstractP
                       sub_model::AbstractSubstitutionModel, rate_model::AbstractRateModel) =
     SiteRepeatLikelihoodCache(aln, tree, sub_model, rate_model; threaded=b.threaded)
 
+function make_likelihood_cache(b::AutoBackend, aln::SiteAlignment, tree::AbstractPhyloTree,
+                               sub_model::AbstractSubstitutionModel, rate_model::AbstractRateModel)
+    nt = ntips(tree)
+    np = npatterns(aln)
+    n_th = b.threaded ? Threads.nthreads() : 1
+    # NativeBackend uses a single thread barrier across the full dirty path + root,
+    # which beats per-node repeat compression when threading is enabled on moderate-taxa,
+    # high-pattern alignments with modest near-root repeat compression.
+    use_native = (n_th >= 4 && nt <= 128 && np >= 2000) || (nt <= 20 && np >= 500)
+    if use_native
+        return TreeLikelihoodCache(aln, tree, sub_model, rate_model; threaded=b.threaded)
+    else
+        return SiteRepeatLikelihoodCache(aln, tree, sub_model, rate_model; threaded=b.threaded)
+    end
+end
+
 function checkpoint_cache!(cache::SiteRepeatLikelihoodCache)
     copyto!(cache.saved_slot, cache.active_slot)
+    copyto!(cache.saved_rmap_slot, cache.rmap_slot)
     cache.saved_loglik = cache.last_loglik
     cache.saved_any_scaled = cache.any_scaled
     return cache
@@ -238,6 +281,7 @@ end
 
 function rollback_cache!(cache::SiteRepeatLikelihoodCache)
     copyto!(cache.active_slot, cache.saved_slot)
+    copyto!(cache.rmap_slot, cache.saved_rmap_slot)
     cache.last_loglik = cache.saved_loglik
     cache.any_scaled = cache.saved_any_scaled
     return cache
@@ -329,42 +373,34 @@ function _build_binary_repeat_map!(
     return nq
 end
 
-"""Ensure `rmaps[u][new_slot]` holds the exact repeat map for `(c1, c2)`, reusing when topology signature matches!"""
-function _ensure_binary_repeat_map!(
+"""Ensure `rmaps[u][rmap_slot[u]]` holds the exact repeat map for `(c1, c2)`, with ZERO copying on fixed-topology moves!"""
+@inline function _ensure_binary_repeat_map!(
     cache::SiteRepeatLikelihoodCache,
     u::Int,
-    old_slot::Int,
-    new_slot::Int,
     c1::Int,
     c2::Int
 )
-    rm1 = cache.rmaps[c1][cache.active_slot[c1]]
-    rm2 = cache.rmaps[c2][cache.active_slot[c2]]
-    # Deterministic order-sensitive hash of (c1, c2, sig1, sig2)
-    sig = hash((c1, c2, rm1.topo_sig, rm2.topo_sig))
+    @inbounds begin
+        rm1 = cache.rmaps[c1][cache.rmap_slot[c1]]
+        rm2 = cache.rmaps[c2][cache.rmap_slot[c2]]
+        # Deterministic order-sensitive hash of (c1, c2, sig1, sig2)
+        sig = hash((c1, c2, rm1.topo_sig, rm2.topo_sig))
 
-    dst = cache.rmaps[u][new_slot]
-    if dst.topo_sig == sig && dst.nuniq > 0
-        return dst
-    end
-    # Check if the previous slot on u already has the exact same topology (fixed-topology move!)
-    prev = cache.rmaps[u][old_slot]
-    if prev.topo_sig == sig && prev.nuniq > 0
-        # Copy compact repeat map metadata from prev -> dst (cheaper than re-hashing, or zero-copy on repeated visits!)
-        nq = prev.nuniq
-        dst.nuniq = nq
-        dst.topo_sig = sig
-        dst.c1 = c1
-        dst.c2 = c2
-        copyto!(dst.pat_to_uniq, prev.pat_to_uniq)
-        @inbounds for q in 1:nq
-            dst.rep_c1[q] = prev.rep_c1[q]
-            dst.rep_c2[q] = prev.rep_c2[q]
+        cur_slot = cache.rmap_slot[u]
+        cur = cache.rmaps[u][cur_slot]
+        if cur.topo_sig == sig && cur.nuniq > 0
+            return cur
         end
+        # Topology changed: flip to the alternate rmap slot so rollback_cache! restores cur in O(1)!
+        new_rm_slot = 3 - cur_slot
+        cache.rmap_slot[u] = new_rm_slot
+        dst = cache.rmaps[u][new_rm_slot]
+        if dst.topo_sig == sig && dst.nuniq > 0
+            return dst
+        end
+        _build_binary_repeat_map!(cache, dst, rm1.pat_to_uniq, rm1.nuniq, rm2.pat_to_uniq, rm2.nuniq, c1, c2, sig)
         return dst
     end
-    _build_binary_repeat_map!(cache, dst, rm1.pat_to_uniq, rm1.nuniq, rm2.pat_to_uniq, rm2.nuniq, c1, c2, sig)
-    return dst
 end
 
 # ------------------------------------------------------------------------------
@@ -376,7 +412,7 @@ function _repeat_contract_dna4_tt!(
     P1::Array{Float64, 3}, st1::Vector{Int32},
     P2::Array{Float64, 3}, st2::Vector{Int32},
     rc1::Vector{Int32}, rc2::Vector{Int32},
-    q_lo::Int, q_hi::Int, nc::Int
+    q_lo::Int, q_hi::Int, nc::Int, track_scale::Bool
 )::Bool
     @inbounds for c in 1:nc
         for q in q_lo:q_hi
@@ -386,7 +422,11 @@ function _repeat_contract_dna4_tt!(
             out_p[2, q, c] = P1[2, s1, c] * P2[2, s2, c]
             out_p[3, q, c] = P1[3, s1, c] * P2[3, s2, c]
             out_p[4, q, c] = P1[4, s1, c] * P2[4, s2, c]
-            out_sc[q, c] = 0.0
+        end
+        if track_scale
+            @simd for q in q_lo:q_hi
+                out_sc[q, c] = 0.0
+            end
         end
     end
     return false
@@ -397,7 +437,7 @@ function _repeat_contract_dna4_ti!(
     P1::Array{Float64, 3}, st1::Vector{Int32},
     P2::Array{Float64, 3}, f2::Array{Float64, 3}, sc2::Matrix{Float64},
     rc1::Vector{Int32}, rc2::Vector{Int32},
-    q_lo::Int, q_hi::Int, nc::Int
+    q_lo::Int, q_hi::Int, nc::Int, track_scale::Bool
 )::Bool
     scaled_any = false
     @inbounds for c in 1:nc
@@ -405,19 +445,23 @@ function _repeat_contract_dna4_ti!(
         p21=P2[2,1,c]; p22=P2[2,2,c]; p23=P2[2,3,c]; p24=P2[2,4,c]
         p31=P2[3,1,c]; p32=P2[3,2,c]; p33=P2[3,3,c]; p34=P2[3,4,c]
         p41=P2[4,1,c]; p42=P2[4,2,c]; p43=P2[4,3,c]; p44=P2[4,4,c]
-        min_v = 1.0
+        min_v = Inf
         for q in q_lo:q_hi
             s1 = st1[rc1[q]]
             q2 = rc2[q]
             x1 = f2[1, q2, c]; x2 = f2[2, q2, c]; x3 = f2[3, q2, c]; x4 = f2[4, q2, c]
-            v1 = P1[1, s1, c] * (p11*x1 + p12*x2 + p13*x3 + p14*x4)
-            v2 = P1[2, s1, c] * (p21*x1 + p22*x2 + p23*x3 + p24*x4)
-            v3 = P1[3, s1, c] * (p31*x1 + p32*x2 + p33*x3 + p34*x4)
-            v4 = P1[4, s1, c] * (p41*x1 + p42*x2 + p43*x3 + p44*x4)
+            v1 = P1[1, s1, c] * muladd(p11, x1, muladd(p12, x2, muladd(p13, x3, p14 * x4)))
+            v2 = P1[2, s1, c] * muladd(p21, x1, muladd(p22, x2, muladd(p23, x3, p24 * x4)))
+            v3 = P1[3, s1, c] * muladd(p31, x1, muladd(p32, x2, muladd(p33, x3, p34 * x4)))
+            v4 = P1[4, s1, c] * muladd(p41, x1, muladd(p42, x2, muladd(p43, x3, p44 * x4)))
             out_p[1, q, c] = v1; out_p[2, q, c] = v2; out_p[3, q, c] = v3; out_p[4, q, c] = v4
-            out_sc[q, c] = sc2[q2, c]
             m = max(max(v1, v2), max(v3, v4))
-            min_v = ifelse(m < min_v, m, min_v)
+            min_v = ifelse(m > 0.0, min(min_v, m), min_v)
+        end
+        if track_scale
+            for q in q_lo:q_hi
+                out_sc[q, c] = sc2[rc2[q], c]
+            end
         end
         if min_v < _SCALE_THRESHOLD
             for q in q_lo:q_hi
@@ -427,8 +471,10 @@ function _repeat_contract_dna4_ti!(
                     invm = 1.0 / m
                     out_p[1, q, c] = v1 * invm; out_p[2, q, c] = v2 * invm
                     out_p[3, q, c] = v3 * invm; out_p[4, q, c] = v4 * invm
-                    out_sc[q, c] += log(m)
+                    out_sc[q, c] = (track_scale ? out_sc[q, c] : 0.0) + log(m)
                     scaled_any = true
+                elseif !track_scale
+                    out_sc[q, c] = 0.0
                 end
             end
         end
@@ -441,7 +487,7 @@ function _repeat_contract_dna4_ii!(
     P1::Array{Float64, 3}, f1::Array{Float64, 3}, sc1::Matrix{Float64},
     P2::Array{Float64, 3}, f2::Array{Float64, 3}, sc2::Matrix{Float64},
     rc1::Vector{Int32}, rc2::Vector{Int32},
-    q_lo::Int, q_hi::Int, nc::Int
+    q_lo::Int, q_hi::Int, nc::Int, track_scale::Bool
 )::Bool
     scaled_any = false
     @inbounds for c in 1:nc
@@ -453,20 +499,28 @@ function _repeat_contract_dna4_ii!(
         b21=P2[2,1,c]; b22=P2[2,2,c]; b23=P2[2,3,c]; b24=P2[2,4,c]
         b31=P2[3,1,c]; b32=P2[3,2,c]; b33=P2[3,3,c]; b34=P2[3,4,c]
         b41=P2[4,1,c]; b42=P2[4,2,c]; b43=P2[4,3,c]; b44=P2[4,4,c]
-        min_v = 1.0
+        min_v = Inf
         for q in q_lo:q_hi
             q1 = rc1[q]
             q2 = rc2[q]
             x1 = f1[1, q1, c]; x2 = f1[2, q1, c]; x3 = f1[3, q1, c]; x4 = f1[4, q1, c]
             y1 = f2[1, q2, c]; y2 = f2[2, q2, c]; y3 = f2[3, q2, c]; y4 = f2[4, q2, c]
-            v1 = (a11*x1 + a12*x2 + a13*x3 + a14*x4) * (b11*y1 + b12*y2 + b13*y3 + b14*y4)
-            v2 = (a21*x1 + a22*x2 + a23*x3 + a24*x4) * (b21*y1 + b22*y2 + b23*y3 + b24*y4)
-            v3 = (a31*x1 + a32*x2 + a33*x3 + a34*x4) * (b31*y1 + b32*y2 + b33*y3 + b34*y4)
-            v4 = (a41*x1 + a42*x2 + a43*x3 + a44*x4) * (b41*y1 + b42*y2 + b43*y3 + b44*y4)
+            v1 = muladd(a11, x1, muladd(a12, x2, muladd(a13, x3, a14 * x4))) *
+                 muladd(b11, y1, muladd(b12, y2, muladd(b13, y3, b14 * y4)))
+            v2 = muladd(a21, x1, muladd(a22, x2, muladd(a23, x3, a24 * x4))) *
+                 muladd(b21, y1, muladd(b22, y2, muladd(b23, y3, b24 * y4)))
+            v3 = muladd(a31, x1, muladd(a32, x2, muladd(a33, x3, a34 * x4))) *
+                 muladd(b31, y1, muladd(b32, y2, muladd(b33, y3, b34 * y4)))
+            v4 = muladd(a41, x1, muladd(a42, x2, muladd(a43, x3, a44 * x4))) *
+                 muladd(b41, y1, muladd(b42, y2, muladd(b43, y3, b44 * y4)))
             out_p[1, q, c] = v1; out_p[2, q, c] = v2; out_p[3, q, c] = v3; out_p[4, q, c] = v4
-            out_sc[q, c] = sc1[q1, c] + sc2[q2, c]
             m = max(max(v1, v2), max(v3, v4))
-            min_v = ifelse(m < min_v, m, min_v)
+            min_v = ifelse(m > 0.0, min(min_v, m), min_v)
+        end
+        if track_scale
+            for q in q_lo:q_hi
+                out_sc[q, c] = sc1[rc1[q], c] + sc2[rc2[q], c]
+            end
         end
         if min_v < _SCALE_THRESHOLD
             for q in q_lo:q_hi
@@ -476,8 +530,10 @@ function _repeat_contract_dna4_ii!(
                     invm = 1.0 / m
                     out_p[1, q, c] = v1 * invm; out_p[2, q, c] = v2 * invm
                     out_p[3, q, c] = v3 * invm; out_p[4, q, c] = v4 * invm
-                    out_sc[q, c] += log(m)
+                    out_sc[q, c] = (track_scale ? out_sc[q, c] : 0.0) + log(m)
                     scaled_any = true
+                elseif !track_scale
+                    out_sc[q, c] = 0.0
                 end
             end
         end
@@ -574,7 +630,9 @@ function _repeat_contract_multifurcating!(
     np = cache.npatterns
     nc = cache.ncats
     nt = cache.ntips
-    rm = cache.rmaps[u][slot]
+    rm_slot = 3 - cache.rmap_slot[u]
+    cache.rmap_slot[u] = rm_slot
+    rm = cache.rmaps[u][rm_slot]
     rm.nuniq = np
     rm.topo_sig = UInt64(0)
     @inbounds for p in 1:np
@@ -588,7 +646,7 @@ function _repeat_contract_multifurcating!(
 
     @inbounds for v in ch
         Pv = cache.P_bufs[v]
-        rm_v = cache.rmaps[v][cache.active_slot[v]]
+        rm_v = cache.rmaps[v][cache.rmap_slot[v]]
         p2u_v = rm_v.pat_to_uniq
         is_tv = v <= nt
         if is_tv && cache.tip_is_compact[v]
@@ -646,7 +704,7 @@ end
 
 function _contract_repeat_node_binary!(
     cache::SiteRepeatLikelihoodCache,
-    u::Int, slot::Int, c1::Int, c2::Int, rm::_NodeRepeatMap, use_threads::Bool
+    u::Int, slot::Int, c1::Int, c2::Int, rm::_NodeRepeatMap, use_threads::Bool, track_scale::Bool
 )::Bool
     ns = cache.nstates
     nc = cache.ncats
@@ -662,7 +720,6 @@ function _contract_repeat_node_binary!(
     if ns == 4 && (!is_t1 || cache.tip_is_compact[c1]) && (!is_t2 || cache.tip_is_compact[c2])
         P1 = cache.P_bufs[c1]
         P2 = cache.P_bufs[c2]
-        # Only spawn threads inside a single node when nq * nc is very large (>= 16,384) so barrier overhead never dominates!
         if use_threads && (nq * nc) >= 16_384 && Threads.nthreads() > 1
             nw = min(Threads.nthreads(), max(1, nq ÷ 256))
             if length(cache.worker_scaled) < nw
@@ -673,7 +730,7 @@ function _contract_repeat_node_binary!(
                 Threads.@threads :static for tid in 1:nw
                     q_lo = ((tid - 1) * nq) ÷ nw + 1
                     q_hi = (tid * nq) ÷ nw
-                    cache.worker_scaled[tid] = _repeat_contract_dna4_tt!(out_p, out_sc, P1, st1, P2, st2, rc1, rc2, q_lo, q_hi, nc)
+                    cache.worker_scaled[tid] = _repeat_contract_dna4_tt!(out_p, out_sc, P1, st1, P2, st2, rc1, rc2, q_lo, q_hi, nc, track_scale)
                 end
             elseif is_t1
                 st1 = cache.tip_uniq_state[c1]
@@ -681,7 +738,7 @@ function _contract_repeat_node_binary!(
                 Threads.@threads :static for tid in 1:nw
                     q_lo = ((tid - 1) * nq) ÷ nw + 1
                     q_hi = (tid * nq) ÷ nw
-                    cache.worker_scaled[tid] = _repeat_contract_dna4_ti!(out_p, out_sc, P1, st1, P2, f2, sc2, rc1, rc2, q_lo, q_hi, nc)
+                    cache.worker_scaled[tid] = _repeat_contract_dna4_ti!(out_p, out_sc, P1, st1, P2, f2, sc2, rc1, rc2, q_lo, q_hi, nc, track_scale)
                 end
             elseif is_t2
                 st2 = cache.tip_uniq_state[c2]
@@ -689,7 +746,7 @@ function _contract_repeat_node_binary!(
                 Threads.@threads :static for tid in 1:nw
                     q_lo = ((tid - 1) * nq) ÷ nw + 1
                     q_hi = (tid * nq) ÷ nw
-                    cache.worker_scaled[tid] = _repeat_contract_dna4_ti!(out_p, out_sc, P2, st2, P1, f1, sc1, rc2, rc1, q_lo, q_hi, nc)
+                    cache.worker_scaled[tid] = _repeat_contract_dna4_ti!(out_p, out_sc, P2, st2, P1, f1, sc1, rc2, rc1, q_lo, q_hi, nc, track_scale)
                 end
             else
                 f1 = cache.partials[c1][cache.active_slot[c1]]; sc1 = cache.cum_scales[c1][cache.active_slot[c1]]
@@ -697,7 +754,7 @@ function _contract_repeat_node_binary!(
                 Threads.@threads :static for tid in 1:nw
                     q_lo = ((tid - 1) * nq) ÷ nw + 1
                     q_hi = (tid * nq) ÷ nw
-                    cache.worker_scaled[tid] = _repeat_contract_dna4_ii!(out_p, out_sc, P1, f1, sc1, P2, f2, sc2, rc1, rc2, q_lo, q_hi, nc)
+                    cache.worker_scaled[tid] = _repeat_contract_dna4_ii!(out_p, out_sc, P1, f1, sc1, P2, f2, sc2, rc1, rc2, q_lo, q_hi, nc, track_scale)
                 end
             end
             sc = false
@@ -705,18 +762,204 @@ function _contract_repeat_node_binary!(
             return sc
         else
             if is_t1 && is_t2
-                return _repeat_contract_dna4_tt!(out_p, out_sc, P1, cache.tip_uniq_state[c1], P2, cache.tip_uniq_state[c2], rc1, rc2, 1, nq, nc)
+                return _repeat_contract_dna4_tt!(out_p, out_sc, P1, cache.tip_uniq_state[c1], P2, cache.tip_uniq_state[c2], rc1, rc2, 1, nq, nc, track_scale)
             elseif is_t1
-                return _repeat_contract_dna4_ti!(out_p, out_sc, P1, cache.tip_uniq_state[c1], P2, cache.partials[c2][cache.active_slot[c2]], cache.cum_scales[c2][cache.active_slot[c2]], rc1, rc2, 1, nq, nc)
+                return _repeat_contract_dna4_ti!(out_p, out_sc, P1, cache.tip_uniq_state[c1], P2, cache.partials[c2][cache.active_slot[c2]], cache.cum_scales[c2][cache.active_slot[c2]], rc1, rc2, 1, nq, nc, track_scale)
             elseif is_t2
-                return _repeat_contract_dna4_ti!(out_p, out_sc, P2, cache.tip_uniq_state[c2], P1, cache.partials[c1][cache.active_slot[c1]], cache.cum_scales[c1][cache.active_slot[c1]], rc2, rc1, 1, nq, nc)
+                return _repeat_contract_dna4_ti!(out_p, out_sc, P2, cache.tip_uniq_state[c2], P1, cache.partials[c1][cache.active_slot[c1]], cache.cum_scales[c1][cache.active_slot[c1]], rc2, rc1, 1, nq, nc, track_scale)
             else
-                return _repeat_contract_dna4_ii!(out_p, out_sc, P1, cache.partials[c1][cache.active_slot[c1]], cache.cum_scales[c1][cache.active_slot[c1]], P2, cache.partials[c2][cache.active_slot[c2]], cache.cum_scales[c2][cache.active_slot[c2]], rc1, rc2, 1, nq, nc)
+                return _repeat_contract_dna4_ii!(out_p, out_sc, P1, cache.partials[c1][cache.active_slot[c1]], cache.cum_scales[c1][cache.active_slot[c1]], P2, cache.partials[c2][cache.active_slot[c2]], cache.cum_scales[c2][cache.active_slot[c2]], rc1, rc2, 1, nq, nc, track_scale)
             end
         end
     else
         return _repeat_contract_general!(cache, out_p, out_sc, c1, c2, rc1, rc2, nq)
     end
+end
+
+"""Fast range-sliced root log-likelihood accumulation for SiteRepeatLikelihoodCache."""
+function _repeat_root_ll_range(
+    root_p::Array{Float64, 3},
+    root_sc::Matrix{Float64},
+    rw::Vector{Float64},
+    weights::Vector{Float64},
+    pi_single::Union{Nothing, Vector{Float64}},
+    models::Union{Nothing, Vector{AbstractSubstitutionModel}},
+    is_mix::Bool,
+    ns::Int, nc::Int,
+    any_sc::Bool,
+    q_lo::Int, q_hi::Int
+)::Float64
+    partial_ll = 0.0
+    if !any_sc
+        if ns == 4 && !is_mix
+            piv = pi_single::Vector{Float64}
+            pi1 = piv[1]; pi2 = piv[2]; pi3 = piv[3]; pi4 = piv[4]
+            if nc == 4
+                w1 = weights[1]; w2 = weights[2]; w3 = weights[3]; w4 = weights[4]
+                @inbounds for q in q_lo:q_hi
+                    s1 = muladd(pi1, root_p[1,q,1], muladd(pi2, root_p[2,q,1], muladd(pi3, root_p[3,q,1], pi4*root_p[4,q,1])))
+                    s2 = muladd(pi1, root_p[1,q,2], muladd(pi2, root_p[2,q,2], muladd(pi3, root_p[3,q,2], pi4*root_p[4,q,2])))
+                    s3 = muladd(pi1, root_p[1,q,3], muladd(pi2, root_p[2,q,3], muladd(pi3, root_p[3,q,3], pi4*root_p[4,q,3])))
+                    s4 = muladd(pi1, root_p[1,q,4], muladd(pi2, root_p[2,q,4], muladd(pi3, root_p[3,q,4], pi4*root_p[4,q,4])))
+                    tot = muladd(w1, s1, muladd(w2, s2, muladd(w3, s3, w4 * s4)))
+                    tot > 0.0 || return -Inf
+                    partial_ll += rw[q] * log(tot)
+                end
+            else
+                @inbounds for q in q_lo:q_hi
+                    site_l = 0.0
+                    for c in 1:nc
+                        sc = muladd(pi1, root_p[1,q,c], muladd(pi2, root_p[2,q,c], muladd(pi3, root_p[3,q,c], pi4*root_p[4,q,c])))
+                        site_l += weights[c] * sc
+                    end
+                    site_l > 0.0 || return -Inf
+                    partial_ll += rw[q] * log(site_l)
+                end
+            end
+        else
+            @inbounds for q in q_lo:q_hi
+                site_l = 0.0
+                for c in 1:nc
+                    pi_c = is_mix ? frequencies((models::Vector{AbstractSubstitutionModel})[c]) : (pi_single::Vector{Float64})
+                    s = 0.0
+                    @simd for i in 1:ns
+                        s += pi_c[i] * root_p[i, q, c]
+                    end
+                    site_l += weights[c] * s
+                end
+                site_l > 0.0 || return -Inf
+                partial_ll += rw[q] * log(site_l)
+            end
+        end
+        return partial_ll
+    end
+
+    # Scaled path: fast 1-log max_sc factoring for 4-state non-mixture (falls back to exact log-sum-exp if extreme)
+    if ns == 4 && !is_mix
+        piv = pi_single::Vector{Float64}
+        pi1 = piv[1]; pi2 = piv[2]; pi3 = piv[3]; pi4 = piv[4]
+        if nc == 4
+            w1 = weights[1]; w2 = weights[2]; w3 = weights[3]; w4 = weights[4]
+            @inbounds for q in q_lo:q_hi
+                s1 = muladd(pi1, root_p[1,q,1], muladd(pi2, root_p[2,q,1], muladd(pi3, root_p[3,q,1], pi4*root_p[4,q,1])))
+                s2 = muladd(pi1, root_p[1,q,2], muladd(pi2, root_p[2,q,2], muladd(pi3, root_p[3,q,2], pi4*root_p[4,q,2])))
+                s3 = muladd(pi1, root_p[1,q,3], muladd(pi2, root_p[2,q,3], muladd(pi3, root_p[3,q,3], pi4*root_p[4,q,3])))
+                s4 = muladd(pi1, root_p[1,q,4], muladd(pi2, root_p[2,q,4], muladd(pi3, root_p[3,q,4], pi4*root_p[4,q,4])))
+                sc1 = root_sc[q, 1]; sc2 = root_sc[q, 2]; sc3 = root_sc[q, 3]; sc4 = root_sc[q, 4]
+                if sc1 == sc2 && sc1 == sc3 && sc1 == sc4
+                    tot = muladd(w1, s1, muladd(w2, s2, muladd(w3, s3, w4 * s4)))
+                    tot > 0.0 || return -Inf
+                    partial_ll += rw[q] * (log(tot) + sc1)
+                else
+                    max_sc = -Inf
+                    s1 > 0.0 && sc1 > max_sc && (max_sc = sc1)
+                    s2 > 0.0 && sc2 > max_sc && (max_sc = sc2)
+                    s3 > 0.0 && sc3 > max_sc && (max_sc = sc3)
+                    s4 > 0.0 && sc4 > max_sc && (max_sc = sc4)
+                    isfinite(max_sc) || return -Inf
+                    tot = (s1 > 0.0 ? (sc1 == max_sc ? w1 * s1 : w1 * s1 * exp(sc1 - max_sc)) : 0.0) +
+                          (s2 > 0.0 ? (sc2 == max_sc ? w2 * s2 : w2 * s2 * exp(sc2 - max_sc)) : 0.0) +
+                          (s3 > 0.0 ? (sc3 == max_sc ? w3 * s3 : w3 * s3 * exp(sc3 - max_sc)) : 0.0) +
+                          (s4 > 0.0 ? (sc4 == max_sc ? w4 * s4 : w4 * s4 * exp(sc4 - max_sc)) : 0.0)
+                    if tot > 1e-250
+                        partial_ll += rw[q] * (log(tot) + max_sc)
+                    else
+                        lp1 = s1 > 0.0 ? (log(w1 * s1) + sc1) : -Inf
+                        lp2 = s2 > 0.0 ? (log(w2 * s2) + sc2) : -Inf
+                        lp3 = s3 > 0.0 ? (log(w3 * s3) + sc3) : -Inf
+                        lp4 = s4 > 0.0 ? (log(w4 * s4) + sc4) : -Inf
+                        mlp = max(max(lp1, lp2), max(lp3, lp4))
+                        isfinite(mlp) || return -Inf
+                        se = (s1 > 0.0 ? exp(lp1 - mlp) : 0.0) + (s2 > 0.0 ? exp(lp2 - mlp) : 0.0) +
+                             (s3 > 0.0 ? exp(lp3 - mlp) : 0.0) + (s4 > 0.0 ? exp(lp4 - mlp) : 0.0)
+                        partial_ll += rw[q] * (mlp + log(se))
+                    end
+                end
+            end
+        else
+            @inbounds for q in q_lo:q_hi
+                max_sc = -Inf
+                all_eq = true
+                sc0 = root_sc[q, 1]
+                for c in 1:nc
+                    sc_c = root_sc[q, c]
+                    all_eq &= (sc_c == sc0)
+                    s_c = muladd(pi1, root_p[1,q,c], muladd(pi2, root_p[2,q,c], muladd(pi3, root_p[3,q,c], pi4*root_p[4,q,c])))
+                    if s_c > 0.0 && sc_c > max_sc
+                        max_sc = sc_c
+                    end
+                end
+                isfinite(max_sc) || return -Inf
+                if all_eq
+                    tot = 0.0
+                    for c in 1:nc
+                        s_c = muladd(pi1, root_p[1,q,c], muladd(pi2, root_p[2,q,c], muladd(pi3, root_p[3,q,c], pi4*root_p[4,q,c])))
+                        tot += weights[c] * s_c
+                    end
+                    tot > 0.0 || return -Inf
+                    partial_ll += rw[q] * (log(tot) + sc0)
+                else
+                    tot = 0.0
+                    for c in 1:nc
+                        s_c = muladd(pi1, root_p[1,q,c], muladd(pi2, root_p[2,q,c], muladd(pi3, root_p[3,q,c], pi4*root_p[4,q,c])))
+                        if s_c > 0.0
+                            sc_c = root_sc[q, c]
+                            tot += (sc_c == max_sc ? weights[c] * s_c : weights[c] * s_c * exp(sc_c - max_sc))
+                        end
+                    end
+                    if tot > 1e-250
+                        partial_ll += rw[q] * (log(tot) + max_sc)
+                    else
+                        mlp = -Inf
+                        for c in 1:nc
+                            s_c = muladd(pi1, root_p[1,q,c], muladd(pi2, root_p[2,q,c], muladd(pi3, root_p[3,q,c], pi4*root_p[4,q,c])))
+                            if s_c > 0.0
+                                lp_c = log(weights[c] * s_c) + root_sc[q, c]
+                                lp_c > mlp && (mlp = lp_c)
+                            end
+                        end
+                        isfinite(mlp) || return -Inf
+                        se = 0.0
+                        for c in 1:nc
+                            s_c = muladd(pi1, root_p[1,q,c], muladd(pi2, root_p[2,q,c], muladd(pi3, root_p[3,q,c], pi4*root_p[4,q,c])))
+                            if s_c > 0.0
+                                se += exp(log(weights[c] * s_c) + root_sc[q, c] - mlp)
+                            end
+                        end
+                        partial_ll += rw[q] * (mlp + log(se))
+                    end
+                end
+            end
+        end
+        return partial_ll
+    end
+
+    @inbounds for q in q_lo:q_hi
+        max_lp = -Inf
+        for c in 1:nc
+            pi_c = is_mix ? frequencies((models::Vector{AbstractSubstitutionModel})[c]) : (pi_single::Vector{Float64})
+            s = 0.0
+            for i in 1:ns
+                s += pi_c[i] * root_p[i, q, c]
+            end
+            lp_c = s > 0.0 ? (log(weights[c]) + log(s) + root_sc[q, c]) : -Inf
+            if lp_c > max_lp; max_lp = lp_c; end
+        end
+        isfinite(max_lp) || return -Inf
+        sum_e = 0.0
+        for c in 1:nc
+            pi_c = is_mix ? frequencies((models::Vector{AbstractSubstitutionModel})[c]) : (pi_single::Vector{Float64})
+            s = 0.0
+            for i in 1:ns
+                s += pi_c[i] * root_p[i, q, c]
+            end
+            if s > 0.0
+                sum_e += exp((log(weights[c]) + log(s) + root_sc[q, c]) - max_lp)
+            end
+        end
+        partial_ll += rw[q] * (max_lp + log(sum_e))
+    end
+    return partial_ll
 end
 
 function tree_loglikelihood!(
@@ -754,113 +997,220 @@ function tree_loglikelihood!(
     last_P = cache.last_P_subs
     use_threads = cache.threaded && (Threads.nthreads() > 1)
     any_sc = cache.any_scaled
+    track_sc = cache.ever_scaled
+    n_dirty = length(dirty_nodes)
 
-    @inbounds for u in dirty_nodes
-        old_slot = cache.active_slot[u]
-        new_slot = 3 - old_slot
-        cache.active_slot[u] = new_slot
-        ch = tree.children[u]
-        for v in ch
-            sv = cache.subs_buf[v]
-            if sv < 0.0 || !isfinite(sv)
-                cache.last_loglik = -Inf
-                return -Inf
-            end
-            if model_changed || sv != last_P[v]
-                P_v = cache.P_bufs[v]
-                if is_mix
-                    _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
-                else
-                    _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+    if use_threads && ns == 4 && n_dirty >= 8
+        # Bottom-up level-parallel scheduling across independent dirty subtrees!
+        nt = cache.ntips
+        nlev = cache.node_level
+        lcnt = cache.level_counts
+        loff = cache.level_offsets
+        lnodes = cache.level_nodes
+        lrm = cache.level_rmaps
+        max_lev = 0
+        @inbounds for u in dirty_nodes
+            nlev[u] = 0
+        end
+        @inbounds for u in dirty_nodes
+            lev = 1
+            for c in tree.children[u]
+                if c > nt
+                    lc = nlev[c]
+                    if lc > 0 && lc + 1 > lev
+                        lev = lc + 1
+                    end
                 end
-                last_P[v] = sv
+            end
+            nlev[u] = lev
+            if lev > max_lev; max_lev = lev; end
+        end
+        @inbounds for L in 1:max_lev
+            lcnt[L] = 0
+        end
+        @inbounds for u in dirty_nodes
+            lcnt[nlev[u]] += 1
+        end
+        @inbounds begin
+            loff[1] = 1
+            for L in 1:max_lev
+                loff[L + 1] = loff[L] + lcnt[L]
+                lcnt[L] = loff[L]
+            end
+            for u in dirty_nodes
+                L = nlev[u]
+                pos = lcnt[L]
+                lnodes[pos] = u
+                lcnt[L] = pos + 1
             end
         end
 
-        if length(ch) == 2
-            c1, c2 = ch[1], ch[2]
-            rm = _ensure_binary_repeat_map!(cache, u, old_slot, new_slot, c1, c2)
-            sc_u = _contract_repeat_node_binary!(cache, u, new_slot, c1, c2, rm, use_threads)
-            any_sc |= sc_u
-        else
-            sc_u = _repeat_contract_multifurcating!(cache, u, new_slot, ch)
-            any_sc |= sc_u
+        @inbounds for L in 1:max_lev
+            p_lo = loff[L]
+            p_hi = loff[L + 1] - 1
+            k_lev = p_hi - p_lo + 1
+            all_bin_compact = true
+            tot_nq_lev = 0
+            # Serial fast pass: flip active slots, update P_bufs, and resolve repeat maps (O(1) on fixed topology!)
+            for idx in p_lo:p_hi
+                u = lnodes[idx]
+                new_slot = 3 - cache.active_slot[u]
+                cache.active_slot[u] = new_slot
+                ch = tree.children[u]
+                for v in ch
+                    sv = cache.subs_buf[v]
+                    if sv < 0.0 || !isfinite(sv)
+                        cache.last_loglik = -Inf
+                        return -Inf
+                    end
+                    if model_changed || sv != last_P[v]
+                        P_v = cache.P_bufs[v]
+                        if is_mix
+                            _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
+                        else
+                            _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+                        end
+                        last_P[v] = sv
+                    end
+                end
+                if length(ch) == 2
+                    c1, c2 = ch[1], ch[2]
+                    rm = _ensure_binary_repeat_map!(cache, u, c1, c2)
+                    lrm[idx] = rm
+                    tot_nq_lev += rm.nuniq
+                    if (c1 <= nt && !cache.tip_is_compact[c1]) || (c2 <= nt && !cache.tip_is_compact[c2])
+                        all_bin_compact = false
+                    end
+                else
+                    all_bin_compact = false
+                end
+            end
+
+            if all_bin_compact && k_lev >= 4 && (tot_nq_lev * nc) >= 64_000
+                nw = min(Threads.nthreads(), k_lev)
+                if length(cache.worker_scaled) < nw
+                    resize!(cache.worker_scaled, nw)
+                end
+                Threads.@threads :static for tid in 1:nw
+                    w_sc = false
+                    for idx in (p_lo + tid - 1):nw:p_hi
+                        u = lnodes[idx]
+                        ch = tree.children[u]
+                        w_sc |= _contract_repeat_node_binary!(cache, u, cache.active_slot[u], ch[1], ch[2], lrm[idx], false, track_sc)
+                    end
+                    cache.worker_scaled[tid] = w_sc
+                end
+                for tid in 1:nw
+                    if cache.worker_scaled[tid]
+                        any_sc = true
+                        track_sc = true
+                    end
+                end
+            else
+                for idx in p_lo:p_hi
+                    u = lnodes[idx]
+                    ch = tree.children[u]
+                    if length(ch) == 2
+                        sc_u = _contract_repeat_node_binary!(cache, u, cache.active_slot[u], ch[1], ch[2], lrm[idx], use_threads, track_sc)
+                    else
+                        sc_u = _repeat_contract_multifurcating!(cache, u, cache.active_slot[u], ch)
+                    end
+                    if sc_u
+                        any_sc = true
+                        track_sc = true
+                    end
+                end
+            end
+        end
+        # Reset nlev entries for dirty nodes so next call starts clean
+        @inbounds for u in dirty_nodes
+            nlev[u] = 0
+        end
+    else
+        @inbounds for u in dirty_nodes
+            new_slot = 3 - cache.active_slot[u]
+            cache.active_slot[u] = new_slot
+            ch = tree.children[u]
+            for v in ch
+                sv = cache.subs_buf[v]
+                if sv < 0.0 || !isfinite(sv)
+                    cache.last_loglik = -Inf
+                    return -Inf
+                end
+                if model_changed || sv != last_P[v]
+                    P_v = cache.P_bufs[v]
+                    if is_mix
+                        _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
+                    else
+                        _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+                    end
+                    last_P[v] = sv
+                end
+            end
+
+            if length(ch) == 2
+                c1, c2 = ch[1], ch[2]
+                rm = _ensure_binary_repeat_map!(cache, u, c1, c2)
+                sc_u = _contract_repeat_node_binary!(cache, u, new_slot, c1, c2, rm, use_threads, track_sc)
+            else
+                sc_u = _repeat_contract_multifurcating!(cache, u, new_slot, ch)
+            end
+            if sc_u
+                any_sc = true
+                track_sc = true
+            end
         end
     end
     cache.any_scaled = any_sc
+    if track_sc
+        cache.ever_scaled = true
+    end
 
     # Root contraction over ONLY the nq_r unique root site repeats!
+    # Cache root_uniq_weights across fixed-topology moves via root topology signature!
     r = root_node(tree)
     r_slot = cache.active_slot[r]
-    rm_r = cache.rmaps[r][r_slot]
+    rm_r = cache.rmaps[r][cache.rmap_slot[r]]
     nq_r = rm_r.nuniq
     rw = cache.root_uniq_weights
-    @inbounds for q in 1:nq_r
-        rw[q] = 0.0
-    end
-    p2u_r = rm_r.pat_to_uniq
-    pat_w = cache.weights
-    @inbounds for p in 1:np
-        rw[p2u_r[p]] += pat_w[p]
+    if r != cache.root_weights_node || rm_r.topo_sig == UInt64(0) || rm_r.topo_sig != cache.root_weights_sig
+        @inbounds for q in 1:nq_r
+            rw[q] = 0.0
+        end
+        p2u_r = rm_r.pat_to_uniq
+        pat_w = cache.weights
+        @inbounds for p in 1:np
+            rw[p2u_r[p]] += pat_w[p]
+        end
+        cache.root_weights_node = r
+        cache.root_weights_sig = rm_r.topo_sig
     end
 
     root_p = cache.partials[r][r_slot]
     root_sc = cache.cum_scales[r][r_slot]
     pi_single = is_mix ? nothing : frequencies(sub_model)
-    total_ll = 0.0
 
-    if !any_sc
-        if ns == 4 && !is_mix
-            pi1 = (pi_single::Vector{Float64})[1]; pi2 = pi_single[2]; pi3 = pi_single[3]; pi4 = pi_single[4]
-            @inbounds for q in 1:nq_r
-                site_l = 0.0
-                for c in 1:nc
-                    site_l += weights[c] * (pi1*root_p[1,q,c] + pi2*root_p[2,q,c] + pi3*root_p[3,q,c] + pi4*root_p[4,q,c])
-                end
-                site_l > 0.0 || (cache.last_loglik = -Inf; return -Inf)
-                total_ll += rw[q] * log(site_l)
-            end
-        else
-            @inbounds for q in 1:nq_r
-                site_l = 0.0
-                for c in 1:nc
-                    pi_c = is_mix ? frequencies((models::Vector{AbstractSubstitutionModel})[c]) : (pi_single::Vector{Float64})
-                    s = 0.0
-                    for i in 1:ns
-                        s += pi_c[i] * root_p[i, q, c]
-                    end
-                    site_l += weights[c] * s
-                end
-                site_l > 0.0 || (cache.last_loglik = -Inf; return -Inf)
-                total_ll += rw[q] * log(site_l)
-            end
+    total_ll = if use_threads && (nq_r * nc) >= 16_384
+        nw = min(Threads.nthreads(), max(1, nq_r ÷ 256))
+        if length(cache.local_ll) < nw
+            resize!(cache.local_ll, nw)
         end
+        Threads.@threads :static for tid in 1:nw
+            q_lo = ((tid - 1) * nq_r) ÷ nw + 1
+            q_hi = (tid * nq_r) ÷ nw
+            cache.local_ll[tid] = _repeat_root_ll_range(
+                root_p, root_sc, rw, weights, pi_single, models, is_mix, ns, nc, any_sc, q_lo, q_hi
+            )
+        end
+        s_ll = 0.0
+        @inbounds for tid in 1:nw
+            s_ll += cache.local_ll[tid]
+        end
+        s_ll
     else
-        @inbounds for q in 1:nq_r
-            max_lp = -Inf
-            for c in 1:nc
-                pi_c = is_mix ? frequencies((models::Vector{AbstractSubstitutionModel})[c]) : (pi_single::Vector{Float64})
-                s = 0.0
-                for i in 1:ns
-                    s += pi_c[i] * root_p[i, q, c]
-                end
-                lp_c = s > 0.0 ? (log(weights[c]) + log(s) + root_sc[q, c]) : -Inf
-                if lp_c > max_lp; max_lp = lp_c; end
-            end
-            isfinite(max_lp) || (cache.last_loglik = -Inf; return -Inf)
-            sum_e = 0.0
-            for c in 1:nc
-                pi_c = is_mix ? frequencies((models::Vector{AbstractSubstitutionModel})[c]) : (pi_single::Vector{Float64})
-                s = 0.0
-                for i in 1:ns
-                    s += pi_c[i] * root_p[i, q, c]
-                end
-                if s > 0.0
-                    sum_e += exp((log(weights[c]) + log(s) + root_sc[q, c]) - max_lp)
-                end
-            end
-            total_ll += rw[q] * (max_lp + log(sum_e))
-        end
+        _repeat_root_ll_range(
+            root_p, root_sc, rw, weights, pi_single, models, is_mix, ns, nc, any_sc, 1, nq_r
+        )
     end
 
     if !isfinite(total_ll)
@@ -877,7 +1227,7 @@ function repeat_compression_stats(cache::SiteRepeatLikelihoodCache)
     tot_u = 0
     n_int = cache.ntotal - cache.ntips
     for u in (cache.ntips + 1):cache.ntotal
-        tot_u += cache.rmaps[u][cache.active_slot[u]].nuniq
+        tot_u += cache.rmaps[u][cache.rmap_slot[u]].nuniq
     end
     dense = n_int * cache.npatterns
     return (unique_entries = tot_u, dense_entries = dense, ratio = dense / max(tot_u, 1))
