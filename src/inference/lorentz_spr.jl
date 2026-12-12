@@ -14,14 +14,36 @@
 
 abstract type AbstractFitchAttachCache end
 
-"""64-pattern-parallel DNA bit-plane Fitch parsimony cache for O(N * ceil(np/64)) two-pass edge scoring."""
-struct BitPlaneFitchCache <: AbstractFitchAttachCache
+"""64-pattern-parallel DNA bit-plane Fitch parsimony cache with incremental unpruned caching,
+pruned sparse-overlay updates, precomputed edge masks, and unit-weight popcount scoring."""
+mutable struct BitPlaneFitchCache <: AbstractFitchAttachCache
     nchunks::Int
     np::Int
     last_mask::UInt64
     weights::Vector{Float64}
+    unit_mask::Vector{UInt64}
+    nonunit_mask::Vector{UInt64}
+    # Persistent unpruned tree bit-planes: down (d), up (u), combined edge (m = combine(d, u))
     dA::Matrix{UInt64}; dC::Matrix{UInt64}; dG::Matrix{UInt64}; dT::Matrix{UInt64}
     uA::Matrix{UInt64}; uC::Matrix{UInt64}; uG::Matrix{UInt64}; uT::Matrix{UInt64}
+    mA::Matrix{UInt64}; mC::Matrix{UInt64}; mG::Matrix{UInt64}; mT::Matrix{UInt64}
+    # Pruned-tree sparse overlay bit-planes (indexed via epoch stamps!)
+    pdA::Matrix{UInt64}; pdC::Matrix{UInt64}; pdG::Matrix{UInt64}; pdT::Matrix{UInt64}
+    puA::Matrix{UInt64}; puC::Matrix{UInt64}; puG::Matrix{UInt64}; puT::Matrix{UInt64}
+    pmA::Matrix{UInt64}; pmC::Matrix{UInt64}; pmG::Matrix{UInt64}; pmT::Matrix{UInt64}
+    # Topology-change tracking for unpruned incremental sync
+    last_c1::Vector{Int}
+    last_c2::Vector{Int}
+    last_root::Int
+    node_dirty::Vector{Bool}
+    u_dirty::Vector{Bool}
+    # Epoch stamps for pruned overlay
+    pd_stamp::Vector{Int32}
+    pu_stamp::Vector{Int32}
+    pm_stamp::Vector{Int32}
+    on_path_stamp::Vector{Int32}
+    cur_stamp::Int32
+    use_overlay::Bool
     stack::Vector{Int}
     vis::Vector{Bool}
 end
@@ -233,10 +255,32 @@ function build_bitplane_fitch_cache(aln::SiteAlignment{DNAAlphabet}, tr::TimeTre
     nchunks = cld(np, 64)
     rem = np % 64
     last_mask = rem == 0 ? typemax(UInt64) : ((UInt64(1) << rem) - UInt64(1))
+    w = Float64.(aln.patterns.weights)
+    unit_mask = zeros(UInt64, nchunks)
+    nonunit_mask = zeros(UInt64, nchunks)
+    @inbounds for p in 1:np
+        c = ((p - 1) >>> 6) + 1
+        bit = UInt64(1) << ((p - 1) & 63)
+        if w[p] == 1.0
+            unit_mask[c] |= bit
+        else
+            nonunit_mask[c] |= bit
+        end
+    end
+
     dA = zeros(UInt64, nchunks, ntot); dC = zeros(UInt64, nchunks, ntot)
     dG = zeros(UInt64, nchunks, ntot); dT = zeros(UInt64, nchunks, ntot)
     uA = zeros(UInt64, nchunks, ntot); uC = zeros(UInt64, nchunks, ntot)
     uG = zeros(UInt64, nchunks, ntot); uT = zeros(UInt64, nchunks, ntot)
+    mA = zeros(UInt64, nchunks, ntot); mC = zeros(UInt64, nchunks, ntot)
+    mG = zeros(UInt64, nchunks, ntot); mT = zeros(UInt64, nchunks, ntot)
+
+    pdA = zeros(UInt64, nchunks, ntot); pdC = zeros(UInt64, nchunks, ntot)
+    pdG = zeros(UInt64, nchunks, ntot); pdT = zeros(UInt64, nchunks, ntot)
+    puA = zeros(UInt64, nchunks, ntot); puC = zeros(UInt64, nchunks, ntot)
+    puG = zeros(UInt64, nchunks, ntot); puT = zeros(UInt64, nchunks, ntot)
+    pmA = zeros(UInt64, nchunks, ntot); pmC = zeros(UInt64, nchunks, ntot)
+    pmG = zeros(UInt64, nchunks, ntot); pmT = zeros(UInt64, nchunks, ntot)
 
     name_to_row = Dict{String, Int}(nm => i for (i, nm) in enumerate(aln.taxa))
     for u in 1:nt
@@ -255,7 +299,400 @@ function build_bitplane_fitch_cache(aln::SiteAlignment{DNAAlphabet}, tr::TimeTre
             t  && (dT[c, u] |= bit)
         end
     end
-    return BitPlaneFitchCache(nchunks, np, last_mask, copy(aln.patterns.weights), dA, dC, dG, dT, uA, uC, uG, uT, Int[], falses(ntot))
+    return BitPlaneFitchCache(
+        nchunks, np, last_mask, w, unit_mask, nonunit_mask,
+        dA, dC, dG, dT, uA, uC, uG, uT, mA, mC, mG, mT,
+        pdA, pdC, pdG, pdT, puA, puC, puG, puT, pmA, pmC, pmG, pmT,
+        zeros(Int, ntot), zeros(Int, ntot), 0, falses(ntot), falses(ntot),
+        zeros(Int32, ntot), zeros(Int32, ntot), zeros(Int32, ntot), zeros(Int32, ntot),
+        Int32(0), false, Int[], falses(ntot)
+    )
+end
+
+@inline function _fitch_next_stamp!(fc::BitPlaneFitchCache)::Int32
+    st = fc.cur_stamp + Int32(1)
+    if st <= Int32(0)
+        fill!(fc.pd_stamp, Int32(0))
+        fill!(fc.pu_stamp, Int32(0))
+        fill!(fc.pm_stamp, Int32(0))
+        fill!(fc.on_path_stamp, Int32(0))
+        st = Int32(1)
+    end
+    fc.cur_stamp = st
+    return st
+end
+
+"""Incrementally synchronize unpruned `(d, u, m)` bit-planes for `tr`, doing ZERO bit-plane work on unchanged subtrees."""
+function _fitch_sync_unpruned!(fc::BitPlaneFitchCache, tr::TimeTree)
+    nt = ntips(tr); nc = fc.nchunks
+    r = root_node(tr)
+    dA = fc.dA; dC = fc.dC; dG = fc.dG; dT = fc.dT
+    uA = fc.uA; uC = fc.uC; uG = fc.uG; uT = fc.uT
+    mA = fc.mA; mC = fc.mC; mG = fc.mG; mT = fc.mT
+    lc1 = fc.last_c1; lc2 = fc.last_c2
+    ndirty = fc.node_dirty; udirty = fc.u_dirty
+    st = fc.stack; vis = fc.vis
+
+    # 1. Incremental postorder down-pass
+    any_topo_dirty = (r != fc.last_root)
+    empty!(st); push!(st, r); vis[r] = false
+    @inbounds while !isempty(st)
+        v = st[end]
+        if vis[v]
+            pop!(st)
+            if v <= nt
+                ndirty[v] = false
+            else
+                ch = tr.children[v]
+                c1 = ch[1]; c2 = ch[2]
+                if c1 != lc1[v] || c2 != lc2[v] || ndirty[c1] || ndirty[c2]
+                    ndirty[v] = true
+                    any_topo_dirty = true
+                    for c in 1:nc
+                        oA, oC, oG, oT = _fitch_combine_64(dA[c, c1], dC[c, c1], dG[c, c1], dT[c, c1],
+                                                           dA[c, c2], dC[c, c2], dG[c, c2], dT[c, c2])
+                        dA[c, v] = oA; dC[c, v] = oC; dG[c, v] = oG; dT[c, v] = oT
+                    end
+                    lc1[v] = c1; lc2[v] = c2
+                else
+                    ndirty[v] = false
+                end
+            end
+        else
+            vis[v] = true
+            if v > nt
+                ch = tr.children[v]
+                c1 = ch[1]; c2 = ch[2]
+                push!(st, c1); vis[c1] = false
+                push!(st, c2); vis[c2] = false
+            end
+        end
+    end
+
+    !any_topo_dirty && return nothing
+
+    # 2. Incremental preorder up-pass + precomputed combined edge bit-planes `m = combine(d, u)`
+    full_reset = (r != fc.last_root)
+    fc.last_root = r
+    r <= nt && return nothing
+
+    empty!(st)
+    ch_r = tr.children[r]
+    rc1 = ch_r[1]; rc2 = ch_r[2]
+    if full_reset || ndirty[r] || ndirty[rc2]
+        chg1 = false
+        @inbounds for c in 1:nc
+            nA = dA[c, rc2]; nC = dC[c, rc2]; nG = dG[c, rc2]; nT = dT[c, rc2]
+            if full_reset || nA != uA[c, rc1] || nC != uC[c, rc1] || nG != uG[c, rc1] || nT != uT[c, rc1]
+                uA[c, rc1] = nA; uC[c, rc1] = nC; uG[c, rc1] = nG; uT[c, rc1] = nT
+                chg1 = true
+            end
+        end
+        udirty[rc1] = chg1
+    else
+        udirty[rc1] = false
+    end
+    if full_reset || ndirty[r] || ndirty[rc1]
+        chg2 = false
+        @inbounds for c in 1:nc
+            nA = dA[c, rc1]; nC = dC[c, rc1]; nG = dG[c, rc1]; nT = dT[c, rc1]
+            if full_reset || nA != uA[c, rc2] || nC != uC[c, rc2] || nG != uG[c, rc2] || nT != uT[c, rc2]
+                uA[c, rc2] = nA; uC[c, rc2] = nC; uG[c, rc2] = nG; uT[c, rc2] = nT
+                chg2 = true
+            end
+        end
+        udirty[rc2] = chg2
+    else
+        udirty[rc2] = false
+    end
+
+    if full_reset || udirty[rc1] || ndirty[rc1]
+        @inbounds for c in 1:nc
+            oA, oC, oG, oT = _fitch_combine_64(dA[c, rc1], dC[c, rc1], dG[c, rc1], dT[c, rc1],
+                                               uA[c, rc1], uC[c, rc1], uG[c, rc1], uT[c, rc1])
+            mA[c, rc1] = oA; mC[c, rc1] = oC; mG[c, rc1] = oG; mT[c, rc1] = oT
+        end
+        rc1 > nt && push!(st, rc1)
+    end
+    if full_reset || udirty[rc2] || ndirty[rc2]
+        @inbounds for c in 1:nc
+            oA, oC, oG, oT = _fitch_combine_64(dA[c, rc2], dC[c, rc2], dG[c, rc2], dT[c, rc2],
+                                               uA[c, rc2], uC[c, rc2], uG[c, rc2], uT[c, rc2])
+            mA[c, rc2] = oA; mC[c, rc2] = oC; mG[c, rc2] = oG; mT[c, rc2] = oT
+        end
+        rc2 > nt && push!(st, rc2)
+    end
+
+    @inbounds while !isempty(st)
+        v = pop!(st)
+        ch = tr.children[v]
+        c1 = ch[1]; c2 = ch[2]
+        uv = udirty[v] || full_reset
+        dv = ndirty[v] || full_reset
+
+        if uv || dv || ndirty[c2]
+            chg1 = false
+            for c in 1:nc
+                oA, oC, oG, oT = _fitch_combine_64(uA[c, v], uC[c, v], uG[c, v], uT[c, v],
+                                                   dA[c, c2], dC[c, c2], dG[c, c2], dT[c, c2])
+                if full_reset || oA != uA[c, c1] || oC != uC[c, c1] || oG != uG[c, c1] || oT != uT[c, c1]
+                    uA[c, c1] = oA; uC[c, c1] = oC; uG[c, c1] = oG; uT[c, c1] = oT
+                    chg1 = true
+                end
+            end
+            udirty[c1] = chg1
+        else
+            udirty[c1] = false
+        end
+        if full_reset || udirty[c1] || ndirty[c1]
+            for c in 1:nc
+                oA, oC, oG, oT = _fitch_combine_64(dA[c, c1], dC[c, c1], dG[c, c1], dT[c, c1],
+                                                   uA[c, c1], uC[c, c1], uG[c, c1], uT[c, c1])
+                mA[c, c1] = oA; mC[c, c1] = oC; mG[c, c1] = oG; mT[c, c1] = oT
+            end
+            c1 > nt && push!(st, c1)
+        end
+
+        if uv || dv || ndirty[c1]
+            chg2 = false
+            for c in 1:nc
+                oA, oC, oG, oT = _fitch_combine_64(uA[c, v], uC[c, v], uG[c, v], uT[c, v],
+                                                   dA[c, c1], dC[c, c1], dG[c, c1], dT[c, c1])
+                if full_reset || oA != uA[c, c2] || oC != uC[c, c2] || oG != uG[c, c2] || oT != uT[c, c2]
+                    uA[c, c2] = oA; uC[c, c2] = oC; uG[c, c2] = oG; uT[c, c2] = oT
+                    chg2 = true
+                end
+            end
+            udirty[c2] = chg2
+        else
+            udirty[c2] = false
+        end
+        if full_reset || udirty[c2] || ndirty[c2]
+            for c in 1:nc
+                oA, oC, oG, oT = _fitch_combine_64(dA[c, c2], dC[c, c2], dG[c, c2], dT[c, c2],
+                                                   uA[c, c2], uC[c, c2], uG[c, c2], uT[c, c2])
+                mA[c, c2] = oA; mC[c, c2] = oC; mG[c, c2] = oG; mT[c, c2] = oT
+            end
+            c2 > nt && push!(st, c2)
+        end
+    end
+    return nothing
+end
+
+"""Prepare exact pruned-tree `T \\ u` Fitch overlay for `(u, p, s, r_pruned)` touching ONLY changed nodes!"""
+function _fitch_prepare_pruned!(fc::BitPlaneFitchCache, tr::TimeTree, u::Int, p::Int, s::Int, r_pruned::Int)
+    _fitch_sync_unpruned!(fc, tr)
+    nt = ntips(tr); nc = fc.nchunks
+    dA = fc.dA; dC = fc.dC; dG = fc.dG; dT = fc.dT
+    uA = fc.uA; uC = fc.uC; uG = fc.uG; uT = fc.uT
+    pdA = fc.pdA; pdC = fc.pdC; pdG = fc.pdG; pdT = fc.pdT
+    puA = fc.puA; puC = fc.puC; puG = fc.puG; puT = fc.puT
+    pmA = fc.pmA; pmC = fc.pmC; pmG = fc.pmG; pmT = fc.pmT
+    pd_st = fc.pd_stamp; pu_st = fc.pu_stamp; pm_st = fc.pm_stamp; op_st = fc.on_path_stamp
+    st = _fitch_next_stamp!(fc)
+    fc.use_overlay = true
+    stk = fc.stack
+    empty!(stk)
+
+    if p == root_node(tr)
+        r_pruned <= nt && return nothing
+        ch_s = tr.children[r_pruned]
+        sc1 = ch_s[1]; sc2 = ch_s[2]
+        @inbounds begin
+            chg1 = false
+            for c in 1:nc
+                nA = dA[c, sc2]; nC = dC[c, sc2]; nG = dG[c, sc2]; nT = dT[c, sc2]
+                puA[c, sc1] = nA; puC[c, sc1] = nC; puG[c, sc1] = nG; puT[c, sc1] = nT
+                if nA != uA[c, sc1] || nC != uC[c, sc1] || nG != uG[c, sc1] || nT != uT[c, sc1]
+                    chg1 = true
+                end
+            end
+            if chg1
+                pu_st[sc1] = st; pm_st[sc1] = st
+                for c in 1:nc
+                    oA, oC, oG, oT = _fitch_combine_64(dA[c, sc1], dC[c, sc1], dG[c, sc1], dT[c, sc1],
+                                                       puA[c, sc1], puC[c, sc1], puG[c, sc1], puT[c, sc1])
+                    pmA[c, sc1] = oA; pmC[c, sc1] = oC; pmG[c, sc1] = oG; pmT[c, sc1] = oT
+                end
+                sc1 > nt && push!(stk, sc1)
+            end
+            chg2 = false
+            for c in 1:nc
+                nA = dA[c, sc1]; nC = dC[c, sc1]; nG = dG[c, sc1]; nT = dT[c, sc1]
+                puA[c, sc2] = nA; puC[c, sc2] = nC; puG[c, sc2] = nG; puT[c, sc2] = nT
+                if nA != uA[c, sc2] || nC != uC[c, sc2] || nG != uG[c, sc2] || nT != uT[c, sc2]
+                    chg2 = true
+                end
+            end
+            if chg2
+                pu_st[sc2] = st; pm_st[sc2] = st
+                for c in 1:nc
+                    oA, oC, oG, oT = _fitch_combine_64(dA[c, sc2], dC[c, sc2], dG[c, sc2], dT[c, sc2],
+                                                       puA[c, sc2], puC[c, sc2], puG[c, sc2], puT[c, sc2])
+                    pmA[c, sc2] = oA; pmC[c, sc2] = oC; pmG[c, sc2] = oG; pmT[c, sc2] = oT
+                end
+                sc2 > nt && push!(stk, sc2)
+            end
+        end
+    else
+        gp = tr.parent[p]
+        prev_orig = p
+        prev_eff = s
+        prev_is_pd = false
+        top_changed = 0
+        a = gp
+        @inbounds while a != 0
+            op_st[a] = st
+            ch = tr.children[a]
+            c1 = ch[1]; c2 = ch[2]
+            if c1 == prev_orig
+                a1 = prev_eff; pd1 = prev_is_pd
+                a2 = c2;       pd2 = false
+            else
+                a1 = c1;       pd1 = false
+                a2 = prev_eff; pd2 = prev_is_pd
+            end
+            src1A = pd1 ? pdA : dA; src1C = pd1 ? pdC : dC; src1G = pd1 ? pdG : dG; src1T = pd1 ? pdT : dT
+            src2A = pd2 ? pdA : dA; src2C = pd2 ? pdC : dC; src2G = pd2 ? pdG : dG; src2T = pd2 ? pdT : dT
+            diff_a = false
+            for c in 1:nc
+                oA, oC, oG, oT = _fitch_combine_64(src1A[c, a1], src1C[c, a1], src1G[c, a1], src1T[c, a1],
+                                                   src2A[c, a2], src2C[c, a2], src2G[c, a2], src2T[c, a2])
+                pdA[c, a] = oA; pdC[c, a] = oC; pdG[c, a] = oG; pdT[c, a] = oT
+                if oA != dA[c, a] || oC != dC[c, a] || oG != dG[c, a] || oT != dT[c, a]
+                    diff_a = true
+                end
+            end
+            if diff_a
+                pd_st[a] = st
+                top_changed = a
+                prev_orig = a
+                prev_eff = a
+                prev_is_pd = true
+                a = tr.parent[a]
+            else
+                break
+            end
+        end
+
+        seed = if top_changed == 0
+            gp
+        else
+            pt = tr.parent[top_changed]
+            pt == 0 ? top_changed : pt
+        end
+        if seed == r_pruned
+            ch_r = tr.children[r_pruned]
+            rc1 = ch_r[1] == p ? s : ch_r[1]
+            rc2 = ch_r[2] == p ? s : ch_r[2]
+            @inbounds begin
+                d2_pd = (pd_st[rc2] == st)
+                s2A = d2_pd ? pdA : dA; s2C = d2_pd ? pdC : dC; s2G = d2_pd ? pdG : dG; s2T = d2_pd ? pdT : dT
+                chg1 = false
+                for c in 1:nc
+                    nA = s2A[c, rc2]; nC = s2C[c, rc2]; nG = s2G[c, rc2]; nT = s2T[c, rc2]
+                    puA[c, rc1] = nA; puC[c, rc1] = nC; puG[c, rc1] = nG; puT[c, rc1] = nT
+                    if nA != uA[c, rc1] || nC != uC[c, rc1] || nG != uG[c, rc1] || nT != uT[c, rc1]
+                        chg1 = true
+                    end
+                end
+                d1_pd = (pd_st[rc1] == st)
+                s1A = d1_pd ? pdA : dA; s1C = d1_pd ? pdC : dC; s1G = d1_pd ? pdG : dG; s1T = d1_pd ? pdT : dT
+                if chg1 || d1_pd
+                    chg1 && (pu_st[rc1] = st)
+                    pm_st[rc1] = st
+                    for c in 1:nc
+                        oA, oC, oG, oT = _fitch_combine_64(s1A[c, rc1], s1C[c, rc1], s1G[c, rc1], s1T[c, rc1],
+                                                           puA[c, rc1], puC[c, rc1], puG[c, rc1], puT[c, rc1])
+                        pmA[c, rc1] = oA; pmC[c, rc1] = oC; pmG[c, rc1] = oG; pmT[c, rc1] = oT
+                    end
+                end
+                (rc1 > nt && (chg1 || op_st[rc1] == st)) && push!(stk, rc1)
+
+                chg2 = false
+                for c in 1:nc
+                    nA = s1A[c, rc1]; nC = s1C[c, rc1]; nG = s1G[c, rc1]; nT = s1T[c, rc1]
+                    puA[c, rc2] = nA; puC[c, rc2] = nC; puG[c, rc2] = nG; puT[c, rc2] = nT
+                    if nA != uA[c, rc2] || nC != uC[c, rc2] || nG != uG[c, rc2] || nT != uT[c, rc2]
+                        chg2 = true
+                    end
+                end
+                if chg2 || d2_pd
+                    chg2 && (pu_st[rc2] = st)
+                    pm_st[rc2] = st
+                    for c in 1:nc
+                        oA, oC, oG, oT = _fitch_combine_64(s2A[c, rc2], s2C[c, rc2], s2G[c, rc2], s2T[c, rc2],
+                                                           puA[c, rc2], puC[c, rc2], puG[c, rc2], puT[c, rc2])
+                        pmA[c, rc2] = oA; pmC[c, rc2] = oC; pmG[c, rc2] = oG; pmT[c, rc2] = oT
+                    end
+                end
+                (rc2 > nt && (chg2 || op_st[rc2] == st)) && push!(stk, rc2)
+            end
+        else
+            push!(stk, seed)
+        end
+    end
+
+    @inbounds while !isempty(stk)
+        v = pop!(stk)
+        ch = tr.children[v]
+        c1 = ch[1] == p ? s : ch[1]
+        c2 = ch[2] == p ? s : ch[2]
+        uv_pu = (pu_st[v] == st)
+        uvA = uv_pu ? puA : uA; uvC = uv_pu ? puC : uC; uvG = uv_pu ? puG : uG; uvT = uv_pu ? puT : uT
+        d1_pd = (pd_st[c1] == st)
+        d2_pd = (pd_st[c2] == st)
+        d1A = d1_pd ? pdA : dA; d1C = d1_pd ? pdC : dC; d1G = d1_pd ? pdG : dG; d1T = d1_pd ? pdT : dT
+        d2A = d2_pd ? pdA : dA; d2C = d2_pd ? pdC : dC; d2G = d2_pd ? pdG : dG; d2T = d2_pd ? pdT : dT
+
+        chg1 = false
+        for c in 1:nc
+            oA, oC, oG, oT = _fitch_combine_64(uvA[c, v], uvC[c, v], uvG[c, v], uvT[c, v],
+                                               d2A[c, c2], d2C[c, c2], d2G[c, c2], d2T[c, c2])
+            puA[c, c1] = oA; puC[c, c1] = oC; puG[c, c1] = oG; puT[c, c1] = oT
+            if oA != uA[c, c1] || oC != uC[c, c1] || oG != uG[c, c1] || oT != uT[c, c1]
+                chg1 = true
+            end
+        end
+        if chg1 || d1_pd
+            chg1 && (pu_st[c1] = st)
+            pm_st[c1] = st
+            for c in 1:nc
+                oA, oC, oG, oT = _fitch_combine_64(d1A[c, c1], d1C[c, c1], d1G[c, c1], d1T[c, c1],
+                                                   puA[c, c1], puC[c, c1], puG[c, c1], puT[c, c1])
+                pmA[c, c1] = oA; pmC[c, c1] = oC; pmG[c, c1] = oG; pmT[c, c1] = oT
+            end
+        end
+        (c1 > nt && (chg1 || op_st[c1] == st)) && push!(stk, c1)
+
+        chg2 = false
+        for c in 1:nc
+            oA, oC, oG, oT = _fitch_combine_64(uvA[c, v], uvC[c, v], uvG[c, v], uvT[c, v],
+                                               d1A[c, c1], d1C[c, c1], d1G[c, c1], d1T[c, c1])
+            puA[c, c2] = oA; puC[c, c2] = oC; puG[c, c2] = oG; puT[c, c2] = oT
+            if oA != uA[c, c2] || oC != uC[c, c2] || oG != uG[c, c2] || oT != uT[c, c2]
+                chg2 = true
+            end
+        end
+        if chg2 || d2_pd
+            chg2 && (pu_st[c2] = st)
+            pm_st[c2] = st
+            for c in 1:nc
+                oA, oC, oG, oT = _fitch_combine_64(d2A[c, c2], d2C[c, c2], d2G[c, c2], d2T[c, c2],
+                                                   puA[c, c2], puC[c, c2], puG[c, c2], puT[c, c2])
+                pmA[c, c2] = oA; pmC[c, c2] = oC; pmG[c, c2] = oG; pmT[c, c2] = oT
+            end
+        end
+        (c2 > nt && (chg2 || op_st[c2] == st)) && push!(stk, c2)
+    end
+    return nothing
+end
+
+function _fitch_prepare_pruned!(fc::AbstractFitchAttachCache, tr::TimeTree, u::Int, p::Int, s::Int, r_pruned::Int)
+    _bitplane_fitch_down!(fc, tr, u, 0, 0)
+    _bitplane_fitch_down!(fc, tr, r_pruned, p, s)
+    _bitplane_fitch_up!(fc, tr, r_pruned, p, s)
+    return nothing
 end
 
 @inline function _fitch_combine_64(aA::UInt64, aC::UInt64, aG::UInt64, aT::UInt64,
@@ -269,6 +706,8 @@ end
 end
 
 function _bitplane_fitch_down!(fc::BitPlaneFitchCache, tr::TimeTree, root_v::Int, skip_p::Int, repl_s::Int)
+    fc.use_overlay = false
+    fc.last_root = 0
     nt = ntips(tr); nc = fc.nchunks
     dA = fc.dA; dC = fc.dC; dG = fc.dG; dT = fc.dT
     st = fc.stack; vis = fc.vis
@@ -337,28 +776,60 @@ end
 function _bitplane_fitch_attach_delta(fc::BitPlaneFitchCache, u::Int, v::Int, is_root_edge::Bool)::Float64
     nc = fc.nchunks
     dA = fc.dA; dC = fc.dC; dG = fc.dG; dT = fc.dT
-    uA = fc.uA; uC = fc.uC; uG = fc.uG; uT = fc.uT
-    w = fc.weights; lm = fc.last_mask
+    w = fc.weights
+    um = fc.unit_mask; num = fc.nonunit_mask
+    unit_cnt = 0
     score = 0.0
+    if fc.use_overlay
+        st = fc.cur_stamp
+        if is_root_edge
+            use_pd = (fc.pd_stamp[v] == st)
+            sA = use_pd ? fc.pdA : dA; sC = use_pd ? fc.pdC : dC
+            sG = use_pd ? fc.pdG : dG; sT = use_pd ? fc.pdT : dT
+        else
+            use_pm = (fc.pm_stamp[v] == st)
+            sA = use_pm ? fc.pmA : fc.mA; sC = use_pm ? fc.pmC : fc.mC
+            sG = use_pm ? fc.pmG : fc.mG; sT = use_pm ? fc.pmT : fc.mT
+        end
+        @inbounds for c in 1:nc
+            diff = ~((sA[c, v] & dA[c, u]) | (sC[c, v] & dC[c, u]) | (sG[c, v] & dG[c, u]) | (sT[c, v] & dT[c, u]))
+            ub = diff & um[c]
+            ub != UInt64(0) && (unit_cnt += count_ones(ub))
+            nb = diff & num[c]
+            if nb != UInt64(0)
+                base = (c - 1) << 6
+                while nb != UInt64(0)
+                    b = trailing_zeros(nb)
+                    score += w[base + b + 1]
+                    nb &= nb - UInt64(1)
+                end
+            end
+        end
+        return score + Float64(unit_cnt)
+    end
+
+    uA = fc.uA; uC = fc.uC; uG = fc.uG; uT = fc.uT
     @inbounds for c in 1:nc
-        cmask = (c == nc) ? lm : typemax(UInt64)
         mA, mC, mG, mT = if is_root_edge
             (dA[c, v], dC[c, v], dG[c, v], dT[c, v])
         else
             _fitch_combine_64(dA[c, v], dC[c, v], dG[c, v], dT[c, v],
                               uA[c, v], uC[c, v], uG[c, v], uT[c, v])
         end
-        diff = ~((mA & dA[c, u]) | (mC & dC[c, u]) | (mG & dG[c, u]) | (mT & dT[c, u])) & cmask
-        if diff != UInt64(0)
+        diff = ~((mA & dA[c, u]) | (mC & dC[c, u]) | (mG & dG[c, u]) | (mT & dT[c, u]))
+        ub = diff & um[c]
+        ub != UInt64(0) && (unit_cnt += count_ones(ub))
+        nb = diff & num[c]
+        if nb != UInt64(0)
             base = (c - 1) << 6
-            while diff != UInt64(0)
-                b = trailing_zeros(diff)
+            while nb != UInt64(0)
+                b = trailing_zeros(nb)
                 score += w[base + b + 1]
-                diff &= diff - UInt64(1)
+                nb &= nb - UInt64(1)
             end
         end
     end
-    return score
+    return score + Float64(unit_cnt)
 end
 
 """
@@ -728,9 +1199,7 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
 
     if op.full_fitch && op.fitch_bp !== nothing
         fc = op.fitch_bp::AbstractFitchAttachCache
-        _bitplane_fitch_down!(fc, tr, u, 0, 0)
-        _bitplane_fitch_down!(fc, tr, r_pruned, p, s)
-        _bitplane_fitch_up!(fc, tr, r_pruned, p, s)
+        _fitch_prepare_pruned!(fc, tr, u, p, s, r_pruned)
         max_lw = -Inf
         @inbounds for j in 1:ncand
             df = _bitplane_fitch_attach_delta(fc, u, op.cand_nodes[j], op.cand_is_root[j])
@@ -778,9 +1247,7 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
         pos_orig == 0 && return false
 
         fc = op.fitch_bp::AbstractFitchAttachCache
-        _bitplane_fitch_down!(fc, tr, u, 0, 0)
-        _bitplane_fitch_down!(fc, tr, r_pruned, p, s)
-        _bitplane_fitch_up!(fc, tr, r_pruned, p, s)
+        _fitch_prepare_pruned!(fc, tr, u, p, s, r_pruned)
 
         resize!(op.top_logw, K_top)
         max_lw = -Inf
