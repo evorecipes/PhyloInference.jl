@@ -826,6 +826,347 @@ function step_operator!(op::UCLNStdevRescaleOperator, dag::ModelDAG, rng::Abstra
     return acc
 end
 
+"""
+    UCLNRateSwapOperator(tree_name, rates_name; delta = 0.25, m = 0.95, weight = 10.0)
+
+Fast O(depth) dirty-path-only paired branch-rate operator for `UncorrelatedRelaxedClock`.
+On each step, chooses two distinct active (non-root) branches `i, j`:
+- 50% **Rate Swap**: `(r_i, r_j) -> (r_j, r_i)` (`log_hr = 0.0`, zero branch-rate prior change!).
+- 50% **Geometric-Mean-Preserving Pair Scale**: `r'_i = r_i * exp(u), r'_j = r_j * exp(-u)`
+  with Bactrian `u` (`log_hr = 0.0`, Jacobian `exp(u) * exp(-u) = 1.0`).
+Only marks paths from `i` and `j` to the root dirty, avoiding full-tree pruning.
+"""
+mutable struct UCLNRateSwapOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    rates_name::Symbol
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+UCLNRateSwapOperator(
+    tree_name::Symbol, rates_name::Symbol;
+    delta::Float64 = 0.25, m::Float64 = 0.95, weight::Float64 = 10.0
+) = UCLNRateSwapOperator(tree_name, rates_name, delta, m, weight, OperatorStats())
+
+function step_operator!(op::UCLNRateSwapOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    r_idx = root_node(tr)
+    rates_old = dag[op.rates_name]::Vector{Float64}
+    n = length(rates_old)
+    n >= 3 || return false
+
+    # Pick two distinct non-root branch indices
+    i = rand(rng, 1:n)
+    while i == r_idx; i = rand(rng, 1:n); end
+    j = rand(rng, 1:n)
+    while j == r_idx || j == i; j = rand(rng, 1:n); end
+
+    ri = rates_old[i]; rj = rates_old[j]
+    (ri > 0.0 && rj > 0.0) || return false
+
+    rates_new = copy(rates_old)
+    if rand(rng) < 0.5
+        # Symmetric swap: zero Hastings ratio & zero branch-rate prior change
+        rates_new[i] = rj
+        rates_new[j] = ri
+    else
+        # Constant-product Bactrian pair scale: det J = exp(u)*exp(-u) = 1 => log_hr = 0
+        u = op.delta * bactrian_draw(rng, op.m)
+        s = exp(u)
+        ri_new = ri * s
+        rj_new = rj / s
+        (isfinite(ri_new) && isfinite(rj_new) && ri_new > 1e-12 && rj_new > 1e-12 && ri_new < 1e4 && rj_new < 1e4) || return false
+        rates_new[i] = ri_new
+        rates_new[j] = rj_new
+    end
+
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    set_value!(dag, op.rates_name, rates_new)
+    mark_dirty_to_root!(tr, i)
+    mark_dirty_to_root!(tr, j)
+    # Mark tree dirty only along i and j paths without forcing full-tree recomputation!
+    for dname in dag.descendants[op.rates_name]
+        dnd = dag.nodes[dname]
+        if dnd isa DeterministicNode
+            dnd.value = dnd.fn(dag)
+            dnd.dirty = false
+        elseif dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC
+            dnd.last_dist = dnd.dist_fn(dag)
+            dnd.logp = _eval_ctmc_incremental!(dnd, dag)
+            dnd.dirty = false
+        elseif dnd isa StochasticNode
+            dnd.dirty = true
+        end
+    end
+    rnd = dag.nodes[op.rates_name]::StochasticNode
+    rnd.logp = _eval_stochastic_logp(rnd, dag)
+    rnd.dirty = false
+    for name in dag.order
+        nd = dag.nodes[name]
+        if nd isa StochasticNode && nd.dirty
+            nd.logp = _eval_stochastic_logp(nd, dag)
+            nd.dirty = false
+        end
+    end
+
+    lj_new = logjoint(dag)
+    if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old)
+        op.stats.accepted += 1
+        return true
+    else
+        rollback!(dag)
+        return false
+    end
+end
+
+function _eval_ctmc_incremental!(dnd::StochasticNode, dag::ModelDAG)::Float64
+    dist = dnd.last_dist::PhyloCTMC
+    if dnd.cache === nothing
+        dnd.cache = make_likelihood_cache(dist.backend, dnd.value, dist.tree, dist.sub_model, dist.rate_model)
+        return tree_loglikelihood!(dnd.cache, dist.tree, dist.sub_model, dist.rate_model, dist.clock; force_full=true)
+    end
+    return tree_loglikelihood!(dnd.cache, dist.tree, dist.sub_model, dist.rate_model, dist.clock; force_full=false)
+end
+
+"""
+    UCLNNonCenteredHMCOperator(tree_name, rates_name, mean_name, stdev_name;
+                               n_leapfrog = 4, step_size = 0.15, weight = 4.0)
+
+Exact symplectic Hamiltonian Monte Carlo block operator in **non-centered isotropic
+coordinates** `(η = log(ucld_mean), τ = log(ucld_stdev), z_1, ..., z_m)` where
+`log r_k = η - 0.5 * exp(2τ) + exp(τ) * z_k`.
+
+In `(η, τ, z)` coordinates, the LogNormal branch-rate prior and Jacobian cancel
+analytically to an exact isotropic standard normal `-0.5 * sum(z_k^2)` (completely
+eliminating Neal's funnel), and each leapfrog step updates ALL `2n - 2` branch rates
+plus `(ucld_mean, ucld_stdev)` simultaneously in ONE \$O(N)\$ analytical gradient pass.
+"""
+mutable struct UCLNNonCenteredHMCOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    rates_name::Symbol
+    mean_name::Symbol
+    stdev_name::Symbol
+    n_leapfrog::Int
+    step_size::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+UCLNNonCenteredHMCOperator(
+    tree_name::Symbol, rates_name::Symbol, mean_name::Symbol, stdev_name::Symbol;
+    n_leapfrog::Int = 4, step_size::Float64 = 0.15, weight::Float64 = 4.0
+) = UCLNNonCenteredHMCOperator(tree_name, rates_name, mean_name, stdev_name, n_leapfrog, step_size, weight, OperatorStats())
+
+function _ucln_ncp_lp_and_grad!(
+    grad_q::Vector{Float64},
+    q::Vector{Float64},
+    active::Vector{Int},
+    r_idx::Int,
+    tr::TimeTree,
+    r_base::Vector{Float64},
+    r_buf::Vector{Float64},
+    grad_subs_buf::Vector{Float64},
+    mean_dist::UnivariateDistribution,
+    sd_dist::UnivariateDistribution,
+    ctmc_nodes::Vector{StochasticNode}
+)::Float64
+    eta = q[1]
+    tau = q[2]
+    (isfinite(eta) && isfinite(tau) && eta > -25.0 && eta < 8.0 && tau > -12.0 && tau < 3.0) || return -Inf
+    m_val = exp(eta)
+    s_val = exp(tau)
+    (m_val > minimum(mean_dist) && m_val < maximum(mean_dist)) || return -Inf
+    (s_val > minimum(sd_dist) && s_val < maximum(sd_dist)) || return -Inf
+
+    mu = eta - 0.5 * s_val * s_val
+    copyto!(r_buf, r_base)
+    m_act = length(active)
+    lp_z = 0.0
+    @inbounds for i in 1:m_act
+        zi = q[2 + i]
+        (isfinite(zi) && abs(zi) < 40.0) || return -Inf
+        lr = mu + s_val * zi
+        (lr > -40.0 && lr < 20.0) || return -Inf
+        r_buf[active[i]] = exp(lr)
+        lp_z -= 0.5 * zi * zi
+    end
+
+    clk = UncorrelatedRelaxedClock(r_buf, LogNormal(mu, s_val))
+    ll_tot = 0.0
+    fill!(grad_subs_buf, 0.0)
+    tmp_gs = length(ctmc_nodes) > 1 ? similar(grad_subs_buf) : grad_subs_buf
+    for lnd in ctmc_nodes
+        dist = lnd.last_dist::PhyloCTMC
+        if lnd.cache === nothing
+            lnd.cache = make_likelihood_cache(dist.backend, lnd.value, tr, dist.sub_model, dist.rate_model)
+        end
+        ll_i = loglikelihood_and_branch_gradient!(tmp_gs, lnd.cache, tr, dist.sub_model, dist.rate_model, clk)
+        isfinite(ll_i) || return -Inf
+        ll_tot += ll_i
+        if tmp_gs !== grad_subs_buf
+            @inbounds for k in eachindex(grad_subs_buf)
+                grad_subs_buf[k] += tmp_gs[k]
+            end
+        end
+    end
+
+    lp_eta = logpdf(mean_dist, m_val) + eta
+    lp_tau = logpdf(sd_dist, s_val) + tau
+    (isfinite(lp_eta) && isfinite(lp_tau)) || return -Inf
+
+    g_eta_prior = ForwardDiff.derivative(e -> logpdf(mean_dist, exp(e)) + e, eta)
+    g_tau_prior = ForwardDiff.derivative(t -> logpdf(sd_dist, exp(t)) + t, tau)
+    (isfinite(g_eta_prior) && isfinite(g_tau_prior)) || return -Inf
+
+    sum_glogr = 0.0
+    sum_glogr_zms = 0.0
+    @inbounds for i in 1:m_act
+        k = active[i]
+        zi = q[2 + i]
+        g_logr = (k == r_idx) ? 0.0 : (grad_subs_buf[k] * tr.branch_length[k] * r_buf[k])
+        sum_glogr += g_logr
+        sum_glogr_zms += g_logr * (zi - s_val)
+        grad_q[2 + i] = s_val * g_logr - zi
+    end
+    @inbounds grad_q[1] = g_eta_prior + sum_glogr
+    @inbounds grad_q[2] = g_tau_prior + s_val * sum_glogr_zms
+
+    return ll_tot + lp_eta + lp_tau + lp_z
+end
+
+function step_operator!(op::UCLNNonCenteredHMCOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    r_idx = root_node(tr)
+    m_old = Float64(dag[op.mean_name])
+    s_old = Float64(dag[op.stdev_name])
+    (m_old > 0.0 && s_old > 0.0) || return false
+    r_old = dag[op.rates_name]::Vector{Float64}
+    n = length(r_old)
+
+    mnd = dag.nodes[op.mean_name]::StochasticNode
+    snd = dag.nodes[op.stdev_name]::StochasticNode
+    rnd = dag.nodes[op.rates_name]::StochasticNode
+    (mnd.last_dist isa UnivariateDistribution && snd.last_dist isa UnivariateDistribution) || return false
+    mean_dist = mnd.last_dist::UnivariateDistribution
+    sd_dist = snd.last_dist::UnivariateDistribution
+
+    # Active branches matching the exact prior support of branch_rates
+    skip_root = rnd.last_dist isa BranchRatePrior
+    active = skip_root ? [k for k in 1:n if k != r_idx] : collect(1:n)
+    m_act = length(active)
+    dim = 2 + m_act
+
+    # Collect clamped PhyloCTMC descendants of rates_name
+    ctmc_nodes = StochasticNode[]
+    for dname in dag.descendants[op.rates_name]
+        dnd = dag.nodes[dname]
+        if dnd isa StochasticNode && dnd.clamped && dnd.last_dist isa PhyloCTMC
+            push!(ctmc_nodes, dnd)
+        end
+    end
+    isempty(ctmc_nodes) && return false
+
+    eta0 = log(m_old)
+    tau0 = log(s_old)
+    mu0 = eta0 - 0.5 * s_old * s_old
+    q0 = Vector{Float64}(undef, dim)
+    q0[1] = eta0
+    q0[2] = tau0
+    @inbounds for i in 1:m_act
+        rk = r_old[active[i]]
+        (rk > 0.0 && isfinite(rk)) || return false
+        q0[2 + i] = (log(rk) - mu0) / s_old
+    end
+
+    # Fixed state-independent diagonal inverse-mass preconditioner matching Fisher scale:
+    # global mean (eta) couples to all m_act branches; stdev (tau) couples to O(m_act); each z_k is O(1).
+    inv_m_eta = 1.0 / max(10.0, 4.0 * m_act)
+    inv_m_tau = 1.0 / max(4.0, 0.5 * m_act)
+    sqrt_m_eta = 1.0 / sqrt(inv_m_eta)
+    sqrt_m_tau = 1.0 / sqrt(inv_m_tau)
+
+    r_buf = copy(r_old)
+    grad_subs_buf = zeros(Float64, n)
+    g0 = zeros(Float64, dim)
+    lp0 = _ucln_ncp_lp_and_grad!(g0, q0, active, r_idx, tr, r_old, r_buf, grad_subs_buf, mean_dist, sd_dist, ctmc_nodes)
+    isfinite(lp0) || return false
+
+    # Sample momentum p ~ N(0, M)
+    p0 = Vector{Float64}(undef, dim)
+    p0[1] = sqrt_m_eta * randn(rng)
+    p0[2] = sqrt_m_tau * randn(rng)
+    @inbounds for i in 3:dim
+        p0[i] = randn(rng)
+    end
+    K0 = 0.5 * (inv_m_eta * p0[1]^2 + inv_m_tau * p0[2]^2)
+    @inbounds for i in 3:dim
+        K0 += 0.5 * p0[i]^2
+    end
+    H0 = -lp0 + K0
+
+    # Symplectic leapfrog integration with slight step-size jitter (exact reversible)
+    eps = op.step_size * (0.85 + 0.30 * rand(rng))
+    q = copy(q0)
+    p = copy(p0)
+    g = copy(g0)
+
+    # Half momentum step
+    @inbounds for i in 1:dim
+        p[i] += 0.5 * eps * g[i]
+    end
+    lp_cur = lp0
+    for lf in 1:op.n_leapfrog
+        # Full position step using M^{-1} p
+        q[1] += eps * inv_m_eta * p[1]
+        q[2] += eps * inv_m_tau * p[2]
+        @inbounds for i in 3:dim
+            q[i] += eps * p[i]
+        end
+        lp_cur = _ucln_ncp_lp_and_grad!(g, q, active, r_idx, tr, r_old, r_buf, grad_subs_buf, mean_dist, sd_dist, ctmc_nodes)
+        if !isfinite(lp_cur)
+            return false
+        end
+        if lf < op.n_leapfrog
+            @inbounds for i in 1:dim
+                p[i] += eps * g[i]
+            end
+        end
+    end
+    # Final half momentum step
+    @inbounds for i in 1:dim
+        p[i] += 0.5 * eps * g[i]
+    end
+
+    K1 = 0.5 * (inv_m_eta * p[1]^2 + inv_m_tau * p[2]^2)
+    @inbounds for i in 3:dim
+        K1 += 0.5 * p[i]^2
+    end
+    H1 = -lp_cur + K1
+
+    if isfinite(H1) && log(rand(rng)) < (H0 - H1)
+        m_new = exp(q[1])
+        s_new = exp(q[2])
+        mu_new = q[1] - 0.5 * s_new * s_new
+        r_new = copy(r_old)
+        @inbounds for i in 1:m_act
+            r_new[active[i]] = exp(mu_new + s_new * q[2 + i])
+        end
+        checkpoint!(dag)
+        set_value!(dag, op.mean_name, m_new)
+        set_value!(dag, op.stdev_name, s_new)
+        set_value!(dag, op.rates_name, r_new)
+        mark_all_dirty!(tr)
+        evaluate!(dag; force_full = true)
+        op.stats.accepted += 1
+        return true
+    else
+        return false
+    end
+end
+
 # Burn-in auto-tuning for Bactrian operators
 tune_operator!(op::BactrianScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=3.0))
 tune_operator!(op::BactrianSlideOperator, ar::Float64) = (op.width = _adapt_scale(op.width, ar; target=0.35, lo=1e-4, hi=10.0))
@@ -834,6 +1175,8 @@ tune_operator!(op::BactrianNodeHeightOperator, ar::Float64) = (op.sigma = _adapt
 tune_operator!(op::BactrianRootHeightScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
 tune_operator!(op::BactrianTreeScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
 tune_operator!(op::UCLNStdevRescaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.30, lo=0.01, hi=2.0))
+tune_operator!(op::UCLNRateSwapOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
+tune_operator!(op::UCLNNonCenteredHMCOperator, ar::Float64) = (op.step_size = _adapt_scale(op.step_size, ar; target=0.65, lo=0.005, hi=1.5))
 tune_operator!(op::BactrianUpDownOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
 tune_operator!(op::BactrianSubtreeSlideOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.25, lo=1e-4, hi=50.0))
 tune_operator!(op::CoordinatedHeightRateOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.35, lo=0.02, hi=6.0))

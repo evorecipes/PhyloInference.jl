@@ -73,7 +73,11 @@ function default_operators(
     avmvn_tree::Bool = false,
     avmvn_weight::Float64 = 8.0,
     coord_hr_weight::Union{Nothing, Float64} = nothing,
-    ucln_ncp::Bool = true
+    ucln_ncp::Bool = true,
+    ucln_swap::Bool = false,
+    ucln_hmc::Bool = false,
+    ucln_hmc_weight::Float64 = 4.0,
+    ucln_hmc_leapfrog::Int = 4
 )
     evaluate!(dag; force_full=true)
     use_bactrian = (proposal_kernel == :bactrian)
@@ -343,6 +347,12 @@ function default_operators(
                     push!(ops, BactrianUpDownOperator(tn, downs, ups; skip_vector_idx=Dict(rn => root_node(dag[tn])), delta=0.10, weight=6.0))
                     if ucln_ncp && mean_nm !== nothing && sd_nm !== nothing
                         push!(ops, UCLNStdevRescaleOperator(tn, rn, mean_nm, sd_nm; delta=0.25, weight=6.0))
+                    end
+                    if ucln_swap
+                        push!(ops, UCLNRateSwapOperator(tn, rn; delta=0.25, weight=max(8.0, 0.25 * ntips(dag[tn]))))
+                    end
+                    if ucln_hmc && mean_nm !== nothing && sd_nm !== nothing
+                        push!(ops, UCLNNonCenteredHMCOperator(tn, rn, mean_nm, sd_nm; n_leapfrog=ucln_hmc_leapfrog, step_size=0.15, weight=ucln_hmc_weight))
                     end
                 end
             end
