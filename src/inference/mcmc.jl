@@ -73,7 +73,8 @@ function default_operators(
     avmvn_tree::Bool = false,
     avmvn_weight::Float64 = 8.0,
     coord_hr_weight::Union{Nothing, Float64} = nothing,
-    ucln_ncp::Bool = true
+    ucln_ncp::Bool = true,
+    skygrid_block::Bool = true
 )
     evaluate!(dag; force_full=true)
     use_bactrian = (proposal_kernel == :bactrian)
@@ -300,12 +301,18 @@ function default_operators(
                 else
                     push!(ops, use_bactrian ? BactrianSlideOperator(cn; width=0.15, weight=scalar_w) : SlideOperator(cn; width=0.15, weight=scalar_w))
                 end
-            elseif nd.value isa AbstractVector{<:Real} && all(>=(0.0), nd.value)
+            elseif nd.value isa AbstractVector{<:Real}
+                is_pos_vec = (dist isa BranchRatePrior) ||
+                             (dist isa Distributions.Product && all(d -> minimum(d) >= 0.0, dist.v))
                 skip_idx = 0
                 for (tn, rname) in relaxed_rate_nodes
                     rname == cn && (skip_idx = root_node(dag[tn]); break)
                 end
-                push!(ops, BactrianVectorScaleOperator(cn; skip_index=skip_idx, delta=0.35, m=(use_bactrian ? 0.95 : 0.0), weight=max(10.0, 0.5 * length(nd.value))))
+                if is_pos_vec
+                    push!(ops, BactrianVectorScaleOperator(cn; skip_index=skip_idx, delta=0.35, m=(use_bactrian ? 0.95 : 0.0), weight=max(10.0, 0.5 * length(nd.value))))
+                else
+                    push!(ops, BactrianVectorSlideOperator(cn; skip_index=skip_idx, width=0.5, m=(use_bactrian ? 0.95 : 0.0), weight=max(10.0, 0.5 * length(nd.value))))
+                end
             end
         end
         for tn in t_names
@@ -343,6 +350,24 @@ function default_operators(
                     push!(ops, BactrianUpDownOperator(tn, downs, ups; skip_vector_idx=Dict(rn => root_node(dag[tn])), delta=0.10, weight=6.0))
                     if ucln_ncp && mean_nm !== nothing && sd_nm !== nothing
                         push!(ops, UCLNStdevRescaleOperator(tn, rn, mean_nm, sd_nm; delta=0.25, weight=6.0))
+                    end
+                end
+                # I4: Auto-wire zero-pruning exact GMRF Laplace + NCP precision block for Skygrid
+                tnd_sg = dag.nodes[tn]::StochasticNode
+                if skygrid_block && tnd_sg.last_dist isa SkygridCoalescentPrior
+                    log_ne_nm = nothing
+                    tau_nm = nothing
+                    for p in tnd_sg.parents
+                        if p in c_names
+                            if dag[p] isa AbstractVector{<:Real} && length(dag[p]) == length(tnd_sg.last_dist.log_Ne)
+                                log_ne_nm = p
+                            elseif dag[p] isa Real && minimum(dag.nodes[p].last_dist) == 0.0
+                                tau_nm = p
+                            end
+                        end
+                    end
+                    if log_ne_nm !== nothing
+                        push!(ops, SkygridBlockOperator(tn, log_ne_nm, tau_nm; weight=12.0))
                     end
                 end
             end
