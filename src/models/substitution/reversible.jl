@@ -136,7 +136,7 @@ function transition_matrix!(P::AbstractMatrix{Float64}, c::ReversibleEigenCache,
     Uinv = c.Uinv
     lam = c.lambda
 
-    if ns <= 4
+    if ns == 4
         # Unrolled stack-friendly path for 4-state DNA
         e1 = exp(lam[1] * tf)
         e2 = exp(lam[2] * tf)
