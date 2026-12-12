@@ -469,21 +469,161 @@ end
 # F3b: Parsimony-Guided Global SPR Escape Pass for `fit_ml` / `fit_map`
 # ------------------------------------------------------------------------------
 
+# ------------------------------------------------------------------------------
+# K2: General <=64-state UInt64-mask Unrooted Fitch (handles 20-state AA & 61-state Codon!)
+# ------------------------------------------------------------------------------
+
+struct _Gen64FitchCache
+    np::Int
+    w::Vector{Float64}
+    down::Matrix{UInt64} # np x ntot
+    up::Matrix{UInt64}   # np x ntot
+    stack::Vector{Int}
+    vis::BitVector
+end
+
+function _build_gen64_fitch_cache(aln::SiteAlignment, tr::UnrootedTree)
+    nt = ntips(tr); ntot = ntotal_nodes(tr); np = npatterns(aln); ns = nstates(aln)
+    all_mask = ns == 64 ? typemax(UInt64) : ((UInt64(1) << ns) - UInt64(1))
+    down = zeros(UInt64, np, ntot)
+    up = zeros(UInt64, np, ntot)
+    name_to_row = Dict{String, Int}(nm => i for (i, nm) in enumerate(aln.taxa))
+    for u in 1:nt
+        tp = aln.patterns.tip_partials[name_to_row[tr.tip_labels[u]]]
+        @inbounds for p in 1:np
+            m = UInt64(0)
+            for s in 1:ns
+                tp[s, p] > 0.0 && (m |= (UInt64(1) << (s - 1)))
+            end
+            down[p, u] = m == UInt64(0) ? all_mask : m
+        end
+    end
+    return _Gen64FitchCache(np, Float64.(aln.patterns.weights), down, up, Int[], falses(ntot))
+end
+
+function _gen64_fitch_down!(fc::_Gen64FitchCache, tr::UnrootedTree, root_v::Int, skip_p::Int, repl_s::Int)
+    nt = ntips(tr); np = fc.np; dn = fc.down; st = fc.stack; vis = fc.vis
+    empty!(st); push!(st, root_v); vis[root_v] = false
+    @inbounds while !isempty(st)
+        v = st[end]
+        if vis[v]
+            pop!(st)
+            if v > nt
+                ch = tr.children[v]
+                if length(ch) == 2
+                    c1 = ch[1] == skip_p ? repl_s : ch[1]
+                    c2 = ch[2] == skip_p ? repl_s : ch[2]
+                    for p in 1:np
+                        m1 = dn[p, c1]; m2 = dn[p, c2]
+                        inter = m1 & m2
+                        dn[p, v] = inter != UInt64(0) ? inter : (m1 | m2)
+                    end
+                end
+            end
+        else
+            vis[v] = true
+            if v > nt
+                for raw_c in tr.children[v]
+                    ce = raw_c == skip_p ? repl_s : raw_c
+                    push!(st, ce); vis[ce] = false
+                end
+            end
+        end
+    end
+end
+
+function _gen64_fitch_up!(fc::_Gen64FitchCache, tr::UnrootedTree, r::Int, skip_p::Int, repl_s::Int)
+    nt = ntips(tr); np = fc.np; dn = fc.down; up = fc.up; st = fc.stack
+    ch_r = tr.children[r]
+    rc1 = ch_r[1] == skip_p ? repl_s : ch_r[1]
+    rc2 = ch_r[2] == skip_p ? repl_s : ch_r[2]
+    rc3 = ch_r[3] == skip_p ? repl_s : ch_r[3]
+    @inbounds for p in 1:np
+        a1 = dn[p, rc1]; a2 = dn[p, rc2]; a3 = dn[p, rc3]
+        i23 = a2 & a3; up[p, rc1] = i23 != UInt64(0) ? i23 : (a2 | a3)
+        i13 = a1 & a3; up[p, rc2] = i13 != UInt64(0) ? i13 : (a1 | a3)
+        i12 = a1 & a2; up[p, rc3] = i12 != UInt64(0) ? i12 : (a1 | a2)
+    end
+    empty!(st)
+    rc1 > nt && push!(st, rc1); rc2 > nt && push!(st, rc2); rc3 > nt && push!(st, rc3)
+    @inbounds while !isempty(st)
+        v = pop!(st)
+        ch = tr.children[v]
+        length(ch) == 2 || continue
+        c1 = ch[1] == skip_p ? repl_s : ch[1]
+        c2 = ch[2] == skip_p ? repl_s : ch[2]
+        for p in 1:np
+            uv = up[p, v]; d1 = dn[p, c1]; d2 = dn[p, c2]
+            i1 = uv & d2; up[p, c1] = i1 != UInt64(0) ? i1 : (uv | d2)
+            i2 = uv & d1; up[p, c2] = i2 != UInt64(0) ? i2 : (uv | d1)
+        end
+        c1 > nt && push!(st, c1); c2 > nt && push!(st, c2)
+    end
+end
+
+@inline function _gen64_fitch_attach_delta(fc::_Gen64FitchCache, u::Int, v::Int)::Float64
+    dn = fc.down; up = fc.up; w = fc.w; np = fc.np
+    cost = 0.0
+    @inbounds for p in 1:np
+        dv = dn[p, v]; uv = up[p, v]
+        ev = dv & uv
+        ev_set = ev != UInt64(0) ? ev : (dv | uv)
+        if (ev_set & dn[p, u]) == UInt64(0)
+            cost += w[p]
+        end
+    end
+    return cost
+end
+
+# Fast 1D local branch-length polish on 3 incident edges (u, p, v_new) after SPR regraft
+function _polish_spr_incident_branches!(dag::ModelDAG, tree_name::Symbol, tr::UnrootedTree, u::Int, p::Int, v_new::Int, score_fn)::Float64
+    best_sc = score_fn()
+    for edge in (u, p, v_new)
+        l0 = tr.branch_length[edge]
+        best_l = l0
+        for mult in (0.35, 2.5)
+            l_try = clamp(l0 * mult, 1e-5, 2.0)
+            tr.branch_length[edge] = l_try
+            mark_dirty_to_root!(tr, edge)
+            mark_node_dirty!(dag, tree_name)
+            evaluate_tree_move!(dag, tree_name)
+            sc = score_fn()
+            if sc > best_sc + 1e-6
+                best_sc = sc
+                best_l = l_try
+            end
+        end
+        if tr.branch_length[edge] != best_l
+            tr.branch_length[edge] = best_l
+            mark_dirty_to_root!(tr, edge)
+            mark_node_dirty!(dag, tree_name)
+            evaluate_tree_move!(dag, tree_name)
+        end
+    end
+    return best_sc
+end
+
 """
     spr_escape_unrooted!(dag::ModelDAG, tree_name::Symbol;
-                         include_prior::Bool = false, top_k::Int = 5, max_fitch_slack::Float64 = 2.0) -> Bool
+                         include_prior::Bool = false, top_k::Int = 6,
+                         max_fitch_slack::Float64 = 4.0,
+                         polish_branches::Bool = true,
+                         polish_margin::Float64 = 5.0) -> Bool
 
 Perform one greedy parsimony-guided non-local SPR escape sweep on an `UnrootedTree`
-inside `dag`: uses 64-pattern `BitPlaneFitchCache` two-pass scoring to shortlist at most
-`top_k` parsimony-promising regraft edges per subtree `u` (`Δfitch <= Δfitch(orig) + slack`),
-evaluates exact likelihood on those shortlisted regrafts, and accepts the best improving move.
+inside `dag`: uses bit-plane Fitch two-pass scoring (DNA, 20-state AA, and 61-state
+Codon!) to shortlist at most `top_k` parsimony-promising regraft edges per subtree `u`,
+evaluates exact likelihood with local incident-branch optimization on promising
+regrafts, and accepts the best improving move.
 """
 function spr_escape_unrooted!(
     dag::ModelDAG,
     tree_name::Symbol;
     include_prior::Bool = false,
     top_k::Int = 5,
-    max_fitch_slack::Float64 = 2.0
+    max_fitch_slack::Float64 = 2.0,
+    polish_branches::Bool = false,
+    polish_margin::Float64 = 5.0
 )::Bool
     tr = dag[tree_name]
     tr isa UnrootedTree || return false
@@ -491,17 +631,20 @@ function spr_escape_unrooted!(
     nt >= 5 || return false
     r = root_node(tr)
 
-    # Locate primary DNA alignment descending from tree_name
-    aln_dna = nothing
+    # Locate primary alignment descending from tree_name (supports DNA, AA, and Codon <= 64 states!)
+    aln_any = nothing
     for dnd in dag.descendant_nodes[tree_name]
-        if dnd isa StochasticNode && dnd.clamped && dnd.value isa SiteAlignment{DNAAlphabet}
-            aln_dna = dnd.value::SiteAlignment{DNAAlphabet}
+        if dnd isa StochasticNode && dnd.clamped && dnd.value isa SiteAlignment && nstates(dnd.value) <= 64
+            aln_any = dnd.value::SiteAlignment
             break
         end
     end
-    aln_dna === nothing && return false
+    aln_any === nothing && return false
 
-    fc = build_unrooted_bitplane_fitch_cache(aln_dna, tr)
+    use_dna_bp = aln_any isa SiteAlignment{DNAAlphabet}
+    fc_dna = use_dna_bp ? build_unrooted_bitplane_fitch_cache(aln_any::SiteAlignment{DNAAlphabet}, tr) : nothing
+    fc_gen = use_dna_bp ? nothing : _build_gen64_fitch_cache(aln_any, tr)
+
     score_fn() = include_prior ? logjoint(dag) : loglikelihood(dag)
     best_global = score_fn()
     improved_any = false
@@ -530,19 +673,37 @@ function spr_escape_unrooted!(
             end
         end
 
-        # Microsecond 2-pass bit-plane Fitch scoring over all edges of T \ u
-        _unrooted_fitch_down!(fc, tr, u, 0, 0)
-        _unrooted_fitch_down!(fc, tr, r, p, s)
-        _unrooted_fitch_up!(fc, tr, r, p, s)
-        df_orig = _bitplane_fitch_attach_delta(fc, u, s, false)
-        thresh = df_orig + max_fitch_slack
-
-        empty!(cands)
-        @inbounds for v in 1:ntot
-            (v == r || v == s || in_pruned[v]) && continue
-            df = _bitplane_fitch_attach_delta(fc, u, v, false)
-            if df <= thresh
-                push!(cands, (df, v))
+        # Microsecond 2-pass Fitch scoring over all edges of T \ u
+        df_orig = 0.0
+        if use_dna_bp
+            fc = fc_dna::BitPlaneFitchCache
+            _unrooted_fitch_down!(fc, tr, u, 0, 0)
+            _unrooted_fitch_down!(fc, tr, r, p, s)
+            _unrooted_fitch_up!(fc, tr, r, p, s)
+            df_orig = _bitplane_fitch_attach_delta(fc, u, s, false)
+            thresh = df_orig + max_fitch_slack
+            empty!(cands)
+            @inbounds for v in 1:ntot
+                (v == r || v == s || in_pruned[v]) && continue
+                df = _bitplane_fitch_attach_delta(fc, u, v, false)
+                if df <= thresh
+                    push!(cands, (df, v))
+                end
+            end
+        else
+            fc = fc_gen::_Gen64FitchCache
+            _gen64_fitch_down!(fc, tr, u, 0, 0)
+            _gen64_fitch_down!(fc, tr, r, p, s)
+            _gen64_fitch_up!(fc, tr, r, p, s)
+            df_orig = _gen64_fitch_attach_delta(fc, u, s)
+            thresh = df_orig + max_fitch_slack
+            empty!(cands)
+            @inbounds for v in 1:ntot
+                (v == r || v == s || in_pruned[v]) && continue
+                df = _gen64_fitch_attach_delta(fc, u, v)
+                if df <= thresh
+                    push!(cands, (df, v))
+                end
             end
         end
         isempty(cands) && continue
@@ -551,10 +712,12 @@ function spr_escape_unrooted!(
 
         best_v = 0
         best_sc = best_global + 1e-5
+        best_bls = (0.0, 0.0, 0.0)
         l_s = tr.branch_length[s]
         l_p = tr.branch_length[p]
         l_s_new = max(l_s + l_p, 1e-4)
 
+        n_polished = 0
         for idx in 1:n_try
             v_new = cands[idx][2]
             l_v = tr.branch_length[v_new]
@@ -581,15 +744,19 @@ function spr_escape_unrooted!(
             mark_node_dirty!(dag, tree_name)
             evaluate_tree_move!(dag, tree_name)
             sc = score_fn()
+            if polish_branches && n_polished < 2 && sc > best_sc - polish_margin
+                sc = _polish_spr_incident_branches!(dag, tree_name, tr, u, p, v_new, score_fn)
+                n_polished += 1
+            end
             if sc > best_sc
                 best_sc = sc
                 best_v = v_new
+                best_bls = (tr.branch_length[u], tr.branch_length[p], tr.branch_length[v_new])
             end
             rollback!(dag)
         end
 
         if best_v > 0
-            l_v = tr.branch_length[best_v]
             _replace_child!(tr.children, g, p, s)
             tr.parent[s] = g
             _remove_child!(tr.children, p, s)
@@ -601,11 +768,9 @@ function spr_escape_unrooted!(
             tr.parent[best_v] = p
 
             tr.branch_length[s] = l_s_new
-            tr.branch_length[best_v] = max(0.5 * l_v, 1e-4)
-            tr.branch_length[p] = max(0.5 * l_v, 1e-4)
-            if tr.branch_length[u] < 1e-3
-                tr.branch_length[u] = 0.01
-            end
+            tr.branch_length[u] = best_bls[1]
+            tr.branch_length[p] = best_bls[2]
+            tr.branch_length[best_v] = best_bls[3]
             mark_dirty_to_root!(tr, p)
             mark_dirty_to_root!(tr, g)
             mark_node_dirty!(dag, tree_name)
