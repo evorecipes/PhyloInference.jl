@@ -312,6 +312,8 @@ function default_operators(
                 else
                     push!(ops, use_bactrian ? BactrianSlideOperator(cn; width=0.15, weight=scalar_w) : SlideOperator(cn; width=0.15, weight=scalar_w))
                 end
+            elseif dist isa BSSVSIndicatorPrior
+                push!(ops, BitFlipOperator(cn; min_active = max(dist.min_active, dist.prob === nothing ? dist.offset : 0), weight = max(6.0, Float64(dist.n_routes))))
             elseif nd.value isa AbstractVector{<:Real}
                 is_pos_vec = (dist isa BranchRatePrior) ||
                              (dist isa Distributions.Product && all(d -> minimum(d) >= 0.0, dist.v))

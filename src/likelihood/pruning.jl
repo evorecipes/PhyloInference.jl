@@ -300,7 +300,7 @@ end
 
 @inline function _model_fingerprint(sub_model::DiscreteTraitModel, rates::Vector{Float64})::UInt64
     h = objectid(DiscreteTraitModel)
-    h = hash(sub_model.symmetric, h)
+    h = hash(sub_model.symmetric, hash(sub_model.is_valid, h))
     @inbounds for v in sub_model.Q
         h = hash(v, h)
     end

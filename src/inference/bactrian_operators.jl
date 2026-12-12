@@ -2156,6 +2156,45 @@ function step_operator!(op::BactrianVectorSlideOperator, dag::ModelDAG, rng::Abs
     return acc
 end
 
+"""
+    BitFlipOperator(node_name::Symbol; min_active::Int = 1, weight::Float64 = 10.0)
+
+Symmetric single-bit flip Metropolis-Hastings operator for binary indicator
+vectors `δ ∈ {0, 1}^R` (e.g., Lemey et al. 2009 BSSVS `BSSVSIndicatorPrior`).
+Picks a random coordinate `idx ∈ 1:R` uniformly and toggles `0 <-> 1` (`log_hr = 0.0`).
+"""
+mutable struct BitFlipOperator <: AbstractPhyloOperator
+    node_name::Symbol
+    min_active::Int
+    weight::Float64
+    stats::OperatorStats
+end
+BitFlipOperator(node_name::Symbol; min_active::Int = 1, weight::Float64 = 10.0) =
+    BitFlipOperator(node_name, min_active, weight, OperatorStats())
+
+function step_operator!(op::BitFlipOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    vec_old = dag[op.node_name]::AbstractVector{<:Real}
+    n = length(vec_old)
+    n >= 1 || return false
+    idx = rand(rng, 1:n)
+    vec_new = copy(vec_old)
+    vec_new[idx] = vec_old[idx] > 0.5 ? zero(eltype(vec_old)) : one(eltype(vec_old))
+    if op.min_active > 0
+        n_on = 0
+        @inbounds for v in vec_new
+            v > 0.5 && (n_on += 1)
+        end
+        n_on >= op.min_active || return false
+    end
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    set_value!(dag, op.node_name, vec_new)
+    acc = _mh_accept_general!(dag, lj_old, 0.0, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
 # Burn-in auto-tuning for Bactrian operators
 tune_operator!(op::BactrianScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=3.0))
 tune_operator!(op::BactrianSlideOperator, ar::Float64) = (op.width = _adapt_scale(op.width, ar; target=0.35, lo=1e-4, hi=10.0))
