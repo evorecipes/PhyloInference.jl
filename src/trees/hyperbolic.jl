@@ -317,7 +317,7 @@ function hyperbolic_mds(
         D = bitpacked_distance_matrix(aln)
         return hyperbolic_mds(D; dim = dim, K = K)
     elseif n <= 256
-        D = p_distance_matrix(aln)
+        D = pairwise_distances(aln)
         return hyperbolic_mds(D; dim = dim, K = K)
     end
 
@@ -327,7 +327,7 @@ function hyperbolic_mds(
     lm_idx = sort!(randperm(rng, n)[1:m])
     D_lm = zeros(Float64, m, m)
     for a in 1:m, b in (a + 1):m
-        d = query_distance!(oracle, lm_idx[a], lm_idx[b]).d
+        d = query_distance!(oracle, lm_idx[a], lm_idx[b]).value
         D_lm[a, b] = d; D_lm[b, a] = d
     end
     d_max = max(maximum(D_lm), 1e-4)
@@ -350,7 +350,7 @@ function hyperbolic_mds(
     col_buf = Vector{Float64}(undef, m)
     @inbounds for i in 1:n
         for b in 1:m
-            d_ib = query_distance!(oracle, i, lm_idx[b]).d
+            d_ib = query_distance!(oracle, i, lm_idx[b]).value
             col_buf[b] = -invK * cosh(sqrtK_s * d_ib)
         end
         for k in 1:d

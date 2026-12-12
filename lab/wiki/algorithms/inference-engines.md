@@ -19,7 +19,7 @@ sources:
 Both `fit_ml` and `fit_map` operate directly on a compiled [`ModelDAG`](../architecture/dsl-and-bijectors.md), alternating:
 
 1. **Continuous & branch/height optimization**: `Optim.LBFGS()` on unconstrained `ContinuousBlockLogDensity` (`include_jacobian = false`, `include_prior = (mode == :MAP)`), powered by our [linear-time $O(N)$ analytical gradient engine](pruning-and-gradients.md).
-2. **Topology search**: Greedy steepest-ascent NNI sweeps (`UnrootedTree`) or Narrow-Exchange sweeps (`TimeTree`) using incremental dirty-node cache rollback.
+2. **Topology search**: Greedy steepest-ascent NNI sweeps (`UnrootedTree`, including $O(1)$ directional Newton 4-subtree NNI for $n \ge 80$), optional parsimony-guided global SPR escape (`use_spr = true`, `spr_escape_unrooted!`), or Narrow-Exchange sweeps (`TimeTree`) using incremental dirty-node cache rollback.
 
 # Hybrid Bayesian MCMC + HMC/NUTS (`sample_mcmc`)
 
@@ -32,8 +32,8 @@ Implements `AbstractMCMC.AbstractSampler` (`PhyloMCMCSampler`), combining discre
   - `UpDownOperator` (simultaneous height/clock scaling, $\log q_{\text{HR}} = (n_{\text{internal}} - 1) \cdot u$)
   - `NarrowExchangeOperator` & `WideExchangeOperator` (exact involutions, $\log q_{\text{HR}} = 0$)
   - `SubtreeSlideOperator`[^hohna-2008] ($\log q_{\text{HR}} = \pm n_{\text{crossed}} \log 2$)
-  - `LorentzSPROperator` (opt-in exact-Hastings-ratio non-local SPR & root-extension move combining $O(N \cdot d)$ Hyperbolic MDS / Einstein-midpoint top-$K$ shortlisting on $\mathbb{H}^d_K$ with 64-pattern bit-plane Fitch two-pass Zanella reweighting, optional UCLN rate coordination, and burn-in patristic recentering `recenter_lorentz_spr!`; see [Lorentz Hyperboloid Ablation](../benchmarks/lorentz-hyperboloid-ablation.md))
-- **UnrootedTree operators**: `UnrootedNNIOperator`, `BranchLengthScaleOperator`, `UnrootedTreeScaleOperator`.
+  - `LorentzSPROperator` (opt-in exact-Hastings-ratio non-local SPR & root-extension move supporting $O(N \cdot d)$ Hyperbolic MDS / Einstein-midpoint top-$K$ shortlisting + 64-pattern bit-plane Fitch two-pass Zanella reweighting for DNA, 20-state AA, and multi-partition models, full-tree bit-plane Fitch mode `full_fitch = true`, optional focused truncated-Normal heights, UCLN rate coordination, and burn-in patristic recentering `recenter_lorentz_spr!`; see [Lorentz Hyperboloid Ablation](../benchmarks/lorentz-hyperboloid-ablation.md))
+- **UnrootedTree operators**: `UnrootedNNIOperator`, `UnrootedLorentzFitchSPROperator` (exact 3×3 split/merge branch-length Jacobian), `BranchLengthScaleOperator`, `UnrootedTreeScaleOperator`.
 - **Continuous & Simplex operators**: `ScaleOperator`, `SlideOperator`, `SimplexDirichletOperator`.
 - **Adaptive `NUTSOperator`**: Multinomial No-U-Turn Sampler[^hoffman-gelman-2014] with Nesterov dual-averaging step-size adaptation operating jointly over all continuous parameters and `TimeTree` internal heights (via `TimeTreeHeightBijector`) or `UnrootedTree` branch lengths.
 

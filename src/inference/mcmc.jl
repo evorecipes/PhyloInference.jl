@@ -64,7 +64,9 @@ function default_operators(
     lorentz_beta::Float64 = 2.5,
     lorentz_dim::Int = 4,
     lorentz_zanella_k::Int = 8,
+    lorentz_full_fitch::Bool = false,
     lorentz_eps::Union{Nothing, Float64} = nothing,
+    lorentz_height_sigma::Float64 = 0.0,
     lorentz_coord_rates::Bool = false,
     lorentz_weight::Union{Nothing, Float64} = nothing
 )
@@ -123,27 +125,27 @@ function default_operators(
                 end
                 if lorentz_spr && nt >= 4
                     lw = something(lorentz_weight, max(10.0, 0.15 * nt))
-                    aln_found = nothing
+                    alns_found = SiteAlignment[]
                     for dname in dag.descendants[tn]
                         dnd = dag.nodes[dname]
                         if dnd isa StochasticNode && dnd.clamped
                             val = dnd.value
                             if val isa SiteAlignment
-                                aln_found = val
-                                break
-                            elseif val isa PartitionedAlignment && npartitions(val) >= 1
-                                aln_found = val.partitions[1]
-                                break
+                                push!(alns_found, val)
+                            elseif val isa PartitionedAlignment
+                                append!(alns_found, val.partitions)
                             end
                         end
                     end
-                    if aln_found !== nothing
+                    if !isempty(alns_found)
                         rn_opt = (lorentz_coord_rates && haskey(relaxed_rate_nodes, tn)) ? relaxed_rate_nodes[tn] : nothing
                         push!(ops, LorentzSPROperator(
-                            tn, aln_found, tr;
-                            dim=lorentz_dim, beta=lorentz_beta,
+                            tn, alns_found, tr;
+                            dim=lorentz_dim, beta=(lorentz_full_fitch ? 0.0 : lorentz_beta),
                             eps_uniform=lorentz_eps,
-                            zanella_k=(aln_found.alphabet isa DNAAlphabet && nt >= 6 ? lorentz_zanella_k : 0),
+                            zanella_k=(nt >= 6 ? lorentz_zanella_k : 0),
+                            full_fitch=lorentz_full_fitch,
+                            height_sigma_frac=lorentz_height_sigma,
                             rates_name=rn_opt,
                             weight=lw
                         ))
@@ -176,6 +178,26 @@ function default_operators(
                     push!(ops, InformedUnrootedNNIOperator(tn; surrogate=lb_surrogate, weight=15.0))
                 else
                     push!(ops, UnrootedNNIOperator(tn; weight=15.0))
+                end
+                if lorentz_spr
+                    lw = something(lorentz_weight, max(10.0, 0.15 * ntips(tr)))
+                    aln_u = nothing
+                    for dname in dag.descendants[tn]
+                        dnd = dag.nodes[dname]
+                        if dnd isa StochasticNode && dnd.clamped && dnd.value isa SiteAlignment
+                            aln_u = dnd.value
+                            break
+                        end
+                    end
+                    if aln_u !== nothing
+                        push!(ops, UnrootedLorentzFitchSPROperator(
+                            tn, aln_u, tr;
+                            dim=lorentz_dim, beta=(lorentz_full_fitch ? 0.0 : lorentz_beta),
+                            zanella_k=(ntips(tr) >= 5 ? lorentz_zanella_k : 0),
+                            full_fitch=lorentz_full_fitch,
+                            weight=lw
+                        ))
+                    end
                 end
             end
             if continuous_sampler == :MH

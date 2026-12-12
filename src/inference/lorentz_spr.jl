@@ -12,8 +12,10 @@
 #   - E1  (defensive): Optional uniform mixture floor `eps_uniform ∈ [0, 1]`.
 # ==============================================================================
 
+abstract type AbstractFitchAttachCache end
+
 """64-pattern-parallel DNA bit-plane Fitch parsimony cache for O(N * ceil(np/64)) two-pass edge scoring."""
-struct BitPlaneFitchCache
+struct BitPlaneFitchCache <: AbstractFitchAttachCache
     nchunks::Int
     np::Int
     last_mask::UInt64
@@ -22,6 +24,206 @@ struct BitPlaneFitchCache
     uA::Matrix{UInt64}; uC::Matrix{UInt64}; uG::Matrix{UInt64}; uT::Matrix{UInt64}
     stack::Vector{Int}
     vis::Vector{Bool}
+end
+
+"""64-pattern-parallel general-alphabet (e.g., 20-state AAAlphabet) bit-plane Fitch cache."""
+struct GeneralBitPlaneFitchCache <: AbstractFitchAttachCache
+    ns::Int
+    nchunks::Int
+    np::Int
+    last_mask::UInt64
+    weights::Vector{Float64}
+    d::Array{UInt64, 3}   # (ns, nchunks, ntot)
+    u::Array{UInt64, 3}   # (ns, nchunks, ntot)
+    inter::Vector{UInt64} # (ns,) scratch
+    stack::Vector{Int}
+    vis::Vector{Bool}
+end
+
+"""Multi-partition bit-plane Fitch cache summing exact parsimony attachment deltas across partitions."""
+struct MultiPartitionFitchCache <: AbstractFitchAttachCache
+    parts::Vector{AbstractFitchAttachCache}
+end
+
+function build_general_bitplane_fitch_cache(aln::SiteAlignment, tr::TimeTree)
+    ns = nstates(aln.alphabet)
+    nt = ntips(tr); ntot = ntotal_nodes(tr)
+    np = npatterns(aln); nchunks = cld(np, 64)
+    rem = np % 64
+    last_mask = rem == 0 ? typemax(UInt64) : ((UInt64(1) << rem) - UInt64(1))
+    d = zeros(UInt64, ns, nchunks, ntot)
+    u = zeros(UInt64, ns, nchunks, ntot)
+    name_to_row = Dict{String, Int}(nm => i for (i, nm) in enumerate(aln.taxa))
+    for tip in 1:nt
+        row = name_to_row[tr.tip_labels[tip]]
+        tp = aln.patterns.tip_partials[row]
+        @inbounds for p in 1:np
+            c = ((p - 1) >>> 6) + 1
+            bit = UInt64(1) << ((p - 1) & 63)
+            any_pos = false
+            for s in 1:ns
+                if tp[s, p] > 0.0
+                    d[s, c, tip] |= bit
+                    any_pos = true
+                end
+            end
+            if !any_pos
+                for s in 1:ns
+                    d[s, c, tip] |= bit
+                end
+            end
+        end
+    end
+    return GeneralBitPlaneFitchCache(ns, nchunks, np, last_mask, copy(aln.patterns.weights), d, u, zeros(UInt64, ns), Int[], falses(ntot))
+end
+
+function build_fitch_attach_cache(aln::SiteAlignment, tr::TimeTree)::AbstractFitchAttachCache
+    if aln.alphabet isa DNAAlphabet
+        return build_bitplane_fitch_cache(aln, tr)
+    else
+        return build_general_bitplane_fitch_cache(aln, tr)
+    end
+end
+
+function build_fitch_attach_cache(alns::AbstractVector{<:SiteAlignment}, tr::TimeTree)::AbstractFitchAttachCache
+    length(alns) == 1 && return build_fitch_attach_cache(alns[1], tr)
+    return MultiPartitionFitchCache(AbstractFitchAttachCache[build_fitch_attach_cache(a, tr) for a in alns])
+end
+
+function _bitplane_fitch_down!(fc::GeneralBitPlaneFitchCache, tr::TimeTree, root_v::Int, skip_p::Int, repl_s::Int)
+    nt = ntips(tr); nc = fc.nchunks; ns = fc.ns
+    d = fc.d; inter = fc.inter; st = fc.stack; vis = fc.vis
+    empty!(st); push!(st, root_v); vis[root_v] = false
+    @inbounds while !isempty(st)
+        v = st[end]
+        if vis[v]
+            pop!(st)
+            if v > nt
+                ch = tr.children[v]
+                c1 = ch[1] == skip_p ? repl_s : ch[1]
+                c2 = ch[2] == skip_p ? repl_s : ch[2]
+                for c in 1:nc
+                    hi = UInt64(0)
+                    for s in 1:ns
+                        iv = d[s, c, c1] & d[s, c, c2]
+                        inter[s] = iv
+                        hi |= iv
+                    end
+                    nhi = ~hi
+                    for s in 1:ns
+                        d[s, c, v] = inter[s] | ((d[s, c, c1] | d[s, c, c2]) & nhi)
+                    end
+                end
+            end
+        else
+            vis[v] = true
+            if v > nt
+                ch = tr.children[v]
+                c1 = ch[1] == skip_p ? repl_s : ch[1]
+                c2 = ch[2] == skip_p ? repl_s : ch[2]
+                push!(st, c1); vis[c1] = false
+                push!(st, c2); vis[c2] = false
+            end
+        end
+    end
+end
+
+function _bitplane_fitch_up!(fc::GeneralBitPlaneFitchCache, tr::TimeTree, r_pruned::Int, skip_p::Int, repl_s::Int)
+    nt = ntips(tr); nc = fc.nchunks; ns = fc.ns
+    d = fc.d; u = fc.u; inter = fc.inter; st = fc.stack
+    empty!(st)
+    r_pruned <= nt && return
+    ch_r = tr.children[r_pruned]
+    rc1 = ch_r[1] == skip_p ? repl_s : ch_r[1]
+    rc2 = ch_r[2] == skip_p ? repl_s : ch_r[2]
+    @inbounds for c in 1:nc, s in 1:ns
+        u[s, c, rc1] = d[s, c, rc2]
+        u[s, c, rc2] = d[s, c, rc1]
+    end
+    rc1 > nt && push!(st, rc1)
+    rc2 > nt && push!(st, rc2)
+    @inbounds while !isempty(st)
+        v = pop!(st)
+        ch = tr.children[v]
+        c1 = ch[1] == skip_p ? repl_s : ch[1]
+        c2 = ch[2] == skip_p ? repl_s : ch[2]
+        for c in 1:nc
+            hi1 = UInt64(0)
+            for s in 1:ns
+                iv = u[s, c, v] & d[s, c, c2]
+                inter[s] = iv; hi1 |= iv
+            end
+            nhi1 = ~hi1
+            for s in 1:ns
+                u[s, c, c1] = inter[s] | ((u[s, c, v] | d[s, c, c2]) & nhi1)
+            end
+            hi2 = UInt64(0)
+            for s in 1:ns
+                iv = u[s, c, v] & d[s, c, c1]
+                inter[s] = iv; hi2 |= iv
+            end
+            nhi2 = ~hi2
+            for s in 1:ns
+                u[s, c, c2] = inter[s] | ((u[s, c, v] | d[s, c, c1]) & nhi2)
+            end
+        end
+        c1 > nt && push!(st, c1)
+        c2 > nt && push!(st, c2)
+    end
+end
+
+function _bitplane_fitch_attach_delta(fc::GeneralBitPlaneFitchCache, u_node::Int, v::Int, is_root_edge::Bool)::Float64
+    nc = fc.nchunks; ns = fc.ns
+    d = fc.d; u = fc.u; inter = fc.inter; w = fc.weights; lm = fc.last_mask
+    score = 0.0
+    @inbounds for c in 1:nc
+        cmask = (c == nc) ? lm : typemax(UInt64)
+        hit = UInt64(0)
+        if is_root_edge
+            for s in 1:ns
+                hit |= d[s, c, v] & d[s, c, u_node]
+            end
+        else
+            hi = UInt64(0)
+            for s in 1:ns
+                iv = d[s, c, v] & u[s, c, v]
+                inter[s] = iv; hi |= iv
+            end
+            nhi = ~hi
+            for s in 1:ns
+                mv = inter[s] | ((d[s, c, v] | u[s, c, v]) & nhi)
+                hit |= mv & d[s, c, u_node]
+            end
+        end
+        diff = (~hit) & cmask
+        if diff != UInt64(0)
+            base = (c - 1) << 6
+            while diff != UInt64(0)
+                b = trailing_zeros(diff)
+                score += w[base + b + 1]
+                diff &= diff - UInt64(1)
+            end
+        end
+    end
+    return score
+end
+
+function _bitplane_fitch_down!(fc::MultiPartitionFitchCache, tr::TimeTree, root_v::Int, skip_p::Int, repl_s::Int)
+    for part in fc.parts
+        _bitplane_fitch_down!(part, tr, root_v, skip_p, repl_s)
+    end
+end
+function _bitplane_fitch_up!(fc::MultiPartitionFitchCache, tr::TimeTree, r_pruned::Int, skip_p::Int, repl_s::Int)
+    for part in fc.parts
+        _bitplane_fitch_up!(part, tr, r_pruned, skip_p, repl_s)
+    end
+end
+function _bitplane_fitch_attach_delta(fc::MultiPartitionFitchCache, u_node::Int, v::Int, is_root_edge::Bool)::Float64
+    s = 0.0
+    for part in fc.parts
+        s += _bitplane_fitch_attach_delta(part, u_node, v, is_root_edge)
+    end
+    return s
 end
 
 function build_bitplane_fitch_cache(aln::SiteAlignment{DNAAlphabet}, tr::TimeTree)
@@ -185,7 +387,10 @@ mutable struct LorentzSPROperator <: AbstractPhyloOperator
     zanella_k::Int
     zanella_prob::Float64
     zanella_gamma::Float64
-    fitch_bp::Union{Nothing, BitPlaneFitchCache}
+    full_fitch::Bool
+    height_sigma_frac::Float64
+    height_eps::Float64
+    fitch_bp::Union{Nothing, AbstractFitchAttachCache}
     clade_sum::Matrix{Float64}
     z_node::Matrix{Float64}
     in_pruned::Vector{Bool}
@@ -211,14 +416,17 @@ function LorentzSPROperator(
     zanella_k::Int = 0,
     zanella_prob::Float64 = 0.7,
     zanella_gamma::Float64 = 0.5,
-    fitch_bp::Union{Nothing, BitPlaneFitchCache} = nothing
+    full_fitch::Bool = false,
+    height_sigma_frac::Float64 = 0.0,
+    height_eps::Float64 = 0.20,
+    fitch_bp::Union{Nothing, AbstractFitchAttachCache} = nothing
 )
     0.0 <= eps_uniform <= 1.0 || error("eps_uniform must lie in [0, 1], got $eps_uniform")
     d1, nt = size(Z_tips)
     ntot = 2 * nt - 1
     return LorentzSPROperator(
         tree_name, copy(Z_tips), K, beta, eps_uniform, weight, OperatorStats(),
-        rates_name, zanella_k, zanella_prob, zanella_gamma, fitch_bp,
+        rates_name, zanella_k, zanella_prob, zanella_gamma, full_fitch, height_sigma_frac, height_eps, fitch_bp,
         zeros(Float64, d1, ntot), zeros(Float64, d1, ntot), falses(ntot),
         Int[], Float64[], Float64[], Float64[], Bool[],
         Int[], Float64[], Int[], falses(ntot)
@@ -233,9 +441,12 @@ function LorentzSPROperator(
     K::Float64 = 1.0,
     beta::Float64 = 2.5,
     eps_uniform::Union{Nothing, Float64} = nothing,
-    zanella_k::Int = (aln.alphabet isa DNAAlphabet && ntips(tree) >= 6 ? 8 : 0),
+    zanella_k::Int = (ntips(tree) >= 6 ? 8 : 0),
     zanella_prob::Float64 = 0.7,
     zanella_gamma::Float64 = 0.5,
+    full_fitch::Bool = false,
+    height_sigma_frac::Float64 = 0.0,
+    height_eps::Float64 = 0.20,
     rates_name::Union{Nothing, Symbol} = nothing,
     weight::Float64 = 12.0,
     rng::AbstractRNG = MersenneTwister(42)
@@ -247,15 +458,87 @@ function LorentzSPROperator(
     for i in 1:nt
         Z_tips[:, i] .= view(Z_aln, :, idx_map[tree.tip_labels[i]])
     end
-    fbp = (zanella_k >= 2 && aln.alphabet isa DNAAlphabet) ? build_bitplane_fitch_cache(aln, tree) : nothing
+    fbp = ((full_fitch || zanella_k >= 2) && nstates(aln.alphabet) <= 64) ? build_fitch_attach_cache(aln, tree) : nothing
     eps_eff = something(eps_uniform, fbp !== nothing ? 0.20 : 0.0)
     return LorentzSPROperator(
         tree_name, Z_tips;
         K = K, beta = beta, eps_uniform = eps_eff, weight = weight,
         rates_name = rates_name,
         zanella_k = zanella_k, zanella_prob = zanella_prob, zanella_gamma = zanella_gamma,
+        full_fitch = full_fitch, height_sigma_frac = height_sigma_frac, height_eps = height_eps,
         fitch_bp = fbp
     )
+end
+
+function LorentzSPROperator(
+    tree_name::Symbol,
+    alns::AbstractVector{<:SiteAlignment},
+    tree::TimeTree;
+    dim::Int = 4,
+    K::Float64 = 1.0,
+    beta::Float64 = 2.5,
+    eps_uniform::Union{Nothing, Float64} = nothing,
+    zanella_k::Int = (ntips(tree) >= 6 ? 8 : 0),
+    zanella_prob::Float64 = 0.7,
+    zanella_gamma::Float64 = 0.5,
+    full_fitch::Bool = false,
+    height_sigma_frac::Float64 = 0.0,
+    height_eps::Float64 = 0.20,
+    rates_name::Union{Nothing, Symbol} = nothing,
+    weight::Float64 = 12.0,
+    rng::AbstractRNG = MersenneTwister(42)
+)
+    length(alns) == 1 && return LorentzSPROperator(
+        tree_name, alns[1], tree;
+        dim = dim, K = K, beta = beta, eps_uniform = eps_uniform,
+        zanella_k = zanella_k, zanella_prob = zanella_prob, zanella_gamma = zanella_gamma,
+        full_fitch = full_fitch, height_sigma_frac = height_sigma_frac, height_eps = height_eps,
+        rates_name = rates_name, weight = weight, rng = rng
+    )
+    nt = ntips(tree)
+    D_sum = zeros(Float64, nt, nt)
+    w_tot = 0.0
+    for a in alns
+        w_a = Float64(nsites(a))
+        Da = (a.alphabet isa DNAAlphabet && ntaxa(a) <= 256) ? bitpacked_distance_matrix(a) : pairwise_distances(a)
+        idx_map = Dict(t => i for (i, t) in enumerate(a.taxa))
+        perm = [idx_map[lbl] for lbl in tree.tip_labels]
+        @inbounds for j in 1:nt, i in 1:nt
+            D_sum[i, j] += w_a * Da[perm[i], perm[j]]
+        end
+        w_tot += w_a
+    end
+    D_sum ./= max(w_tot, 1.0)
+    Z_tips = hyperbolic_mds(D_sum; dim = dim, K = K)
+    fbp = ((full_fitch || zanella_k >= 2) && all(a -> nstates(a.alphabet) <= 64, alns)) ? build_fitch_attach_cache(alns, tree) : nothing
+    eps_eff = something(eps_uniform, fbp !== nothing ? 0.20 : 0.0)
+    return LorentzSPROperator(
+        tree_name, Z_tips;
+        K = K, beta = beta, eps_uniform = eps_eff, weight = weight,
+        rates_name = rates_name,
+        zanella_k = zanella_k, zanella_prob = zanella_prob, zanella_gamma = zanella_gamma,
+        full_fitch = full_fitch, height_sigma_frac = height_sigma_frac, height_eps = height_eps,
+        fitch_bp = fbp
+    )
+end
+
+@inline function _norm_logcdf_diff(z_lo::Float64, z_hi::Float64)::Float64
+    if z_lo <= 0.0 && z_hi >= 0.0
+        return log(max(cdf(Normal(), z_hi) - cdf(Normal(), z_lo), 1e-300))
+    elseif z_hi < 0.0
+        return logsubexp(logcdf(Normal(), z_hi), logcdf(Normal(), z_lo))
+    else
+        return logsubexp(logcdf(Normal(), -z_lo), logcdf(Normal(), -z_hi))
+    end
+end
+
+@inline function _focused_height_logpdf(x::Float64, mu::Float64, sigma::Float64, lo::Float64, hi::Float64, eta::Float64)::Float64
+    dh = hi - lo
+    z_lo = (lo - mu) / sigma
+    z_hi = (hi - mu) / sigma
+    log_Z = _norm_logcdf_diff(z_lo, z_hi)
+    log_tn = -0.5 * ((x - mu) / sigma)^2 - log(sigma) - 0.5 * log(2.0 * pi) - log_Z
+    return logaddexp(log(1.0 - eta) + log_tn, log(eta) - log(dh))
 end
 
 """
@@ -390,12 +673,24 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
     r_pruned = (p == r) ? s : r
     h_r_pruned = tr.node_heights[r_pruned]
 
-    # 2. Compute z_u and clade midpoints on T \ u
+    # 2. Mark pruned subtree (compute hyperbolic midpoints ONLY when needed)
+    need_lorentz = (op.beta != 0.0) || (!op.full_fitch && op.zanella_k >= 2)
     fill!(op.in_pruned, false)
     op.in_pruned[p] = true
     z_u = view(op.z_node, :, p)
-    _subtree_lorentz_midpoint!(z_u, tr, u, op.Z_tips, op.in_pruned, op.dfs_stack, op.K)
-    _pruned_tree_midpoints!(op, tr, r_pruned, p, s)
+    if need_lorentz
+        _subtree_lorentz_midpoint!(z_u, tr, u, op.Z_tips, op.in_pruned, op.dfs_stack, op.K)
+        _pruned_tree_midpoints!(op, tr, r_pruned, p, s)
+    else
+        empty!(op.dfs_stack); push!(op.dfs_stack, u)
+        @inbounds while !isempty(op.dfs_stack)
+            v = pop!(op.dfs_stack)
+            op.in_pruned[v] = true
+            if v > nt
+                for c in tr.children[v]; push!(op.dfs_stack, c); end
+            end
+        end
+    end
 
     # 3. Collect all valid regraft target edges in T \ u
     empty!(op.cand_nodes); empty!(op.cand_dist); empty!(op.cand_logw); empty!(op.cand_dh); empty!(op.cand_is_root)
@@ -406,7 +701,7 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
     @inbounds for v in 1:ntot
         op.in_pruned[v] && continue
         if v == r_pruned
-            d_uv = lorentz_dist_exact(z_u, view(op.z_node, :, v); K = op.K)
+            d_uv = need_lorentz ? lorentz_dist_exact(z_u, view(op.z_node, :, v); K = op.K) : 0.0
             push!(op.cand_nodes, v); push!(op.cand_dist, d_uv); push!(op.cand_logw, -op.beta * d_uv)
             push!(op.cand_dh, 0.0); push!(op.cand_is_root, true)
             (p == r) && (orig_idx = length(op.cand_nodes))
@@ -415,7 +710,7 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
             pv_eff = (pv == p) ? g : pv
             dh = tr.node_heights[pv_eff] - max(h_u, tr.node_heights[v])
             if dh > 1e-12
-                d_uv = lorentz_dist_exact(z_u, view(op.z_node, :, v); K = op.K)
+                d_uv = need_lorentz ? lorentz_dist_exact(z_u, view(op.z_node, :, v); K = op.K) : 0.0
                 push!(op.cand_nodes, v); push!(op.cand_dist, d_uv); push!(op.cand_logw, -op.beta * d_uv)
                 push!(op.cand_dh, dh); push!(op.cand_is_root, false)
                 (p != r && v == s) && (orig_idx = length(op.cand_nodes))
@@ -426,13 +721,50 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
     ncand = length(op.cand_nodes)
     (ncand >= 2 && orig_idx != 0) || return false
 
-    # 4. Edge selection: closed top-K Bit-Plane Fitch Zanella OR full-tree defensive Lorentz SPR
+    # 4. Edge selection: F1 full-tree Fitch OR E3b top-K Fitch-Zanella OR full Lorentz SPR
     pick_idx = 0
     log_q_edge_fwd = 0.0
     log_q_edge_rev = 0.0
 
-    use_zanella = (op.zanella_k >= 2 && op.fitch_bp !== nothing && rand(rng) < op.zanella_prob)
-    if use_zanella
+    if op.full_fitch && op.fitch_bp !== nothing
+        fc = op.fitch_bp::AbstractFitchAttachCache
+        _bitplane_fitch_down!(fc, tr, u, 0, 0)
+        _bitplane_fitch_down!(fc, tr, r_pruned, p, s)
+        _bitplane_fitch_up!(fc, tr, r_pruned, p, s)
+        max_lw = -Inf
+        @inbounds for j in 1:ncand
+            df = _bitplane_fitch_attach_delta(fc, u, op.cand_nodes[j], op.cand_is_root[j])
+            lw = op.cand_logw[j] - op.zanella_gamma * df
+            op.cand_logw[j] = lw
+            (j != orig_idx && lw > max_lw) && (max_lw = lw)
+        end
+        eps = op.eps_uniform
+        if eps > 0.0 && rand(rng) < eps
+            k_u = rand(rng, 1:(ncand - 1))
+            pick_idx = k_u >= orig_idx ? k_u + 1 : k_u
+        else
+            sum_fwd = 0.0
+            @inbounds for j in 1:ncand; j == orig_idx && continue; sum_fwd += exp(op.cand_logw[j] - max_lw); end
+            u_draw = rand(rng) * sum_fwd; acc_w = 0.0
+            @inbounds for j in 1:ncand
+                j == orig_idx && continue
+                acc_w += exp(op.cand_logw[j] - max_lw)
+                if acc_w >= u_draw; pick_idx = j; break; end
+            end
+            pick_idx == 0 && (pick_idx = (orig_idx == ncand) ? (ncand - 1) : ncand)
+        end
+        max_all = max(max_lw, op.cand_logw[orig_idx])
+        Z_all = 0.0
+        @inbounds for j in 1:ncand; Z_all += exp(op.cand_logw[j] - max_all); end
+        w_orig = exp(op.cand_logw[orig_idx] - max_all); w_pick = exp(op.cand_logw[pick_idx] - max_all)
+        Z_fwd = Z_all - w_orig; Z_rev = Z_all - w_pick
+        (Z_fwd > 0.0 && Z_rev > 0.0) || return false
+        p_unif = 1.0 / (ncand - 1)
+        q_fwd = (1.0 - eps) * (w_pick / Z_fwd) + eps * p_unif
+        q_rev = (1.0 - eps) * (w_orig / Z_rev) + eps * p_unif
+        (q_fwd > 0.0 && q_rev > 0.0) || return false
+        log_q_edge_fwd = log(q_fwd); log_q_edge_rev = log(q_rev)
+    elseif op.zanella_k >= 2 && op.fitch_bp !== nothing && rand(rng) < op.zanella_prob
         K_top = min(op.zanella_k, ncand)
         empty!(op.top_idx)
         for j in 1:ncand; push!(op.top_idx, j); end
@@ -445,7 +777,7 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
         end
         pos_orig == 0 && return false
 
-        fc = op.fitch_bp::BitPlaneFitchCache
+        fc = op.fitch_bp::AbstractFitchAttachCache
         _bitplane_fitch_down!(fc, tr, u, 0, 0)
         _bitplane_fitch_down!(fc, tr, r_pruned, p, s)
         _bitplane_fitch_up!(fc, tr, r_pruned, p, s)
@@ -529,24 +861,38 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
     is_new_root = op.cand_is_root[pick_idx]
     is_orig_root = op.cand_is_root[orig_idx]
 
-    # 5. Sample new attachment height h_new & compute height-density ratio
-    h_new = 0.0; log_q_h_fwd = 0.0
-    if is_new_root
-        ext = -log(max(rand(rng), 1e-300)) / lam_root
-        h_new = h_root_base + ext
-        log_q_h_fwd = log(lam_root) - lam_root * ext
-    else
+    # 5. Sample new attachment height h_new & compute height-density ratio (optional F2 focused)
+    h_new = 0.0; log_q_h_fwd = 0.0; log_q_h_rev = 0.0
+    if !is_new_root && !is_orig_root && op.height_sigma_frac > 0.0
+        sigma_h = max(op.height_sigma_frac * h_r_pruned, 1e-6)
+        eta_h = op.height_eps
         h_lo_new = max(h_u, tr.node_heights[v_new])
-        dh_new = op.cand_dh[pick_idx]
-        h_new = h_lo_new + rand(rng) * dh_new
-        log_q_h_fwd = -log(dh_new)
-    end
-    log_q_h_rev = if is_orig_root
-        ext_old = h_p - h_root_base
-        ext_old > 0.0 || return false
-        log(lam_root) - lam_root * ext_old
+        dh_new = op.cand_dh[pick_idx]; h_hi_new = h_lo_new + dh_new
+        h_lo_orig = max(h_u, tr.node_heights[s])
+        dh_orig = op.cand_dh[orig_idx]; h_hi_orig = h_lo_orig + dh_orig
+        h_new = (rand(rng) < eta_h) ? (h_lo_new + rand(rng) * dh_new) : rand(rng, truncated(Normal(h_p, sigma_h), h_lo_new, h_hi_new))
+        (isfinite(h_new) && h_new > h_lo_new && h_new < h_hi_new) || return false
+        log_q_h_fwd = _focused_height_logpdf(h_new, h_p, sigma_h, h_lo_new, h_hi_new, eta_h)
+        log_q_h_rev = _focused_height_logpdf(h_p, h_new, sigma_h, h_lo_orig, h_hi_orig, eta_h)
+        (isfinite(log_q_h_fwd) && isfinite(log_q_h_rev)) || return false
     else
-        -log(op.cand_dh[orig_idx])
+        if is_new_root
+            ext = -log(max(rand(rng), 1e-300)) / lam_root
+            h_new = h_root_base + ext
+            log_q_h_fwd = log(lam_root) - lam_root * ext
+        else
+            h_lo_new = max(h_u, tr.node_heights[v_new])
+            dh_new = op.cand_dh[pick_idx]
+            h_new = h_lo_new + rand(rng) * dh_new
+            log_q_h_fwd = -log(dh_new)
+        end
+        log_q_h_rev = if is_orig_root
+            ext_old = h_p - h_root_base
+            ext_old > 0.0 || return false
+            log(lam_root) - lam_root * ext_old
+        else
+            -log(op.cand_dh[orig_idx])
+        end
     end
 
     log_hr = (log_q_edge_rev + log_q_h_rev) - (log_q_edge_fwd + log_q_h_fwd)

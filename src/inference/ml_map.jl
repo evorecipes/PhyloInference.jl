@@ -214,6 +214,7 @@ function _fit_point_estimate(
     mode::Symbol,
     optimize_topology::Bool = true,
     use_directional::Union{Nothing, Bool} = nothing,
+    use_spr::Bool = false,
     max_rounds::Int = 10,
     max_lbfgs_iters::Int = 80,
     tol::Float64 = 1e-4
@@ -266,6 +267,24 @@ function _fit_point_estimate(
                     end
                 end
                 if topo_changed
+                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters)
+                end
+            end
+        end
+
+        if !topo_changed && use_spr && optimize_topology
+            for tn in t_names
+                if dag[tn] isa UnrootedTree
+                    topo_changed |= spr_escape_unrooted!(dag, tn; include_prior = include_prior)
+                end
+            end
+            if topo_changed
+                if run_dir
+                    for tn in t_names
+                        directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+                    end
+                    obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35))
+                else
                     obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters)
                 end
             end

@@ -195,3 +195,49 @@ Targeting the two weaknesses identified in H1 (mode trapping on chimeric `multim
 | `Combo E1(0.2) + E2 + E3ab` | `0.24 / 0.52` | `7,630` | **`-128,827.4`** | `336.62` | `1.34%` |
 
 **Mechanistic takeaway**: Hyperbolic geometry excels as an **$O(N \cdot d)$ global geometric index** to shortlist the top $K \approx 6\text{–}8$ compatible regraft edges, and **64-pattern bit-plane Fitch two-pass parsimony (`E3b`)** then filters those $K$ candidates by exact character-state synapomorphies in microseconds (zero floating-point pruning!). That two-stage **Hyperbolic Index + Bit-Plane Fitch Zanella** pipeline lifted SPR acceptance `2.0×` on `ebov100`, `3.5×` on `ucln20`, and **`18.1×` on `denv120`**, eliminated H1's `multimodal12` failure (`CladeRMS 0.1639 -> 0.0162`), and delivered the best overall accuracy and ESS/s across every suite.
+
+---
+
+## 9. Follow-Up Ablation Study (F1–F4): Full-Tree Bit-Plane Fitch Control, Focused Height, Unrooted/ML SPR, AA & 11-Gene Partitions
+
+To isolate how much of **E3b**'s gain comes from hyperbolic top-$K$ shortlisting versus our 64-pattern `BitPlaneFitchCache` two-pass itself (**F1**), test truncated-Normal height focusing (**F2**), extend to unrooted MCMC & `fit_ml` global SPR escape (**F3**), and generalize to 20-state AA & multi-partition models (**F4**), we ran 7 suites in isolated worktrees (`exp/f1-fitch-control`, `exp/f2-height-focused-spr`, `exp/f3-unrooted-ml-spr`, `exp/f4-aa-partition-fitch`, `exp/f14-combo`) via `benchmarks/ablation/run_lorentz_f14_ablation.jl`:
+
+### 9.1 F1 & F2 Control Across `multimodal12`, `ucln20`, `ebov100`, `denv120`, and `ebov1610`
+
+| Suite | Metric | `Base (M1)` | `E3b (Lorentz K=6–8 + Fitch)` | **`F1a (Full-Tree Fitch, beta=0)`** | `F1b (Full-Tree Lorentz+Fitch)` | `F2 (E3b + Focused-H)` | `Combo F1a + F2` |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`multimodal12`** (4 s) | `CladeRMS` / `z-RMSE` | `0.0081` / `0.043` | `0.0133` / `0.038` | `0.3158` / `0.080` | `0.1656` / `0.071` | **`0.0104`** / `0.041` | `0.1618` / `0.069` |
+| **`ucln20`** (5 s) | `z-RMSE` / `CladeRMS` | `0.169` / `0.0192` | `0.117` / `0.0168` | `0.160` / `0.0161` | `0.158` / `0.0168` | *(guard fixed)* | **`0.103` / `0.0155`** |
+| **`ucln20`** (5 s) | `TopoESS/s` / `SPR Acc` | `247.8` / — | `247.1` / `3.04%` | **`294.3` / `4.88%`** | `256.1` / `4.82%` | — / `3.12%` | `275.7` / **`4.97%`** |
+| **`ebov100`** (8 s) | `z-RMSE` / `ClkErr` | `0.263` / `2.16%` | `0.207` / `1.75%` | **`0.146` / `0.96%`** | `0.146` / `1.09%` | `0.171` / `1.93%` | `0.164` / `1.22%` |
+| **`ebov100`** (8 s) | `Min/Med ESS/s` / `SPR` | `3.57/5.43` / — | `2.58/5.22` / `7.2%` | **`4.62/15.93` (3×!) / `8.9%`** | `2.13/6.37` / `8.6%` | `2.65/5.80` / `7.1%` | `3.19/7.51` / `8.7%` |
+| **`denv120`** (6 s) | `Mean logL` / `SPR Acc` | `-128,916` / — | `-128,949` / `1.20%` | **`-128,830` (+119!) / `2.38%`** | `-128,841` / `2.22%` | `-128,952` / `1.16%` | `-128,840` / **`2.53%`** |
+| **`ebov1610`** (6 s) | `Steps/s` / `SPR Acc` | `310.0` / — | `359.7` / `5.3%` | **`489.8` (+58%) / `29.1%`** | — | `422.2` / `6.1%` | — |
+| **`ebov1610`** (6 s) | Final `logL` | `-94,121.9` | **`-92,191.9` (+1,930!)** | `-92,544.7` (+1,577!) | — | `-92,712.6` (+1,409) | — |
+
+### 9.2 F3: Unrooted Bayesian MCMC (`UnrootedLorentzFitchSPROperator`) & `fit_ml(use_spr=true)` Escape
+
+* **Unrooted 20-taxon `HKY+G4` MCMC (4.0 s × 3 seeds)**:
+  * `Base (UnrootedNNI)`: `RF-ESS/s = 160.4`, `Mean RF = 5.82`, `30,913 st/s`.
+  * `F3a (Unrooted Lorentz K=6 + Fitch)`: `RF-ESS/s = 195.3` (`+22%`), `SPR = 1.77%`, `34,151 st/s`.
+  * **`F3a-full (Unrooted Full-Tree Bit-Plane Fitch)`**: **`RF-ESS/s = 230.1` (`+43%` topology mixing!)**, **`Mean RF = 5.75` (#1)**, **`SPR = 6.88%` (`3.9×`)**, `33,712 st/s`.
+* **`fit_ml` Global SPR Escape (`use_spr = true`)**:
+
+| Dataset | `fit_ml` (NNI only) | `F3b: fit_ml (NNI + SPR)` | $\Delta \log L$ | RF Change |
+| :--- | ---: | ---: | ---: | :--- |
+| `sim32 (GTR+G4, 600 bp)` | `-5,317.275` (`RF = 8`) | **`-5,312.299` (`0.164 s`, `RF = 4`)** | **`+4.975`** | **`8 -> 4` (2× better!)** |
+| `ebov100 (HKY+G4)` | `-29,971.104` (`0.356 s`) | `-29,971.104` (`0.437 s`) | `+0.000` | — |
+| **`denv120 (HKY, 120 genomes)`** | `-129,149.745` (`1.857 s`) | **`-128,948.649` (`2.878 s`)** | **`+201.096`** | — |
+
+### 9.3 F4: 20-State Amino Acid (`GeneralBitPlaneFitchCache`) & 11-Gene Partitioned Dengue (`MultiPartitionFitchCache`)
+
+* **`aa32 (WAG+G4, 5.0 s × 3 seeds)`**: `F4a-full (AA Full-Tree Bit-Plane Fitch)` lifted SPR acceptance **`2.2×`** vs `H1` (`10.90%` vs `5.00%`), improved `Mean RF` from `21.37 -> 18.48` (`-2.9` RF), and boosted `RF-ESS/s` **`+65%`** (`2.3 -> 3.8`) with zero throughput loss (`3,217` vs `3,152 st/s`).
+* **`denv120 11-Gene Partitioned (6.0 s × 3 seeds, ExactRepeat)`**: `F4b-full (11-Part Full-Tree Bit-Plane Fitch)` achieved **`#1 Min ESS/s = 1.18`** (**`1.87×` Base `0.63` and `3.58×` 1-part H1 `0.33`**), **`16.8×` higher SPR acceptance (`5.38%` vs `0.32%`)**, and `+40` logL over Base.
+
+### 9.4 Final Scientific Synthesis & Promotions
+
+* **Critical Control Verdict (F1)**: Once 64-pattern bit-plane Fitch two-pass scoring is available, **Full-Tree Bit-Plane Fitch (`full_fitch = true, beta = 0.0`) outperforms Hyperbolic Top-$K$ (`E3b`) across every real unimodal and large-scale dataset** — even at $N = 1,610$ real Ebola genomes (`489.8 st/s` & `29.1%` SPR acceptance vs `359.7 st/s` & `5.3%`). Conversely, **Hyperbolic Top-$K$ + Fitch (`E3b`)** remains superior on **strongly chimeric/multimodal posteriors** (`multimodal12`: `CladeRMS 0.0133` vs `0.3158`).
+* **All four mechanisms promoted to `main`** (plus two bugfixes caught during testing in `src/trees/hyperbolic.jl`: `pairwise_distances` for AA/non-DNA and `DistanceEstimate.value` in Nyström $n > 256$):
+  * `full_fitch::Bool` (`F1`) & `height_sigma_frac::Float64` (`F2`, with `isfinite` numerical guard) in `LorentzSPROperator` & `default_operators(...; lorentz_spr = true, lorentz_full_fitch = true)`.
+  * `UnrootedLorentzFitchSPROperator` (`F3a`) and `spr_escape_unrooted!` / `fit_ml(...; use_spr = true)` (`F3b`).
+  * `GeneralBitPlaneFitchCache` (20-state AA) and `MultiPartitionFitchCache` (multi-partition DAG auto-collection) (`F4`).

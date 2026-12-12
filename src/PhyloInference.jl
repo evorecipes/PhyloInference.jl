@@ -126,6 +126,8 @@ export AbstractAlphabet,
        decode_lorentz_tree,
        decode_lorentz_timetree,
        LorentzSPROperator,
+       UnrootedLorentzFitchSPROperator,
+       spr_escape_unrooted!,
        recenter_lorentz_spr!,
        bipartitions,
        rf_distance,
@@ -417,6 +419,7 @@ include("inference/operators.jl")
 include("inference/bactrian_operators.jl")
 include("inference/locally_balanced.jl")
 include("inference/lorentz_spr.jl")
+include("inference/unrooted_lorentz_spr.jl")
 include("inference/hmc.jl")
 include("inference/ml_map.jl")
 include("inference/mcmc.jl")
