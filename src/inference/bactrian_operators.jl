@@ -1127,6 +1127,7 @@ function step_operator!(op::UCLNNonCenteredHMCOperator, dag::ModelDAG, rng::Abst
         end
         lp_cur = _ucln_ncp_lp_and_grad!(g, q, active, r_idx, tr, r_old, r_buf, grad_subs_buf, mean_dist, sd_dist, ctmc_nodes)
         if !isfinite(lp_cur)
+            mark_all_dirty!(tr)
             return false
         end
         if lf < op.n_leapfrog
@@ -1163,6 +1164,455 @@ function step_operator!(op::UCLNNonCenteredHMCOperator, dag::ModelDAG, rng::Abst
         op.stats.accepted += 1
         return true
     else
+        mark_all_dirty!(tr)
+        return false
+    end
+end
+
+# ==============================================================================
+# J2a: Zero-Pruning Coordinated Subtree-Height + Branch-Rate Scale Operator
+# ==============================================================================
+
+"""
+    CoordinatedSubtreeRateOperator(tree_name, rates_name; delta = 0.20, m = 0.95, weight = 8.0)
+
+Zero-pruning multi-node coordinated height/rate operator for `UncorrelatedRelaxedClock`.
+Picks a random internal node `u` (including the root) and scales ALL internal node
+heights in `u`'s subtree by `c = exp(w)` (`h'_v = c * h_v`), while compensating EVERY
+affected branch rate (`r'_k = r_k * (bl_k / bl'_k)`) so that expected branch
+substitutions `bl'_k * r'_k == bl_k * r_k` remain strictly invariant across the entire
+tree (requiring ZERO sequence pruning).
+
+Exact log-Hastings ratio (lower-triangular Jacobian):
+`log_hr = |S_int| * log(c) + sum_{k in E_changed} log(bl_k / bl'_k)`.
+"""
+mutable struct CoordinatedSubtreeRateOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    rates_name::Symbol
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+CoordinatedSubtreeRateOperator(
+    tree_name::Symbol, rates_name::Symbol;
+    delta::Float64 = 0.20, m::Float64 = 0.95, weight::Float64 = 8.0
+) = CoordinatedSubtreeRateOperator(tree_name, rates_name, delta, m, weight, OperatorStats())
+
+function step_operator!(op::CoordinatedSubtreeRateOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    nt = ntips(tr)
+    ntot = ntotal_nodes(tr)
+    ntot > nt || return false
+    r = root_node(tr)
+    rates_old = dag[op.rates_name]::Vector{Float64}
+    length(rates_old) == ntot || return false
+
+    u = rand(rng, (nt + 1):ntot)
+    w_draw = op.delta * bactrian_draw(rng, op.m)
+    c = exp(w_draw)
+    (isfinite(c) && c > 1e-6 && c < 1e6) || return false
+
+    # Collect internal nodes in u's subtree
+    sub_int = Int[u]
+    idx = 1
+    @inbounds while idx <= length(sub_int)
+        v = sub_int[idx]
+        idx += 1
+        for ch in tr.children[v]
+            if ch > nt
+                push!(sub_int, ch)
+            end
+        end
+    end
+
+    # Check parent bound if u is non-root
+    if u != r
+        p_u = tr.parent[u]
+        h_pu = tr.node_heights[p_u]
+        h_u_new = c * tr.node_heights[u]
+        (h_u_new > 1e-12 && h_pu - h_u_new > 1e-12) || return false
+    end
+
+    # Validate tip-child bounds and prepare rate compensations
+    rates_new = copy(rates_old)
+    log_hr = length(sub_int) * w_draw
+
+    if u != r
+        p_u = tr.parent[u]
+        h_pu = tr.node_heights[p_u]
+        bl_u_old = h_pu - tr.node_heights[u]
+        bl_u_new = h_pu - c * tr.node_heights[u]
+        (bl_u_old > 1e-12 && bl_u_new > 1e-12) || return false
+        ratio_u = bl_u_old / bl_u_new
+        ru_new = rates_old[u] * ratio_u
+        (isfinite(ru_new) && ru_new > 1e-12 && ru_new < 1e4) || return false
+        rates_new[u] = ru_new
+        log_hr += log(ratio_u)
+    end
+
+    @inbounds for v in sub_int
+        hv_old = tr.node_heights[v]
+        hv_new = c * hv_old
+        for ch in tr.children[v]
+            if ch > nt
+                # Internal-to-internal edge: bl'_ch = c * bl_ch => r'_ch = r_ch / c
+                rch_new = rates_old[ch] / c
+                (isfinite(rch_new) && rch_new > 1e-12 && rch_new < 1e4) || return false
+                rates_new[ch] = rch_new
+                log_hr -= w_draw
+            else
+                # Tip-child boundary edge: bl'_ch = hv_new - h_ch
+                h_ch = tr.node_heights[ch]
+                bl_old = hv_old - h_ch
+                bl_new = hv_new - h_ch
+                (bl_old > 1e-12 && bl_new > 1e-12) || return false
+                ratio_ch = bl_old / bl_new
+                rch_new = rates_old[ch] * ratio_ch
+                (isfinite(rch_new) && rch_new > 1e-12 && rch_new < 1e4) || return false
+                rates_new[ch] = rch_new
+                log_hr += log(ratio_ch)
+            end
+        end
+    end
+
+    # Zero-pruning evaluation (expected substitutions bl_k * r_k invariant on all branches)
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    @inbounds for v in sub_int
+        tr.node_heights[v] *= c
+    end
+    sync_branch_lengths!(tr)
+
+    tnd = dag.nodes[op.tree_name]::StochasticNode
+    tnd.dirty = true
+    rnd = dag.nodes[op.rates_name]::StochasticNode
+    rnd.value = rates_new
+    rnd.dirty = true
+
+    for dname in dag.descendants[op.rates_name]
+        dnd = dag.nodes[dname]
+        if dnd isa DeterministicNode
+            dnd.value = dnd.fn(dag)
+            dnd.dirty = false
+        elseif dnd isa StochasticNode
+            if dnd.last_dist isa PhyloCTMC
+                dnd.last_dist = dnd.dist_fn(dag)
+            else
+                dnd.dirty = true
+            end
+        end
+    end
+    for dname in dag.descendants[op.tree_name]
+        dnd = dag.nodes[dname]
+        if dnd isa DeterministicNode
+            dnd.value = dnd.fn(dag)
+            dnd.dirty = false
+        elseif dnd isa StochasticNode
+            if dnd.last_dist isa PhyloCTMC
+                dnd.last_dist = dnd.dist_fn(dag)
+            else
+                dnd.dirty = true
+            end
+        end
+    end
+    tnd.logp = _eval_stochastic_logp(tnd, dag)
+    tnd.dirty = false
+    rnd.logp = _eval_stochastic_logp(rnd, dag)
+    rnd.dirty = false
+    for name in dag.order
+        nd = dag.nodes[name]
+        if nd isa StochasticNode && nd.dirty && !(nd.last_dist isa PhyloCTMC)
+            nd.logp = _eval_stochastic_logp(nd, dag)
+            nd.dirty = false
+        end
+    end
+
+    lj_new = logjoint(dag)
+    if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + log_hr)
+        op.stats.accepted += 1
+        return true
+    else
+        rollback!(dag)
+        return false
+    end
+end
+
+# ==============================================================================
+# J2b: Joint Symplectic HMC over (Tree Heights, UCLN Mean/Stdev, Branch Rates)
+# ==============================================================================
+
+"""
+    UCLNJointHeightRateHMCOperator(tree_name, rates_name, mean_name, stdev_name;
+                                   n_leapfrog = 4, step_size = 0.12, weight = 4.0)
+
+Exact symplectic Hamiltonian Monte Carlo operator updating ALL internal node heights
+(`TimeTreeHeightBijector`) AND ALL non-centered relaxed-clock coordinates
+`(η = log(ucld_mean), τ = log(ucld_stdev), z_1, ..., z_m)` simultaneously using ONE
+single \$O(N)\$ fused SIMD sequence-likelihood adjoint pass plus analytical coalescent /
+birth-death tree-prior height gradients per leapfrog step.
+"""
+mutable struct UCLNJointHeightRateHMCOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    rates_name::Symbol
+    mean_name::Symbol
+    stdev_name::Symbol
+    n_leapfrog::Int
+    step_size::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+UCLNJointHeightRateHMCOperator(
+    tree_name::Symbol, rates_name::Symbol, mean_name::Symbol, stdev_name::Symbol;
+    n_leapfrog::Int = 4, step_size::Float64 = 0.12, weight::Float64 = 4.0
+) = UCLNJointHeightRateHMCOperator(tree_name, rates_name, mean_name, stdev_name, n_leapfrog, step_size, weight, OperatorStats())
+
+function _ucln_joint_hr_lp_and_grad!(
+    grad_q::Vector{Float64},
+    q::Vector{Float64},
+    bj::TimeTreeHeightBijector,
+    active::Vector{Int},
+    r_idx::Int,
+    tr_work::TimeTree,
+    tree_prior::AbstractTreePrior,
+    r_base::Vector{Float64},
+    r_buf::Vector{Float64},
+    grad_subs_buf::Vector{Float64},
+    grad_h_buf::Vector{Float64},
+    mean_dist::UnivariateDistribution,
+    sd_dist::UnivariateDistribution,
+    ctmc_nodes::Vector{StochasticNode}
+)::Float64
+    ni = bj.ninternal
+    nt = ntips(tr_work)
+    ntot = ntotal_nodes(tr_work)
+    eta = q[ni + 1]
+    tau = q[ni + 2]
+    (isfinite(eta) && isfinite(tau) && eta > -25.0 && eta < 8.0 && tau > -12.0 && tau < 3.0) || return -Inf
+    m_val = exp(eta)
+    s_val = exp(tau)
+    (m_val > minimum(mean_dist) && m_val < maximum(mean_dist)) || return -Inf
+    (s_val > minimum(sd_dist) && s_val < maximum(sd_dist)) || return -Inf
+
+    # Bounds check on unconstrained heights to avoid clamping flat plateaus
+    @inbounds for idx in 1:ni
+        zi = q[idx]
+        (isfinite(zi) && abs(zi) < 19.5) || return -Inf
+    end
+    lj_h = decode_heights!(tr_work, bj, q, 1)
+    isfinite(lj_h) || return -Inf
+
+    fill!(grad_h_buf, 0.0)
+    lp_tree = tree_logpdf_and_height_gradient!(grad_h_buf, tree_prior, tr_work)
+    isfinite(lp_tree) || return -Inf
+
+    mu = eta - 0.5 * s_val * s_val
+    copyto!(r_buf, r_base)
+    m_act = length(active)
+    lp_z = 0.0
+    @inbounds for i in 1:m_act
+        zi = q[ni + 2 + i]
+        (isfinite(zi) && abs(zi) < 40.0) || return -Inf
+        lr = mu + s_val * zi
+        (lr > -40.0 && lr < 20.0) || return -Inf
+        r_buf[active[i]] = exp(lr)
+        lp_z -= 0.5 * zi * zi
+    end
+
+    clk = UncorrelatedRelaxedClock(r_buf, LogNormal(mu, s_val))
+    ll_tot = 0.0
+    fill!(grad_subs_buf, 0.0)
+    tmp_gs = length(ctmc_nodes) > 1 ? similar(grad_subs_buf) : grad_subs_buf
+    for lnd in ctmc_nodes
+        dist = lnd.last_dist::PhyloCTMC
+        if lnd.cache === nothing
+            lnd.cache = make_likelihood_cache(dist.backend, lnd.value, tr_work, dist.sub_model, dist.rate_model)
+        end
+        ll_i = loglikelihood_and_branch_gradient!(tmp_gs, lnd.cache, tr_work, dist.sub_model, dist.rate_model, clk)
+        isfinite(ll_i) || return -Inf
+        ll_tot += ll_i
+        if tmp_gs !== grad_subs_buf
+            @inbounds for k in eachindex(grad_subs_buf)
+                grad_subs_buf[k] += tmp_gs[k]
+            end
+        end
+    end
+
+    # Accumulate sequence-likelihood height gradients: ∂ll/∂h_p += g_s[k]*r[k], ∂ll/∂h_k -= g_s[k]*r[k]
+    @inbounds for k in 1:ntot
+        k == r_idx && continue
+        p = tr_work.parent[k]
+        g_bl = grad_subs_buf[k] * r_buf[k]
+        grad_h_buf[p] += g_bl
+        if k > nt
+            grad_h_buf[k] -= g_bl
+        end
+    end
+    pullback_heights!(grad_q, 1, bj, tr_work, grad_h_buf, q; include_jacobian = true)
+
+    lp_eta = logpdf(mean_dist, m_val) + eta
+    lp_tau = logpdf(sd_dist, s_val) + tau
+    (isfinite(lp_eta) && isfinite(lp_tau)) || return -Inf
+
+    g_eta_prior = ForwardDiff.derivative(e -> logpdf(mean_dist, exp(e)) + e, eta)
+    g_tau_prior = ForwardDiff.derivative(t -> logpdf(sd_dist, exp(t)) + t, tau)
+    (isfinite(g_eta_prior) && isfinite(g_tau_prior)) || return -Inf
+
+    sum_glogr = 0.0
+    sum_glogr_zms = 0.0
+    @inbounds for i in 1:m_act
+        k = active[i]
+        zi = q[ni + 2 + i]
+        g_logr = (k == r_idx) ? 0.0 : (grad_subs_buf[k] * tr_work.branch_length[k] * r_buf[k])
+        sum_glogr += g_logr
+        sum_glogr_zms += g_logr * (zi - s_val)
+        grad_q[ni + 2 + i] = s_val * g_logr - zi
+    end
+    @inbounds grad_q[ni + 1] = g_eta_prior + sum_glogr
+    @inbounds grad_q[ni + 2] = g_tau_prior + s_val * sum_glogr_zms
+
+    return ll_tot + lp_tree + lj_h + lp_eta + lp_tau + lp_z
+end
+
+function step_operator!(op::UCLNJointHeightRateHMCOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    r_idx = root_node(tr)
+    m_old = Float64(dag[op.mean_name])
+    s_old = Float64(dag[op.stdev_name])
+    (m_old > 0.0 && s_old > 0.0) || return false
+    r_old = dag[op.rates_name]::Vector{Float64}
+    n = length(r_old)
+
+    tnd = dag.nodes[op.tree_name]::StochasticNode
+    mnd = dag.nodes[op.mean_name]::StochasticNode
+    snd = dag.nodes[op.stdev_name]::StochasticNode
+    rnd = dag.nodes[op.rates_name]::StochasticNode
+    (tnd.last_dist isa AbstractTreePrior && mnd.last_dist isa UnivariateDistribution && snd.last_dist isa UnivariateDistribution) || return false
+    tree_prior = tnd.last_dist::AbstractTreePrior
+    mean_dist = mnd.last_dist::UnivariateDistribution
+    sd_dist = snd.last_dist::UnivariateDistribution
+
+    # Verify tree has no other non-CTMC stochastic descendants
+    ctmc_nodes = StochasticNode[]
+    for dname in dag.descendants[op.rates_name]
+        dnd = dag.nodes[dname]
+        if dnd isa StochasticNode && dnd.clamped && dnd.last_dist isa PhyloCTMC
+            push!(ctmc_nodes, dnd)
+        end
+    end
+    isempty(ctmc_nodes) && return false
+
+    bj = TimeTreeHeightBijector(tr)
+    ni = bj.ninternal
+    skip_root = rnd.last_dist isa BranchRatePrior
+    active = skip_root ? [k for k in 1:n if k != r_idx] : collect(1:n)
+    m_act = length(active)
+    dim = ni + 2 + m_act
+
+    eta0 = log(m_old)
+    tau0 = log(s_old)
+    mu0 = eta0 - 0.5 * s_old * s_old
+    q0 = Vector{Float64}(undef, dim)
+    encode_heights!(q0, 1, bj, tr)
+    q0[ni + 1] = eta0
+    q0[ni + 2] = tau0
+    @inbounds for i in 1:m_act
+        rk = r_old[active[i]]
+        (rk > 0.0 && isfinite(rk)) || return false
+        q0[ni + 2 + i] = (log(rk) - mu0) / s_old
+    end
+
+    # Fixed state-independent diagonal inverse-mass preconditioner matching Fisher scale:
+    # global root height (idx 1) and global clock mean (ni+1) couple to all branches;
+    # stdev (ni+2) couples to O(m_act); local heights & non-centered z_r are O(1).
+    inv_m = ones(Float64, dim)
+    inv_m[1] = 1.0 / max(10.0, 2.0 * ni)
+    inv_m[ni + 1] = 1.0 / max(10.0, 4.0 * m_act)
+    inv_m[ni + 2] = 1.0 / max(4.0, 0.5 * m_act)
+
+    tr_work = deepcopy(tr)
+    r_buf = copy(r_old)
+    grad_subs_buf = zeros(Float64, n)
+    grad_h_buf = zeros(Float64, n)
+    g0 = zeros(Float64, dim)
+
+    lp0 = _ucln_joint_hr_lp_and_grad!(
+        g0, q0, bj, active, r_idx, tr_work, tree_prior, r_old, r_buf,
+        grad_subs_buf, grad_h_buf, mean_dist, sd_dist, ctmc_nodes
+    )
+    if !isfinite(lp0)
+        mark_all_dirty!(tr)
+        return false
+    end
+
+    p0 = Vector{Float64}(undef, dim)
+    K0 = 0.0
+    @inbounds for i in 1:dim
+        pi = randn(rng) / sqrt(inv_m[i])
+        p0[i] = pi
+        K0 += 0.5 * inv_m[i] * pi * pi
+    end
+    H0 = -lp0 + K0
+
+    eps = op.step_size * (0.85 + 0.30 * rand(rng))
+    q = copy(q0)
+    p = copy(p0)
+    g = copy(g0)
+
+    @inbounds for i in 1:dim
+        p[i] += 0.5 * eps * g[i]
+    end
+    lp_cur = lp0
+    for lf in 1:op.n_leapfrog
+        @inbounds for i in 1:dim
+            q[i] += eps * inv_m[i] * p[i]
+        end
+        lp_cur = _ucln_joint_hr_lp_and_grad!(
+            g, q, bj, active, r_idx, tr_work, tree_prior, r_old, r_buf,
+            grad_subs_buf, grad_h_buf, mean_dist, sd_dist, ctmc_nodes
+        )
+        if !isfinite(lp_cur)
+            mark_all_dirty!(tr)
+            return false
+        end
+        if lf < op.n_leapfrog
+            @inbounds for i in 1:dim
+                p[i] += eps * g[i]
+            end
+        end
+    end
+    @inbounds for i in 1:dim
+        p[i] += 0.5 * eps * g[i]
+    end
+
+    K1 = 0.0
+    @inbounds for i in 1:dim
+        K1 += 0.5 * inv_m[i] * p[i] * p[i]
+    end
+    H1 = -lp_cur + K1
+
+    if isfinite(H1) && log(rand(rng)) < (H0 - H1)
+        m_new = exp(q[ni + 1])
+        s_new = exp(q[ni + 2])
+        mu_new = q[ni + 1] - 0.5 * s_new * s_new
+        r_new = copy(r_old)
+        @inbounds for i in 1:m_act
+            r_new[active[i]] = exp(mu_new + s_new * q[ni + 2 + i])
+        end
+        checkpoint!(dag)
+        copyto!(tr.node_heights, tr_work.node_heights)
+        sync_branch_lengths!(tr)
+        set_value!(dag, op.mean_name, m_new)
+        set_value!(dag, op.stdev_name, s_new)
+        set_value!(dag, op.rates_name, r_new)
+        mark_all_dirty!(tr)
+        evaluate!(dag; force_full = true)
+        op.stats.accepted += 1
+        return true
+    else
+        mark_all_dirty!(tr)
         return false
     end
 end
@@ -1533,6 +1983,8 @@ tune_operator!(op::BactrianTreeScaleOperator, ar::Float64) = (op.delta = _adapt_
 tune_operator!(op::UCLNStdevRescaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.30, lo=0.01, hi=2.0))
 tune_operator!(op::UCLNRateSwapOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
 tune_operator!(op::UCLNNonCenteredHMCOperator, ar::Float64) = (op.step_size = _adapt_scale(op.step_size, ar; target=0.65, lo=0.005, hi=1.5))
+tune_operator!(op::CoordinatedSubtreeRateOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
+tune_operator!(op::UCLNJointHeightRateHMCOperator, ar::Float64) = (op.step_size = _adapt_scale(op.step_size, ar; target=0.65, lo=0.002, hi=1.5))
 tune_operator!(op::SkygridBlockOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.55, lo=0.02, hi=2.5))
 tune_operator!(op::BactrianUpDownOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
 tune_operator!(op::BactrianSubtreeSlideOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.25, lo=1e-4, hi=50.0))
