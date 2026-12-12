@@ -1009,3 +1009,300 @@ function date_unrooted_tree(
     sync_branch_lengths!(tr_out)
     return tr_out
 end
+
+# ==============================================================================
+# H4: Root-to-Tip Clock-Signal & Outlier QC Diagnostic (`clock_signal_check`)
+# ==============================================================================
+
+"""
+    ClockSignalReport
+
+Result of [`clock_signal_check`](@ref) — TempEst-style root-to-tip regression
+and robust MAD-based clock-outlier quality control for heterochronous datasets.
+
+Fields:
+- `slope`: OLS evolutionary rate estimate (substitutions / site / time-unit)
+- `intercept`: OLS regression intercept
+- `correlation`: Pearson correlation `r` between tip sampling dates and root-to-tip divergence
+- `r2`: coefficient of determination `r^2`
+- `tmrca_est`: estimated root date (`-intercept / slope` when `slope > 0`, else `NaN`)
+- `root_to_tip`: per-tip root-to-tip genetic distances (aligned with `tr.tip_labels`)
+- `residuals`: OLS regression residuals `d_i - (intercept + slope * t_i)`
+- `z_scores`: robust MAD-based standardized residuals (falls back to classical SD if `MAD == 0`)
+- `outlier_indices`: tip indices with `|z_scores[i]| > z_thresh`
+- `outlier_taxa`: taxon labels of flagged clock outliers
+- `best_root`: selected root node index (`UnrootedTree` optimal node or fixed `root_node(tr)`)
+- `signal_quality`: `:strong` (`r2 >= 0.25`, `slope > 0`), `:moderate` (`r2 >= 0.05`, `slope > 0`), `:weak` (`slope > 0`), or `:none`
+- `n_tips`: number of tips
+- `date_span`: `maximum(tip_dates) - minimum(tip_dates)`
+"""
+struct ClockSignalReport
+    slope::Float64
+    intercept::Float64
+    correlation::Float64
+    r2::Float64
+    tmrca_est::Float64
+    root_to_tip::Vector{Float64}
+    residuals::Vector{Float64}
+    z_scores::Vector{Float64}
+    outlier_indices::Vector{Int}
+    outlier_taxa::Vector{String}
+    best_root::Int
+    signal_quality::Symbol
+    n_tips::Int
+    date_span::Float64
+end
+
+function Base.show(io::IO, r::ClockSignalReport)
+    print(io, "ClockSignalReport(signal=:$(r.signal_quality), r=$(round(r.correlation, digits=4)), R2=$(round(r.r2, digits=4)), slope=$(round(r.slope, sigdigits=4)), tmrca=$(isfinite(r.tmrca_est) ? round(r.tmrca_est, digits=2) : NaN), outliers=$(length(r.outlier_indices))/$(r.n_tips))")
+end
+
+function _root_to_tip_regression(
+    dt::Vector{Float64},
+    dates::Vector{Float64},
+    tip_labels::Vector{String},
+    best_root::Int,
+    z_thresh::Float64
+)::ClockSignalReport
+    nt = length(dates)
+    date_span = maximum(dates) - minimum(dates)
+    d_mean = mean(dates)
+    dt_mean = mean(dt)
+    d_ss = 0.0
+    dt_ss = 0.0
+    cov = 0.0
+    @inbounds for i in 1:nt
+        dx = dates[i] - d_mean
+        dy = dt[i] - dt_mean
+        d_ss += dx * dx
+        dt_ss += dy * dy
+        cov += dx * dy
+    end
+
+    if d_ss > 1e-12 && dt_ss > 1e-12
+        slope = cov / d_ss
+        intercept = dt_mean - slope * d_mean
+        corr = clamp(cov / sqrt(d_ss * dt_ss), -1.0, 1.0)
+        r2 = corr * corr
+    else
+        slope = 0.0
+        intercept = dt_mean
+        corr = 0.0
+        r2 = 0.0
+    end
+
+    tmrca_est = slope > 1e-12 ? (-intercept / slope) : NaN
+    residuals = Vector{Float64}(undef, nt)
+    @inbounds for i in 1:nt
+        residuals[i] = dt[i] - (intercept + slope * dates[i])
+    end
+
+    # Robust MAD-based standardized residuals (0.67448975 = Phi^{-1}(0.75)).
+    # Floor the scale at `scale_floor` so exact-clock NJ rounding noise never
+    # triggers false positives while single extreme outliers cannot mask themselves
+    # by inflating classical SD.
+    scale_floor = max(1e-6, 1e-3 * dt_mean)
+    med_res = median(residuals)
+    abs_dev = [abs(r - med_res) for r in residuals]
+    mad_val = median(abs_dev)
+    robust_sd = max(mad_val / 0.6744897501960817, scale_floor)
+    z_scores = Vector{Float64}(undef, nt)
+    inv_scale = 1.0 / robust_sd
+    @inbounds for i in 1:nt
+        z_scores[i] = (residuals[i] - med_res) * inv_scale
+    end
+
+    outlier_indices = findall(z -> abs(z) > z_thresh, z_scores)
+    outlier_taxa = tip_labels[outlier_indices]
+    signal_quality = if slope > 0.0 && r2 >= 0.25
+        :strong
+    elseif slope > 0.0 && r2 >= 0.05
+        :moderate
+    elseif slope > 0.0 && r2 > 0.0
+        :weak
+    else
+        :none
+    end
+
+    return ClockSignalReport(
+        slope, intercept, corr, r2, tmrca_est,
+        dt, residuals, z_scores, outlier_indices, outlier_taxa,
+        best_root, signal_quality, nt, date_span
+    )
+end
+
+"""
+    clock_signal_check(tr::UnrootedTree, tip_dates::AbstractVector{<:Real};
+                       z_thresh::Float64 = 3.0, max_candidates::Int = 250) -> ClockSignalReport
+    clock_signal_check(tr::AbstractPhyloTree, tip_dates::AbstractVector{<:Real};
+                       branch_rates::Union{Nothing, AbstractVector{<:Real}} = nothing,
+                       z_thresh::Float64 = 3.0) -> ClockSignalReport
+    clock_signal_check(aln::SiteAlignment, tip_dates::AbstractVector{<:Real};
+                       rng::AbstractRNG = MersenneTwister(42),
+                       z_thresh::Float64 = 3.0) -> ClockSignalReport
+
+Evaluate TempEst-style temporal clock signal and detect molecular-clock outlier taxa
+via OLS root-to-tip divergence vs sampling-date regression and robust MAD z-scores.
+
+For an `UnrootedTree`, sweeps internal nodes (up to `max_candidates`) to locate the
+best-fitting root maximizing Pearson correlation `r` between tip date and root-to-tip
+genetic distance. For a `RootedTree` or `TimeTree`, measures root-to-tip distances from
+`root_node(tr)` (optionally weighted by `branch_rates`).
+"""
+function clock_signal_check(
+    tr::UnrootedTree,
+    tip_dates::AbstractVector{<:Real};
+    z_thresh::Float64 = 3.0,
+    max_candidates::Int = 350
+)::ClockSignalReport
+    nt = ntips(tr)
+    length(tip_dates) == nt || error("tip_dates length ($(length(tip_dates))) != ntips ($nt)")
+    dates = Float64.(tip_dates)
+    ntot = ntotal_nodes(tr)
+
+    adj = [Tuple{Int, Float64}[] for _ in 1:ntot]
+    int_edges = Tuple{Int, Int, Float64}[]
+    all_edges = Tuple{Int, Int, Float64}[]
+    r_u = root_node(tr)
+    for u in 1:ntot
+        u == r_u && continue
+        p = tr.parent[u]
+        w = max(tr.branch_length[u], 0.0)
+        push!(adj[u], (p, w)); push!(adj[p], (u, w))
+        push!(all_edges, (p, u, w))
+        if p > nt && u > nt
+            push!(int_edges, (p, u, w))
+        end
+    end
+    edges = isempty(int_edges) ? all_edges : int_edges
+
+    cand_edges = length(edges) <= max_candidates ? edges :
+                 edges[round.(Int, range(1, length(edges); length=max_candidates))]
+    dist = Vector{Float64}(undef, ntot)
+    side = Vector{Int8}(undef, ntot)
+    stack = Int[]
+    best_root = r_u
+    best_corr = -Inf
+    best_dt = zeros(Float64, nt)
+
+    d_mean = mean(dates)
+    d_centered = dates .- d_mean
+    d_ss = sum(x * x for x in d_centered)
+
+    for (u_ep, v_ep, w) in cand_edges
+        # Single BFS from u_ep tracking which nodes are behind v_ep (side = -1) vs u_ep (side = +1)
+        fill!(dist, -1.0)
+        dist[u_ep] = 0.0
+        side[u_ep] = Int8(1)
+        empty!(stack); push!(stack, u_ep)
+        while !isempty(stack)
+            curr = pop!(stack)
+            dc = dist[curr]
+            sc = side[curr]
+            @inbounds for (nb, len) in adj[curr]
+                if dist[nb] < 0.0
+                    dist[nb] = dc + len
+                    side[nb] = (curr == u_ep && nb == v_ep) ? Int8(-1) : sc
+                    push!(stack, nb)
+                end
+            end
+        end
+
+        if d_ss > 1e-12
+            # d_i(x) = a_i + b_i * x for x in [0, 1], where a_i = dist[i], b_i = side[i] * w
+            a_mean = 0.0
+            b_mean = 0.0
+            @inbounds for i in 1:nt
+                a_mean += dist[i]
+                b_mean += Float64(side[i]) * w
+            end
+            a_mean /= nt
+            b_mean /= nt
+
+            C0 = 0.0; C1 = 0.0
+            V0 = 0.0; V1 = 0.0; V2 = 0.0
+            @inbounds for i in 1:nt
+                ac = dist[i] - a_mean
+                bc = Float64(side[i]) * w - b_mean
+                dc = d_centered[i]
+                C0 += dc * ac
+                C1 += dc * bc
+                V0 += ac * ac
+                V1 += ac * bc
+                V2 += bc * bc
+            end
+
+            # Exact analytical stationary point of r(x) = (C0 + C1*x) / sqrt(d_ss*(V0 + 2*V1*x + V2*x^2))
+            denom = C1 * V1 - C0 * V2
+            x_star = abs(denom) > 1e-30 ? clamp((C0 * V1 - C1 * V0) / denom, 0.0, 1.0) : 0.5
+            for x in (0.0, x_star, 1.0)
+                vx = V0 + 2.0 * V1 * x + V2 * x * x
+                corr = vx > 1e-24 ? (C0 + C1 * x) / sqrt(d_ss * vx) : 0.0
+                if corr > best_corr
+                    best_corr = corr
+                    best_root = x <= 0.5 ? u_ep : v_ep
+                    @inbounds for i in 1:nt
+                        best_dt[i] = dist[i] + Float64(side[i]) * w * x
+                    end
+                end
+            end
+        else
+            # Homochronous fallback: midpoint along edge minimizing max tip distance
+            for x in (0.0, 0.5, 1.0)
+                mx = -Inf
+                @inbounds for i in 1:nt
+                    val = dist[i] + Float64(side[i]) * w * x
+                    if val > mx; mx = val; end
+                end
+                if -mx > best_corr
+                    best_corr = -mx
+                    best_root = x <= 0.5 ? u_ep : v_ep
+                    @inbounds for i in 1:nt
+                        best_dt[i] = dist[i] + Float64(side[i]) * w * x
+                    end
+                end
+            end
+        end
+    end
+
+    return _root_to_tip_regression(best_dt, dates, tr.tip_labels, best_root, z_thresh)
+end
+
+function clock_signal_check(
+    tr::AbstractPhyloTree,
+    tip_dates::AbstractVector{<:Real};
+    branch_rates::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    z_thresh::Float64 = 3.0
+)::ClockSignalReport
+    nt = ntips(tr)
+    length(tip_dates) == nt || error("tip_dates length ($(length(tip_dates))) != ntips ($nt)")
+    dates = Float64.(tip_dates)
+    ntot = ntotal_nodes(tr)
+    r = root_node(tr)
+    dist = zeros(Float64, ntot)
+    stack = [r]
+    while !isempty(stack)
+        u = pop!(stack)
+        du = dist[u]
+        for c in tr.children[u]
+            w = max(tr.branch_length[c], 0.0)
+            if branch_rates !== nothing
+                w *= Float64(branch_rates[c])
+            end
+            dist[c] = du + w
+            push!(stack, c)
+        end
+    end
+    return _root_to_tip_regression(dist[1:nt], dates, tr.tip_labels, r, z_thresh)
+end
+
+function clock_signal_check(
+    aln::SiteAlignment,
+    tip_dates::AbstractVector{<:Real};
+    rng::AbstractRNG = MersenneTwister(42),
+    z_thresh::Float64 = 3.0,
+    max_candidates::Int = 250
+)::ClockSignalReport
+    ut = adaptive_placement_tree(aln; rng = rng)
+    return clock_signal_check(ut, tip_dates; z_thresh = z_thresh, max_candidates = max_candidates)
+end
