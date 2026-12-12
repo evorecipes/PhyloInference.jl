@@ -1040,3 +1040,16 @@ function loglikelihood_and_branch_gradient!(
     end
     return loglikelihood_and_branch_gradient!(grad_subs, cache.fp64_grad_cache, tree, sub_model, rate_model, clock)
 end
+
+function loglikelihood_and_full_adjoint(
+    cache::Float32TreeLikelihoodCache,
+    tree::AbstractPhyloTree,
+    sub_model::AbstractSubstitutionModel,
+    rate_model::AbstractRateModel = UniformRates(),
+    clock::AbstractClockModel = NoClock()
+)
+    if cache.fp64_grad_cache === nothing
+        cache.fp64_grad_cache = TreeLikelihoodCache(cache.aln_ref, tree, sub_model, rate_model; threaded = cache.threaded)
+    end
+    return loglikelihood_and_full_adjoint(cache.fp64_grad_cache, tree, sub_model, rate_model, clock)
+end
