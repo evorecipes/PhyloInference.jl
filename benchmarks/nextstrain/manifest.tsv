@@ -1,0 +1,17 @@
+name	title	n_taxa	n_sites	date_min	date_max	date_span_yr	gc_pct	ambig_pct	seq_url
+flu_h3n2_ha	Seasonal Influenza A/H3N2 (HA)	150	1701	2023.0000	2025.0521	2.052	41.97	0.041	https://data.nextstrain.org/files/workflows/seasonal-flu/h3n2/ha/sequences.fasta.zst
+flu_h1n1pdm_ha	Seasonal Influenza A/H1N1pdm (HA)	150	1701	2023.0000	2024.4317	1.432	41.17	0.001	https://data.nextstrain.org/files/workflows/seasonal-flu/h1n1pdm/ha/sequences.fasta.zst
+flu_h5n1_ha	Avian Influenza A/H5N1 (HA)	150	1704	2024.0082	2025.6575	1.649	41.87	0.016	https://data.nextstrain.org/files/workflows/avian-flu/h5n1/ha/sequences.fasta.zst
+rubella	Rubella virus (whole genome, ~70% GC)	34	9761	1992.2295	2017.1233	24.894	69.77	0.398	https://data.nextstrain.org/files/workflows/rubella/sequences.fasta.zst
+zika	Zika virus (whole genome)	100	10439	2013.7205	2026.2219	12.501	51.10	1.311	https://data.nextstrain.org/files/workflows/zika/sequences.fasta.zst
+dengue1	Dengue virus serotype 1 (whole genome)	120	10214	2005.0274	2025.4548	20.427	46.42	0.911	https://data.nextstrain.org/files/workflows/dengue/sequences_denv1.fasta.zst
+wnv	West Nile virus (whole genome)	120	10302	2002.5973	2025.8274	23.230	51.03	0.781	https://data.nextstrain.org/files/workflows/WNV/sequences.fasta.zst
+yellow_fever	Yellow Fever virus (whole genome)	100	10172	1993.1425	2026.2822	33.140	50.13	0.916	https://data.nextstrain.org/files/workflows/yellow-fever/sequences.fasta.zst
+chikv	Chikungunya virus (whole genome)	100	11162	2006.7370	2026.0603	19.323	50.77	0.965	https://data.nextstrain.org/files/workflows/chikv/sequences.fasta.xz
+hmpv	Human Metapneumovirus (whole genome)	100	13201	2009.3425	2026.6658	17.323	36.31	1.417	https://data.nextstrain.org/files/workflows/hmpv/sequences.fasta.xz
+rsv_a	RSV-A (whole genome)	120	14992	2015.0219	2025.2356	10.214	33.60	1.980	https://data.nextstrain.org/files/workflows/rsv/a/sequences.fasta.xz
+mumps	Mumps virus (whole genome)	100	15110	2001.4027	2019.6192	18.216	42.29	0.549	https://data.nextstrain.org/files/workflows/mumps/sequences.fasta.zst
+measles	Measles virus (whole genome)	120	15712	2009.2082	2026.7644	17.556	47.38	2.020	https://data.nextstrain.org/files/workflows/measles/sequences.fasta.zst
+ebola_ebov	Orthoebolavirus zairense (open genomes)	120	18764	2014.2055	2025.7315	11.526	41.29	0.954	https://data.nextstrain.org/files/workflows/ebola/ebov/sequences_open.fasta.zst
+sars_cov_2	SARS-CoV-2 (open global pre-aligned)	150	29784	2020.1913	2026.8521	6.661	37.86	1.477	https://data.nextstrain.org/files/ncov/open/global/aligned.fasta.xz
+mpox	Mpox virus (pre-aligned 197 kb dsDNA)	60	195967	2022.3781	2025.6959	3.318	33.05	2.387	https://data.nextstrain.org/files/workflows/mpox/alignment.fasta.zst

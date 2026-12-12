@@ -24,3 +24,4 @@ benchmarks/compare_external/out_*/
 benchmarks/compare_external/bench_out/
 benchmarks/compare_external/beagle_bench/
 benchmarks/compare_external/data/
+benchmarks/nextstrain/data/

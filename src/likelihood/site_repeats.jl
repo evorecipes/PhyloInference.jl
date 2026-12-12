@@ -261,9 +261,9 @@ function make_likelihood_cache(b::AutoBackend, aln::SiteAlignment, tree::Abstrac
     np = npatterns(aln)
     n_th = b.threaded ? Threads.nthreads() : 1
     # NativeBackend uses a single thread barrier across the full dirty path + root,
-    # which beats per-node repeat compression when threading is enabled on moderate-taxa,
-    # high-pattern alignments with modest near-root repeat compression.
-    use_native = (n_th >= 4 && nt <= 128 && np >= 2000) || (nt <= 20 && np >= 500)
+    # which beats per-node repeat compression when threading is enabled on small-to-medium
+    # taxa (nt <= 256) with high unique pattern counts (np >= 1,800).
+    use_native = (n_th >= 4 && nt <= 256 && np >= 1800) || (nt <= 20 && np >= 500)
     if use_native
         return TreeLikelihoodCache(aln, tree, sub_model, rate_model; threaded=b.threaded)
     else
