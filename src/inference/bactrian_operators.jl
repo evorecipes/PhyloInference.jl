@@ -319,6 +319,7 @@ mutable struct BactrianUpDownOperator <: AbstractPhyloOperator
     tree_name::Symbol
     down_names::Vector{Symbol}
     up_names::Vector{Symbol}
+    log_up_names::Vector{Symbol}
     skip_vector_idx::Dict{Symbol, Int}
     delta::Float64
     m::Float64
@@ -329,15 +330,16 @@ function BactrianUpDownOperator(
     tree_name::Symbol,
     down_names::Vector{Symbol},
     up_names::Vector{Symbol} = Symbol[];
+    log_up_names::Vector{Symbol} = Symbol[],
     skip_vector_idx::Dict{Symbol, Int} = Dict{Symbol, Int}(),
     delta::Float64 = 0.12,
     m::Float64 = 0.95,
     weight::Float64 = 8.0
 )
-    return BactrianUpDownOperator(tree_name, down_names, up_names, skip_vector_idx, delta, m, weight, OperatorStats())
+    return BactrianUpDownOperator(tree_name, down_names, up_names, log_up_names, skip_vector_idx, delta, m, weight, OperatorStats())
 end
-BactrianUpDownOperator(tree_name::Symbol, rate_name::Symbol; pop_name::Union{Nothing, Symbol} = nothing, delta::Float64 = 0.12, m::Float64 = 0.95, weight::Float64 = 8.0) =
-    BactrianUpDownOperator(tree_name, [rate_name], pop_name === nothing ? Symbol[] : [pop_name]; delta=delta, m=m, weight=weight)
+BactrianUpDownOperator(tree_name::Symbol, rate_name::Symbol; pop_name::Union{Nothing, Symbol} = nothing, log_pop_name::Union{Nothing, Symbol} = nothing, delta::Float64 = 0.12, m::Float64 = 0.95, weight::Float64 = 8.0) =
+    BactrianUpDownOperator(tree_name, [rate_name], pop_name === nothing ? Symbol[] : [pop_name]; log_up_names = log_pop_name === nothing ? Symbol[] : [log_pop_name], delta=delta, m=m, weight=weight)
 
 function step_operator!(op::BactrianUpDownOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
@@ -394,6 +396,144 @@ function step_operator!(op::BactrianUpDownOperator, dag::ModelDAG, rng::Abstract
         else
             set_value!(dag, nm, Float64(val) * inv_mult)
             dim_net -= 1
+        end
+    end
+
+    for nm in op.log_up_names
+        val = dag[nm]
+        if val isa AbstractVector{<:Real}
+            set_value!(dag, nm, Float64.(val) .+ u)
+        else
+            set_value!(dag, nm, Float64(val) + u)
+        end
+    end
+
+    acc = _mh_accept_general!(dag, lj_old, dim_net * u, rng)
+    acc && (op.stats.accepted += 1)
+    return acc
+end
+
+"""
+    HeightCutoffUpDownOperator(tree_name, down_names, up_names;
+                               log_up_names = Symbol[], skip_vector_idx = Dict(),
+                               delta = 0.15, m = 0.95, weight = 8.0)
+
+Tip-pinning-free heterochronous Bactrian Up-Down operator. Scales ONLY internal
+node heights strictly above `h_cut = maximum(tip_heights)` via
+`h'_v = h_cut + exp(u) * (h_v - h_cut)` (keeping the set `U_above = {v > nt : h_v > h_cut}`
+strictly invariant and NEVER violating any heterochronous tip bound!), while jointly
+scaling `up_names` by `exp(u)`, `down_names` by `exp(-u)`, and shifting `log_up_names`
+(e.g. Skygrid `log_Ne`) additively by `+u`.
+Exact log Hastings ratio: `log HR = (|U_above| + dim_up - dim_down) * u`.
+"""
+mutable struct HeightCutoffUpDownOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    down_names::Vector{Symbol}
+    up_names::Vector{Symbol}
+    log_up_names::Vector{Symbol}
+    skip_vector_idx::Dict{Symbol, Int}
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+function HeightCutoffUpDownOperator(
+    tree_name::Symbol,
+    down_names::Vector{Symbol},
+    up_names::Vector{Symbol} = Symbol[];
+    log_up_names::Vector{Symbol} = Symbol[],
+    skip_vector_idx::Dict{Symbol, Int} = Dict{Symbol, Int}(),
+    delta::Float64 = 0.15,
+    m::Float64 = 0.95,
+    weight::Float64 = 8.0
+)
+    return HeightCutoffUpDownOperator(tree_name, down_names, up_names, log_up_names, skip_vector_idx, delta, m, weight, OperatorStats())
+end
+
+function step_operator!(op::HeightCutoffUpDownOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    op.stats.proposed += 1
+    tr = dag[op.tree_name]::TimeTree
+    nt = ntips(tr)
+    ntot = ntotal_nodes(tr)
+    h_cut = 0.0
+    @inbounds for i in 1:nt
+        hi = tr.node_heights[i]
+        hi > h_cut && (h_cut = hi)
+    end
+
+    u = op.delta * bactrian_draw(rng, op.m)
+    mult = exp(u)
+    inv_mult = exp(-u)
+    (isfinite(mult) && isfinite(inv_mult)) || return false
+
+    n_above = 0
+    @inbounds for node in (nt + 1):ntot
+        if tr.node_heights[node] > h_cut
+            n_above += 1
+        end
+    end
+    n_above >= 1 || return false
+
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    @inbounds for node in (nt + 1):ntot
+        hn = tr.node_heights[node]
+        if hn > h_cut
+            h_new = h_cut + mult * (hn - h_cut)
+            if !isfinite(h_new) || h_new <= h_cut
+                rollback!(dag)
+                return false
+            end
+            tr.node_heights[node] = h_new
+        end
+    end
+    if !is_valid_timetree(tr)
+        rollback!(dag)
+        return false
+    end
+    sync_branch_lengths!(tr)
+    mark_all_dirty!(tr)
+    mark_node_dirty!(dag, op.tree_name)
+
+    dim_net = n_above
+    for nm in op.up_names
+        val = dag[nm]
+        if val isa AbstractVector{<:Real}
+            skip = get(op.skip_vector_idx, nm, 0)
+            vnew = copy(Float64.(val))
+            for i in eachindex(vnew)
+                i == skip && continue
+                vnew[i] *= mult
+                dim_net += 1
+            end
+            set_value!(dag, nm, vnew)
+        else
+            set_value!(dag, nm, Float64(val) * mult)
+            dim_net += 1
+        end
+    end
+    for nm in op.down_names
+        val = dag[nm]
+        if val isa AbstractVector{<:Real}
+            skip = get(op.skip_vector_idx, nm, 0)
+            vnew = copy(Float64.(val))
+            for i in eachindex(vnew)
+                i == skip && continue
+                vnew[i] *= inv_mult
+                dim_net -= 1
+            end
+            set_value!(dag, nm, vnew)
+        else
+            set_value!(dag, nm, Float64(val) * inv_mult)
+            dim_net -= 1
+        end
+    end
+    for nm in op.log_up_names
+        val = dag[nm]
+        if val isa AbstractVector{<:Real}
+            set_value!(dag, nm, Float64.(val) .+ u)
+        else
+            set_value!(dag, nm, Float64(val) + u)
         end
     end
 
@@ -2219,5 +2359,6 @@ function tune_operator!(op::SkygridBlockOperator, ar::Float64)
     end
 end
 tune_operator!(op::BactrianUpDownOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
+tune_operator!(op::HeightCutoffUpDownOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
 tune_operator!(op::BactrianSubtreeSlideOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.25, lo=1e-4, hi=50.0))
 tune_operator!(op::CoordinatedHeightRateOperator, ar::Float64) = (op.sigma = _adapt_scale(op.sigma, ar; target=0.35, lo=0.02, hi=6.0))
