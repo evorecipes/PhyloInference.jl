@@ -22,4 +22,5 @@ using PhyloInference
     include("test_lorentz_spr.jl")
     include("test_g13_optimizations.jl")
     include("test_h14_experiments.jl")
+    include("test_i15_experiments.jl")
 end

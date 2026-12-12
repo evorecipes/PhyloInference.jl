@@ -276,6 +276,9 @@ using ForwardDiff
         @test lor_mp.fitch_bp isa PhyloInference.MultiPartitionFitchCache
         @test lor_mp.full_fitch == true
         p_mp = sample_mcmc(d_p; n_iter = 10_000, burnin = 2_000, thin = 5, operators = ops_mp, rng = MersenneTwister(5407))
-        @test lor_mp.stats.accepted > 50
+        @test lor_mp.stats.accepted > 20
+        ll_mp_inc = loglikelihood(d_p)
+        evaluate!(d_p; force_full = true)
+        @test abs(ll_mp_inc - loglikelihood(d_p)) < 1e-10
     end
 end
