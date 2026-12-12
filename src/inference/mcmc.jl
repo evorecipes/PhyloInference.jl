@@ -68,7 +68,10 @@ function default_operators(
     lorentz_eps::Union{Nothing, Float64} = nothing,
     lorentz_height_sigma::Float64 = 0.0,
     lorentz_coord_rates::Bool = false,
-    lorentz_weight::Union{Nothing, Float64} = nothing
+    lorentz_weight::Union{Nothing, Float64} = nothing,
+    avmvn::Bool = false,
+    avmvn_tree::Union{Nothing, Bool} = nothing,
+    avmvn_weight::Float64 = 12.0
 )
     evaluate!(dag; force_full=true)
     use_bactrian = (proposal_kernel == :bactrian)
@@ -333,6 +336,14 @@ function default_operators(
                 end
             end
         end
+        if avmvn
+            # Include joint TimeTree scaling automatically unless a relaxed clock owns branch_rates
+            inc_tr = something(avmvn_tree, isempty(relaxed_rate_nodes))
+            scalar_cands = [cn for cn in c_names if dag[cn] isa Real && dag.nodes[cn].last_dist isa UnivariateDistribution]
+            if length(scalar_cands) + (inc_tr && !isempty(t_names) ? 1 : 0) >= 2
+                push!(ops, AVMVNOperator(dag; include_tree=inc_tr, weight=avmvn_weight))
+            end
+        end
     else
         error("continuous_sampler must be :NUTS, :NUTS_TREE, :HMC, or :MH, got :$continuous_sampler")
     end
@@ -388,10 +399,10 @@ end
             end
         end
     end
-    # Freeze NUTS adaptation after burnin
+    # Freeze NUTS and AVMVN adaptation after burnin for exact detailed balance
     if state.iter == sampler.burnin + 1
         for op in sampler.operators
-            if op isa NUTSOperator
+            if op isa NUTSOperator || op isa AVMVNOperator
                 op.adapt = false
             end
         end
