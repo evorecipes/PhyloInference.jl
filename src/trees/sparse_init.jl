@@ -1301,8 +1301,10 @@ function clock_signal_check(
     tip_dates::AbstractVector{<:Real};
     rng::AbstractRNG = MersenneTwister(42),
     z_thresh::Float64 = 3.0,
-    max_candidates::Int = 250
+    max_candidates::Int = 350
 )::ClockSignalReport
-    ut = adaptive_placement_tree(aln; rng = rng)
+    ut = aln.alphabet isa DNAAlphabet ?
+         adaptive_placement_tree(aln; rng = rng) :
+         neighbor_joining(pairwise_distances(aln), aln.taxa)
     return clock_signal_check(ut, tip_dates; z_thresh = z_thresh, max_candidates = max_candidates)
 end

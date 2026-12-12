@@ -21,4 +21,5 @@ using PhyloInference
     include("test_sparse_init.jl")
     include("test_lorentz_spr.jl")
     include("test_g13_optimizations.jl")
+    include("test_h14_experiments.jl")
 end

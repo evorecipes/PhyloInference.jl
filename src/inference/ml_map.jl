@@ -409,7 +409,9 @@ function warmstart_timetree(
     nt = ntaxa(aln)
     length(tip_dates) == nt || error("tip_dates length ($(length(tip_dates))) != ntips ($nt)")
 
-    ut0 = adaptive_placement_tree(aln; rng = rng)
+    ut0 = aln.alphabet isa DNAAlphabet ?
+          adaptive_placement_tree(aln; rng = rng) :
+          neighbor_joining(pairwise_distances(aln), aln.taxa)
     emp_pi = clamp.(empirical_frequencies(aln), 1e-3, 1.0)
     emp_pi ./= sum(emp_pi)
 
@@ -429,7 +431,7 @@ function warmstart_timetree(
     else
         add_stochastic!(dag_u, :kappa, Symbol[], _ -> LogNormal(log(2.0), 1.5); init = 2.0)
         add_stochastic!(dag_u, :omega, Symbol[], _ -> LogNormal(log(0.3), 1.5); init = 0.3)
-        add_deterministic!(dag_u, :sub, [:kappa, :omega, :pi], x -> GY94(x[:kappa], x[:omega], x[:pi]))
+        add_deterministic!(dag_u, :sub, [:omega, :kappa, :pi], x -> GY94(x[:omega], x[:kappa], x[:pi]))
     end
 
     use_gamma = (ncat > 1) && !(aln.alphabet isa CodonAlphabet)
@@ -437,7 +439,7 @@ function warmstart_timetree(
         add_stochastic!(dag_u, :alpha, Symbol[], _ -> LogNormal(log(0.5), 1.5); init = 0.5)
         add_deterministic!(dag_u, :rates, [:alpha], x -> DiscreteGamma(x[:alpha], ncat; method = gamma_method))
     else
-        add_deterministic!(dag_u, :rates, Symbol[], _ -> ConstantSiteRates())
+        add_deterministic!(dag_u, :rates, Symbol[], _ -> UniformRates())
     end
     add_stochastic!(dag_u, :lik, [:tree, :sub, :rates],
         x -> PhyloCTMC(x[:tree], x[:sub]; rate_model = x[:rates], backend = grad_backend))
@@ -498,7 +500,7 @@ function warmstart_timetree(
             w0 = clamp(omega_hat, 0.01, 20.0)
             add_stochastic!(dag_t, :kappa, Symbol[], _ -> LogNormal(log(k0), 2.0); init = k0)
             add_stochastic!(dag_t, :omega, Symbol[], _ -> LogNormal(log(w0), 2.0); init = w0)
-            add_deterministic!(dag_t, :sub, [:kappa, :omega, :pi], x -> GY94(x[:kappa], x[:omega], x[:pi]))
+            add_deterministic!(dag_t, :sub, [:omega, :kappa, :pi], x -> GY94(x[:omega], x[:kappa], x[:pi]))
         end
 
         if use_gamma
@@ -506,7 +508,7 @@ function warmstart_timetree(
             add_stochastic!(dag_t, :alpha, Symbol[], _ -> LogNormal(log(a0), 2.0); init = a0)
             add_deterministic!(dag_t, :rates, [:alpha], x -> DiscreteGamma(x[:alpha], ncat; method = gamma_method))
         else
-            add_deterministic!(dag_t, :rates, Symbol[], _ -> ConstantSiteRates())
+            add_deterministic!(dag_t, :rates, Symbol[], _ -> UniformRates())
         end
         add_stochastic!(dag_t, :lik, [:tree, :sub, :rates, :clock],
             x -> PhyloCTMC(x[:tree], x[:sub]; rate_model = x[:rates], clock = x[:clock], backend = grad_backend))

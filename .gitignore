@@ -25,3 +25,4 @@ benchmarks/compare_external/bench_out/
 benchmarks/compare_external/beagle_bench/
 benchmarks/compare_external/data/
 benchmarks/nextstrain/data/
+benchmarks/nextstrain/data_cds_aa/

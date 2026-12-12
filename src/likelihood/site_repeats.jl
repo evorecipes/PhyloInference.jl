@@ -260,11 +260,14 @@ function make_likelihood_cache(b::AutoBackend, aln::SiteAlignment, tree::Abstrac
                                sub_model::AbstractSubstitutionModel, rate_model::AbstractRateModel)
     nt = ntips(tree)
     np = npatterns(aln)
+    ns = nstates(aln.alphabet)
     n_th = b.threaded ? Threads.nthreads() : 1
-    # NativeBackend uses a single thread barrier across the full dirty path + root,
-    # which beats per-node repeat compression when threading is enabled on small-to-medium
-    # taxa (nt <= 256) with high unique pattern counts (np >= 1,800).
-    use_native = (n_th >= 4 && nt <= 256 && np >= 1800) || (nt <= 20 && np >= 500)
+    # With H1 hybrid tiered caching (repeat-compressed lower subtrees + single-barrier
+    # dense SIMD near the root), SiteRepeatLikelihoodCache beats NativeBackend across
+    # all 4-state DNA alignments with nt > 20. Keep NativeBackend for tiny high-pattern
+    # trees (nt <= 20) and non-4-state (AA/Codon) high-pattern trees where hybrid DNA
+    # dense tiering is inactive.
+    use_native = (ns != 4 && n_th >= 4 && nt <= 256 && np >= 1800) || (nt <= 20 && np >= 500)
     if use_native
         return TreeLikelihoodCache(aln, tree, sub_model, rate_model; threaded=b.threaded)
     else

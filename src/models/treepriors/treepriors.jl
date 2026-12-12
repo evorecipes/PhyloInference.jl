@@ -442,8 +442,15 @@ function tree_logpdf(p::BirthDeathSkylinePrior{T}, heights::AbstractVector{S}, t
     for u in 1:nt
         hu = R(heights[u])
         if ForwardDiff.value(hu) <= 1e-10
-            ForwardDiff.value(p.rho) > 0.0 || return R(-Inf)
-            lp += log(R(p.rho))
+            if ForwardDiff.value(p.rho) > 0.0
+                lp += log(R(p.rho))
+            elseif ForwardDiff.value(p.sampling_rates[1]) > 0.0
+                # Purely serial BDSKY (`rho == 0`): latest tip has h == 0 by
+                # convention (`max_date - date`), contributing `log(psi_1)` since `q_1(0) = 1`.
+                lp += log(R(p.sampling_rates[1]))
+            else
+                return R(-Inf)
+            end
         else
             idx = find_interval(ForwardDiff.value(hu))
             ForwardDiff.value(p.sampling_rates[idx]) > 0.0 || return R(-Inf)
