@@ -334,6 +334,7 @@ export AbstractAlphabet,
        BactrianUpDownOperator,
        BactrianSubtreeSlideOperator,
        CoordinatedHeightRateOperator,
+       AVMVNOperator,
        ConditionalCladeDistribution,
        fit_ccd,
        ccd_topology_logpdf,
@@ -418,6 +419,7 @@ include("likelihood/directional_local.jl")
 
 include("inference/operators.jl")
 include("inference/bactrian_operators.jl")
+include("inference/avmvn_operator.jl")
 include("inference/locally_balanced.jl")
 include("inference/lorentz_spr.jl")
 include("inference/unrooted_lorentz_spr.jl")

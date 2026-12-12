@@ -66,10 +66,15 @@ BactrianSlideOperator(name::Symbol; width::Float64 = 0.15, m::Float64 = 0.95, we
 function step_operator!(op::BactrianSlideOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
     x_old = Float64(dag[op.name])
+    x_new = x_old + op.width * bactrian_draw(rng, op.m)
+    isfinite(x_new) || return false
+    nd = dag.nodes[op.name]
+    if nd isa StochasticNode && nd.last_dist isa UnivariateDistribution
+        dist = nd.last_dist
+        (x_new > minimum(dist) && x_new < maximum(dist)) || return false
+    end
     lj_old = logjoint(dag)
     checkpoint!(dag)
-    x_new = x_old + op.width * bactrian_draw(rng, op.m)
-    isfinite(x_new) || (rollback!(dag); return false)
     set_value!(dag, op.name, x_new)
     acc = _mh_accept_general!(dag, lj_old, 0.0, rng)
     acc && (op.stats.accepted += 1)
