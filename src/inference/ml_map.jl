@@ -393,7 +393,7 @@ function warmstart_timetree(
     tip_dates::AbstractVector{<:Real};
     ncat::Int = 4,
     gamma_method::Symbol = :median,
-    optimize_topology::Bool = true,
+    optimize_topology::Bool = false,
     use_spr::Bool = false,
     max_rounds::Int = 1,
     max_lbfgs_iters::Int = 15,
@@ -449,7 +449,7 @@ function warmstart_timetree(
     res_ml = fit_ml(
         dag_u;
         optimize_topology = optimize_topology,
-        use_directional = (nt >= 40),
+        use_directional = (nt >= 200),
         use_spr = use_spr,
         max_rounds = max_rounds,
         max_lbfgs_iters = max_lbfgs_iters,

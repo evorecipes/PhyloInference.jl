@@ -115,6 +115,8 @@ mutable struct SiteRepeatLikelihoodCache <: AbstractLikelihoodCache
     threaded::Bool
     last_loglik::Float64
     saved_loglik::Float64
+    aln::SiteAlignment
+    native_grad_cache::Union{Nothing, TreeLikelihoodCache}
 end
 
 const _DIRECT_TABLE_MAX = 65_536
@@ -248,7 +250,8 @@ function SiteRepeatLikelihoodCache(
         Matrix{Float64}(undef, ns, np), Matrix{Float64}(undef, ns, np),
         Matrix{Float64}(undef, ns, np), Matrix{Float64}(undef, ns, np),
         zeros(Float64, nw), falses(nw),
-        false, false, false, threaded, -Inf, -Inf
+        false, false, false, threaded, -Inf, -Inf,
+        aln, nothing
     )
 end
 
@@ -1453,4 +1456,64 @@ function repeat_compression_stats(cache::SiteRepeatLikelihoodCache)
     end
     dense = n_int * cache.npatterns
     return (unique_entries = tot_u, dense_entries = dense, ratio = dense / max(tot_u, 1))
+end
+
+# ==============================================================================
+# I1: Analytical Gradient & Full Frechet Adjoint Support on SiteRepeatLikelihoodCache
+# ==============================================================================
+
+function _ensure_native_grad_cache!(
+    cache::SiteRepeatLikelihoodCache,
+    tree::AbstractPhyloTree,
+    sub_model::AbstractSubstitutionModel,
+    rate_model::AbstractRateModel
+)::TreeLikelihoodCache
+    nc = cache.native_grad_cache
+    eff_nc = effective_ncategories(sub_model, rate_model)
+    if nc === nothing || nc.ncats != eff_nc || nc.threaded != cache.threaded
+        nc = TreeLikelihoodCache(cache.aln, tree, sub_model, rate_model; threaded = cache.threaded)
+        cache.native_grad_cache = nc
+    end
+    return nc
+end
+
+function loglikelihood_and_branch_gradient!(
+    grad_subs::AbstractVector{Float64},
+    cache::SiteRepeatLikelihoodCache,
+    tree::AbstractPhyloTree,
+    sub_model::AbstractSubstitutionModel,
+    rate_model::AbstractRateModel = UniformRates(),
+    clock::AbstractClockModel = NoClock()
+)
+    nc = _ensure_native_grad_cache!(cache, tree, sub_model, rate_model)
+    ll = loglikelihood_and_branch_gradient!(grad_subs, nc, tree, sub_model, rate_model, clock)
+    cache.last_loglik = ll
+    return ll
+end
+
+function loglikelihood_and_height_gradient!(
+    grad_heights::AbstractVector{Float64},
+    cache::SiteRepeatLikelihoodCache,
+    tree::TimeTree,
+    sub_model::AbstractSubstitutionModel,
+    rate_model::AbstractRateModel = UniformRates(),
+    clock::AbstractClockModel = StrictClock(1.0)
+)
+    nc = _ensure_native_grad_cache!(cache, tree, sub_model, rate_model)
+    ll, grad_subs = loglikelihood_and_height_gradient!(grad_heights, nc, tree, sub_model, rate_model, clock)
+    cache.last_loglik = ll
+    return ll, grad_subs
+end
+
+function loglikelihood_and_full_adjoint(
+    cache::SiteRepeatLikelihoodCache,
+    tree::AbstractPhyloTree,
+    sub_model::AbstractSubstitutionModel,
+    rate_model::AbstractRateModel = UniformRates(),
+    clock::AbstractClockModel = NoClock()
+)
+    nc = _ensure_native_grad_cache!(cache, tree, sub_model, rate_model)
+    adj = loglikelihood_and_full_adjoint(nc, tree, sub_model, rate_model, clock)
+    cache.last_loglik = adj.loglik
+    return adj
 end
