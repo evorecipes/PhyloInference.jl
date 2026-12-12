@@ -20,4 +20,5 @@ using PhyloInference
     include("test_directional_local.jl")
     include("test_sparse_init.jl")
     include("test_lorentz_spr.jl")
+    include("test_g13_optimizations.jl")
 end

@@ -16,10 +16,23 @@ function build_unrooted_bitplane_fitch_cache(aln::SiteAlignment{DNAAlphabet}, tr
     nchunks = cld(np, 64)
     rem = np % 64
     last_mask = rem == 0 ? typemax(UInt64) : ((UInt64(1) << rem) - UInt64(1))
+    w = Float64.(aln.patterns.weights)
+    unit_mask = zeros(UInt64, nchunks)
+    nonunit_mask = zeros(UInt64, nchunks)
+    @inbounds for p in 1:np
+        c = ((p - 1) >>> 6) + 1
+        bit = UInt64(1) << ((p - 1) & 63)
+        if w[p] == 1.0
+            unit_mask[c] |= bit
+        else
+            nonunit_mask[c] |= bit
+        end
+    end
     dA = zeros(UInt64, nchunks, ntot); dC = zeros(UInt64, nchunks, ntot)
     dG = zeros(UInt64, nchunks, ntot); dT = zeros(UInt64, nchunks, ntot)
     uA = zeros(UInt64, nchunks, ntot); uC = zeros(UInt64, nchunks, ntot)
     uG = zeros(UInt64, nchunks, ntot); uT = zeros(UInt64, nchunks, ntot)
+    empty_m = zeros(UInt64, 0, 0)
 
     name_to_row = Dict{String, Int}(nm => i for (i, nm) in enumerate(aln.taxa))
     for u in 1:nt
@@ -38,7 +51,14 @@ function build_unrooted_bitplane_fitch_cache(aln::SiteAlignment{DNAAlphabet}, tr
             t  && (dT[c, u] |= bit)
         end
     end
-    return BitPlaneFitchCache(nchunks, np, last_mask, copy(aln.patterns.weights), dA, dC, dG, dT, uA, uC, uG, uT, Int[], falses(ntot))
+    return BitPlaneFitchCache(
+        nchunks, np, last_mask, w, unit_mask, nonunit_mask,
+        dA, dC, dG, dT, uA, uC, uG, uT, empty_m, empty_m, empty_m, empty_m,
+        empty_m, empty_m, empty_m, empty_m, empty_m, empty_m, empty_m, empty_m, empty_m, empty_m, empty_m, empty_m,
+        Int[], Int[], 0, Bool[], Bool[],
+        Int32[], Int32[], Int32[], Int32[],
+        Int32(0), false, Int[], falses(ntot)
+    )
 end
 
 # Postorder down-pass on UnrootedTree subtree (handles degree-3 root r cleanly!)

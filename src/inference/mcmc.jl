@@ -70,8 +70,8 @@ function default_operators(
     lorentz_coord_rates::Bool = false,
     lorentz_weight::Union{Nothing, Float64} = nothing,
     avmvn::Bool = false,
-    avmvn_tree::Union{Nothing, Bool} = nothing,
-    avmvn_weight::Float64 = 12.0
+    avmvn_tree::Bool = false,
+    avmvn_weight::Float64 = 8.0
 )
     evaluate!(dag; force_full=true)
     use_bactrian = (proposal_kernel == :bactrian)
@@ -337,11 +337,9 @@ function default_operators(
             end
         end
         if avmvn
-            # Include joint TimeTree scaling automatically unless a relaxed clock owns branch_rates
-            inc_tr = something(avmvn_tree, isempty(relaxed_rate_nodes))
             scalar_cands = [cn for cn in c_names if dag[cn] isa Real && dag.nodes[cn].last_dist isa UnivariateDistribution]
-            if length(scalar_cands) + (inc_tr && !isempty(t_names) ? 1 : 0) >= 2
-                push!(ops, AVMVNOperator(dag; include_tree=inc_tr, weight=avmvn_weight))
+            if length(scalar_cands) + (avmvn_tree && !isempty(t_names) ? 1 : 0) >= 2
+                push!(ops, AVMVNOperator(dag; include_tree=avmvn_tree, weight=avmvn_weight))
             end
         end
     else
