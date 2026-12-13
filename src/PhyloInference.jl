@@ -21,6 +21,36 @@ using LogDensityProblems
 using LogExpFunctions
 using MCMCDiagnosticTools
 using Optim
+using PhyloInterfaces
+import PhyloInterfaces: ntips,
+                        ninternal,
+                        ntotal_nodes,
+                        root_node,
+                        is_tip,
+                        is_root,
+                        tip_labels,
+                        edge_matrix,
+                        branch_lengths,
+                        tree_length,
+                        tip_dates,
+                        tip_states,
+                        node_heights,
+                        node_times,
+                        root_distances,
+                        root_height,
+                        read_newick,
+                        write_newick,
+                        trees,
+                        demes,
+                        ndemes,
+                        trajectory_heights,
+                        trajectory_times,
+                        birth_matrices,
+                        migration_matrices,
+                        population_vectors,
+                        tree_logpdf,
+                        tree_logpdf_and_height_gradient!,
+                        supports_ad_params
 using Printf
 using Random
 using SpecialFunctions
@@ -69,6 +99,10 @@ export AbstractAlphabet,
        write_nexus_alignment,
 
        AbstractPhyloTree,
+       AbstractUnrootedTree,
+       AbstractRootedTree,
+       AbstractTimeTree,
+       AbstractDemographicTrajectory,
        UnrootedTree,
        TimeTree,
        ntips,
@@ -78,8 +112,20 @@ export AbstractAlphabet,
        is_tip,
        is_root,
        tip_labels,
+       branch_lengths,
        tree_length,
        edge_matrix,
+       tip_dates,
+       tip_states,
+       node_heights,
+       root_distances,
+       trees,
+       demes,
+       trajectory_heights,
+       trajectory_times,
+       birth_matrices,
+       migration_matrices,
+       population_vectors,
        postorder_nodes,
        postorder_internal_nodes,
        preorder_nodes,
@@ -414,6 +460,8 @@ export AbstractAlphabet,
        from_phylodynamics_tree,
        to_demographic_trajectory,
        StructuredCoalescentPrior,
+       GLCTCoalescentPrior,
+       SAASIPrior,
        gpu_contract_child!
 
 """Convert a `TimeTree` to `Phylodynamics.PhyloTree` (requires `using Phylodynamics`)."""
@@ -430,6 +478,12 @@ function to_demographic_trajectory end
 
 """Structured coalescent tree prior wrapping `Phylodynamics.colik` (requires `using Phylodynamics`)."""
 function StructuredCoalescentPrior end
+
+"""GLCT phase-type structured coalescent tree prior wrapping `Phylodynamics.solve_glct_tfgy` (requires `using Phylodynamics`)."""
+function GLCTCoalescentPrior end
+
+"""Sampling-aware MTBD tree prior wrapping `Phylodynamics.saasi_loglik` (requires `using Phylodynamics`)."""
+function SAASIPrior end
 
 """GPU/accelerator pruning contraction kernel (requires `using KernelAbstractions`)."""
 function gpu_contract_child! end
@@ -480,5 +534,9 @@ include("inference/mcmc.jl")
 include("inference/nrpt.jl")
 include("inference/diagnostics.jl")
 include("inference/ccd_sbn.jl")
+
+function __init__()
+    PhyloInterfaces.register_newick_reader!(_AutoPhyloInferenceTree; priority = 10, kwarg_hint = :rooted)
+end
 
 end # module PhyloInference

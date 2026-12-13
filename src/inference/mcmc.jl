@@ -24,6 +24,16 @@ end
 
 Distributions.nsamples(p::PhyloPosterior) = length(p.iterations)
 
+function trees(p::PhyloPosterior; name::Union{Nothing, Symbol} = nothing)
+    isempty(p.trees) && return AbstractPhyloTree[]
+    if name !== nothing
+        return p.trees[name]
+    end
+    length(p.trees) == 1 && return first(values(p.trees))
+    haskey(p.trees, :tree) && return p.trees[:tree]
+    return first(values(p.trees))
+end
+
 function Base.show(io::IO, p::PhyloPosterior)
     print(io, "PhyloPosterior($(nsamples(p)) samples, params=$(collect(keys(p.params))), trees=$(collect(keys(p.trees))))")
 end

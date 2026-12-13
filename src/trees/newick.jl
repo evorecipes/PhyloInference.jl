@@ -152,7 +152,17 @@ end
 Parse a Newick (or extended BEAST/ReMASTER Newick) string into an
 [`UnrootedTree`](@ref) (when `rooted=false`) or [`TimeTree`](@ref) (when `rooted=true`).
 """
-function read_newick(
+struct _AutoPhyloInferenceTree <: AbstractPhyloTree end
+
+"""
+    read_newick(::Type{UnrootedTree}, newick_str; min_branch_length = 1e-8) -> UnrootedTree
+    read_newick(::Type{TimeTree}, newick_str; tip_dates = nothing, min_branch_length = 1e-8) -> TimeTree
+    read_newick(newick_str; rooted = false, tip_dates = nothing, min_branch_length = 1e-8)
+
+Parse a Newick (or extended BEAST/ReMASTER Newick) string into an
+[`UnrootedTree`](@ref) or [`TimeTree`](@ref).
+"""
+function _parse_phylo_newick(
     newick_str::AbstractString;
     rooted::Bool = false,
     tip_dates::Union{Nothing, Dict{String, Float64}, AbstractVector{<:Real}} = nothing,
@@ -290,12 +300,39 @@ function read_newick(
     return tt
 end
 
+function read_newick(
+    ::Type{UnrootedTree},
+    newick_str::AbstractString;
+    min_branch_length::Float64 = 1e-8
+)::UnrootedTree
+    return _parse_phylo_newick(newick_str; rooted = false, min_branch_length = min_branch_length)::UnrootedTree
+end
+
+function read_newick(
+    ::Type{TimeTree},
+    newick_str::AbstractString;
+    tip_dates::Union{Nothing, Dict{String, Float64}, AbstractVector{<:Real}} = nothing,
+    min_branch_length::Float64 = 1e-8
+)::TimeTree
+    return _parse_phylo_newick(newick_str; rooted = true, tip_dates = tip_dates, min_branch_length = min_branch_length)::TimeTree
+end
+
+function read_newick(
+    ::Type{_AutoPhyloInferenceTree},
+    newick_str::AbstractString;
+    rooted::Bool = false,
+    tip_dates::Union{Nothing, Dict{String, Float64}, AbstractVector{<:Real}} = nothing,
+    min_branch_length::Float64 = 1e-8
+)
+    return _parse_phylo_newick(newick_str; rooted = rooted, tip_dates = tip_dates, min_branch_length = min_branch_length)
+end
+
 """
-    write_newick(tree::AbstractPhyloTree; include_metadata::Bool = false, digits::Int = 8) -> String
+    write_newick(tree::Union{UnrootedTree, TimeTree}; include_metadata::Bool = false, digits::Int = 8) -> String
 
 Serialize a tree to a standard (or extended metadata-annotated) Newick string.
 """
-function write_newick(tree::AbstractPhyloTree; include_metadata::Bool = false, digits::Int = 8)
+function write_newick(tree::_NativePhyloTree; include_metadata::Bool = false, digits::Int = 8)
     r = root_node(tree)
     fmt_num(x) = string(round(x; digits=digits))
 

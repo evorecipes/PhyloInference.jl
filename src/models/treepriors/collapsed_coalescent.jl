@@ -485,3 +485,6 @@ tree_logpdf(p::CollapsedPiecewiseCoalescentPrior, tree::TimeTree) =
 
 tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::CollapsedPiecewiseCoalescentPrior, tree::TimeTree)::Float64 =
     _collapsed_piecewise_eval_fast!(grad_h, p, tree)
+
+supports_ad_params(::CollapsedConstantCoalescentPrior) = true
+supports_ad_params(::CollapsedPiecewiseCoalescentPrior) = true

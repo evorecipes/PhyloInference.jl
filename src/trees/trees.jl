@@ -7,25 +7,13 @@
 # ==============================================================================
 
 """
-    AbstractPhyloTree
-
-Abstract supertype for phylogenetic trees (`UnrootedTree`, `TimeTree`).
-
-All concrete trees follow APE `phylo` node numbering (matching `Phylodynamics.jl`):
-- Tips: `1 : ntips`
-- Root (or pseudo-root for unrooted trees): `ntips + 1`
-- Other internal nodes: `ntips + 2 : ntotal_nodes`
-"""
-abstract type AbstractPhyloTree end
-
-"""
-    UnrootedTree <: AbstractPhyloTree
+    UnrootedTree <: AbstractUnrootedTree
 
 Unrooted phylogenetic tree stored as a rooted traversal structure around a
 designated pseudo-root (`ntips + 1`, typically trifurcating for `ntips >= 3`).
 `branch_length[v]` stores the length of the edge `(parent[v], v)`.
 """
-mutable struct UnrootedTree <: AbstractPhyloTree
+mutable struct UnrootedTree <: AbstractUnrootedTree
     ntips::Int
     ninternal::Int
     tip_labels::Vector{String}
@@ -36,7 +24,7 @@ mutable struct UnrootedTree <: AbstractPhyloTree
 end
 
 """
-    TimeTree <: AbstractPhyloTree
+    TimeTree <: AbstractTimeTree
 
 Strictly bifurcating rooted time-calibrated phylogeny supporting both
 homochronous and heterochronous tip sampling dates.
@@ -49,7 +37,7 @@ homochronous and heterochronous tip sampling dates.
   synchronized with `node_heights`.
 - `node_metadata[u]` stores optional extended Newick / BEAST / ReMASTER annotations.
 """
-mutable struct TimeTree <: AbstractPhyloTree
+mutable struct TimeTree <: AbstractTimeTree
     ntips::Int
     ninternal::Int
     tip_labels::Vector{String}
@@ -63,20 +51,43 @@ mutable struct TimeTree <: AbstractPhyloTree
     dirty::BitVector
 end
 
+const _NativePhyloTree = Union{UnrootedTree, TimeTree}
+
 # ------------------------------------------------------------------------------
-# Common Tree Accessors & Traversal
+# Common Tree Accessors & Traversal (PhyloInterfaces contract)
 # ------------------------------------------------------------------------------
 
-ntips(t::AbstractPhyloTree) = t.ntips
-ninternal(t::AbstractPhyloTree) = t.ninternal
-ntotal_nodes(t::AbstractPhyloTree) = t.ntips + t.ninternal
-root_node(t::AbstractPhyloTree) = t.ntips + 1
-is_tip(t::AbstractPhyloTree, u::Int) = u <= t.ntips
-is_root(t::AbstractPhyloTree, u::Int) = u == root_node(t)
-tip_labels(t::AbstractPhyloTree) = t.tip_labels
+ntips(t::_NativePhyloTree) = t.ntips
+ninternal(t::_NativePhyloTree) = t.ninternal
+ntotal_nodes(t::_NativePhyloTree) = t.ntips + t.ninternal
+root_node(t::_NativePhyloTree) = t.ntips + 1
+is_tip(t::_NativePhyloTree, u::Int) = u <= t.ntips
+is_root(t::_NativePhyloTree, u::Int) = u == root_node(t)
+tip_labels(t::_NativePhyloTree) = t.tip_labels
+branch_lengths(t::_NativePhyloTree) = t.branch_length
+tip_dates(t::TimeTree) = t.tip_dates
+node_heights(t::TimeTree) = t.node_heights
+root_distances(t::TimeTree) = root_height(t) .- t.node_heights
+
+function tip_states(t::TimeTree)
+    nt = t.ntips
+    st = Vector{Int}(undef, nt)
+    for i in 1:nt
+        v = get(t.node_metadata[i], "type", nothing)
+        v === nothing && return nothing
+        if v isa Integer
+            st[i] = Int(v)
+        else
+            p = tryparse(Int, string(v))
+            p === nothing && return nothing
+            st[i] = p
+        end
+    end
+    return st
+end
 
 """Return the total sum of all branch lengths in the tree."""
-function tree_length(t::AbstractPhyloTree)
+function tree_length(t::_NativePhyloTree)
     s = 0.0
     r = root_node(t)
     @inbounds for u in 1:ntotal_nodes(t)
@@ -87,7 +98,7 @@ function tree_length(t::AbstractPhyloTree)
 end
 
 """Return APE-style `nedges × 2` parent-child edge matrix and corresponding length vector."""
-function edge_matrix(t::AbstractPhyloTree)
+function edge_matrix(t::_NativePhyloTree)
     ntot = ntotal_nodes(t)
     r = root_node(t)
     nedges = ntot - 1

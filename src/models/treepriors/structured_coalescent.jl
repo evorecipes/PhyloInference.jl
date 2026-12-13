@@ -32,7 +32,7 @@ Fields:
 - `demes::Vector{String}`: deme names (length `m`)
 - `constant::Bool`: `true` if `K == 1` (time-homogeneous equilibrium trajectory)
 """
-struct DemographicTrajectory{T<:Real}
+struct DemographicTrajectory{T<:Real} <: AbstractDemographicTrajectory
     heights::Vector{Float64}
     Fs::Vector{Matrix{T}}
     Gs::Vector{Matrix{T}}
@@ -85,7 +85,13 @@ function constant_trajectory(
     )
 end
 
+demes(traj::DemographicTrajectory) = traj.demes
 ndemes(traj::DemographicTrajectory) = length(traj.demes)
+trajectory_heights(traj::DemographicTrajectory) = traj.heights
+trajectory_times(traj::DemographicTrajectory; t_max::Float64 = traj.heights[end]) = t_max .- traj.heights
+birth_matrices(traj::DemographicTrajectory) = traj.Fs
+migration_matrices(traj::DemographicTrajectory) = traj.Gs
+population_vectors(traj::DemographicTrajectory) = traj.Ys
 
 # Smooth linear interpolation of (F(h), G(h), Y(h)) into preallocated buffers
 @inline function _interp_fgy!(
@@ -827,8 +833,14 @@ end
     enforce_pop_bound::Bool
 )::R where {R<:Real}
     A1 = zero(R)
-    @inbounds @simd for z in 1:n_ext
-        A1 += p1[z]
+    if R === Float64
+        @inbounds @simd for z in 1:n_ext
+            A1 += p1[z]
+        end
+    else
+        @inbounds for z in 1:n_ext
+            A1 += p1[z]
+        end
     end
     A2 = R(n_ext) - A1
 
@@ -867,10 +879,18 @@ end
 
     if !is_mascot
         q11 = zero(R)
-        @inbounds @simd for z in 1:n_ext
-            pz = p1[z]
-            dp1[z] = r12 - lam * pz
-            q11 += pz * pz
+        if R === Float64
+            @inbounds @simd for z in 1:n_ext
+                pz = p1[z]
+                dp1[z] = r12 - lam * pz
+                q11 += pz * pz
+            end
+        else
+            @inbounds for z in 1:n_ext
+                pz = p1[z]
+                dp1[z] = r12 - lam * pz
+                q11 += pz * pz
+            end
         end
         pair11 = A1 * A1 - q11
         pair22 = A2 * A2 - (R(n_ext) - R(2) * A1 + q11)
@@ -933,10 +953,18 @@ end
         pi2 = one(R) - pi1
         S1 = zero(R)
         S2 = zero(R)
-        @inbounds @simd for z in 1:n_ext
-            d = p1[z] - pi1
-            S1 += d
-            S2 += d * d
+        if R === Float64
+            @inbounds @simd for z in 1:n_ext
+                d = p1[z] - pi1
+                S1 += d
+                S2 += d * d
+            end
+        else
+            @inbounds for z in 1:n_ext
+                d = p1[z] - pi1
+                S1 += d
+                S2 += d * d
+            end
         end
         em1 = expm1(-lam * dt)
         e1 = one(R) + em1
@@ -959,7 +987,7 @@ end
         A1_1 = zero(R); Q11_1 = zero(R)
         A1_m = zero(R); Q11_m = zero(R)
         half_dt = R(0.5) * dt
-        @inbounds @simd for z in 1:n_ext
+        @inbounds for z in 1:n_ext
             p0 = p1[z]
             dp = r12 - lam * p0
             pm = p0 + half_dt * dp
@@ -1073,10 +1101,18 @@ function _integrate_pl_rk4_2deme!(
         # Reduces O(n_ext * nsub) RK4 inner loop to O(nsub) + one O(n_ext) pass!
         S1 = zero(R)
         S2 = zero(R)
-        @inbounds @simd for z in 1:n_ext
-            pz = p1[z]
-            S1 += pz
-            S2 += pz * pz
+        if R === Float64
+            @inbounds @simd for z in 1:n_ext
+                pz = p1[z]
+                S1 += pz
+                S2 += pz * pz
+            end
+        else
+            @inbounds for z in 1:n_ext
+                pz = p1[z]
+                S1 += pz
+                S2 += pz * pz
+            end
         end
         nf = R(n_ext)
         alpha = one(R)
@@ -3167,3 +3203,5 @@ function structured_coalescent_ancestral_states(
         enforce_pop_bound = _sc_enforce_pop_bound(p)
     )
 end
+
+supports_ad_params(::_NativeStructuredCoalescentPrior) = true

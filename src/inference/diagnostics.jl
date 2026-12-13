@@ -127,12 +127,19 @@ end
 
 """
     mcc_tree(trees::AbstractVector{<:TimeTree}; annotate_heights::Symbol = :median) -> TimeTree
+    mcc_tree(post::PhyloPosterior; name = nothing, annotate_heights::Symbol = :median) -> TimeTree
 
 Compute the Maximum Clade Credibility (MCC) summary tree (maximizing the sum
 of log clade posterior probabilities across internal nodes) and annotate its
 internal node heights with `:median` or `:mean` clade heights across matching
 posterior trees, storing posterior clade probabilities in `node_metadata[u]["posterior"]`.
 """
+function mcc_tree(post::PhyloPosterior; name::Union{Nothing, Symbol} = nothing, annotate_heights::Symbol = :median)
+    ts = trees(post; name = name)
+    tts = TimeTree[t::TimeTree for t in ts]
+    return mcc_tree(tts; annotate_heights = annotate_heights)
+end
+
 function mcc_tree(trees::AbstractVector{<:TimeTree}; annotate_heights::Symbol = :median)
     isempty(trees) && error("Cannot compute MCC tree from empty tree vector")
     taxa = sort(trees[1].tip_labels)

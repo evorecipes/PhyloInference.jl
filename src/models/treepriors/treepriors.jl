@@ -13,33 +13,7 @@
 #   Phylodynamics.jl extension hook)
 # ==============================================================================
 
-"""
-    AbstractTreePrior
-
-Abstract supertype for prior probability distributions over phylogenetic trees
-(`UnrootedTree` or `TimeTree`). Implement `tree_logpdf(prior, tree)` and
-optionally `tree_logpdf_and_height_gradient!(grad_h, prior, tree)`.
-"""
-abstract type AbstractTreePrior end
-
-"""
-    AbstractStructuredCoalescentPrior <: AbstractTreePrior
-
-Abstract supertype for multi-deme structured coalescent tree priors (implemented
-natively in `structured_coalescent.jl` and via `PhyloInferencePhylodynamicsExt`).
-"""
-abstract type AbstractStructuredCoalescentPrior <: AbstractTreePrior end
-
 Distributions.logpdf(p::AbstractTreePrior, tree::AbstractPhyloTree) = tree_logpdf(p, tree)
-
-"""
-    supports_ad_params(p::AbstractTreePrior) -> Bool
-
-Return `true` if `p` can be constructed and evaluated with `ForwardDiff.Dual`
-continuous parameters inside `ContinuousBlockLogDensity`. Extensions wrapping
-`Float64`-only external solvers may override this to `false`.
-"""
-supports_ad_params(::AbstractTreePrior) = true
 
 # Generic fallback height-gradient using central finite differences (for custom external priors)
 function tree_logpdf_and_height_gradient!(
@@ -1433,3 +1407,12 @@ tree_logpdf(p::SkygridCoalescentPrior{T}, tree::TimeTree) where {T} =
 
 tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::SkygridCoalescentPrior, tree::TimeTree)::Float64 =
     _skygrid_eval_fast!(grad_h, p, tree)
+
+# All built-in PhyloInference tree priors support ForwardDiff.Dual parameters
+supports_ad_params(::UniformTreePrior) = true
+supports_ad_params(::YulePrior) = true
+supports_ad_params(::BirthDeathPrior) = true
+supports_ad_params(::BirthDeathSkylinePrior) = true
+supports_ad_params(::ConstantCoalescentPrior) = true
+supports_ad_params(::SkylineCoalescentPrior) = true
+supports_ad_params(::SkygridCoalescentPrior) = true
