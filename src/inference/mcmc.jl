@@ -74,6 +74,9 @@ function default_operators(
     avmvn_weight::Float64 = 8.0,
     coord_hr_weight::Union{Nothing, Float64} = nothing,
     ucln_ncp::Bool = true,
+    ucln_ncp_weight::Float64 = 6.0,
+    ucln_hyper_block::Bool = true,
+    ucln_hyper_weight::Float64 = 4.0,
     ucln_swap::Bool = true,
     ucln_subtree_coord::Bool = true,
     ucln_hmc::Bool = false,
@@ -82,7 +85,10 @@ function default_operators(
     ucln_joint_hmc::Bool = false,
     ucln_joint_hmc_weight::Float64 = 4.0,
     ucln_joint_hmc_leapfrog::Int = 4,
-    skygrid_block::Bool = true
+    skygrid_block::Bool = true,
+    sc_block::Bool = true,
+    sc_block_weight::Float64 = 16.0,
+    sc_block_n_inner::Int = 5
 )
     evaluate!(dag; force_full=true)
     use_bactrian = (proposal_kernel == :bactrian)
@@ -317,9 +323,11 @@ function default_operators(
             elseif nd.value isa AbstractVector{<:Real}
                 is_pos_vec = (dist isa BranchRatePrior) ||
                              (dist isa Distributions.Product && all(d -> minimum(d) >= 0.0, dist.v))
-                skip_idx = 0
-                for (tn, rname) in relaxed_rate_nodes
-                    rname == cn && (skip_idx = root_node(dag[tn]); break)
+                skip_idx = dist isa BranchRatePrior ? dist.root_idx : 0
+                if skip_idx == 0
+                    for (tn, rname) in relaxed_rate_nodes
+                        rname == cn && (skip_idx = root_node(dag[tn]); break)
+                    end
                 end
                 if is_pos_vec
                     push!(ops, BactrianVectorScaleOperator(cn; skip_index=skip_idx, delta=0.35, m=(use_bactrian ? 0.95 : 0.0), weight=max(10.0, 0.5 * length(nd.value))))
@@ -403,7 +411,10 @@ function default_operators(
                         push!(ops, HeteroCoordinatedCrownRateOperator(tn, rn; mean_name=mean_nm, pop_name=pop_nm, delta=0.20, weight=10.0))
                     end
                     if ucln_ncp && mean_nm !== nothing && sd_nm !== nothing
-                        push!(ops, UCLNStdevRescaleOperator(tn, rn, mean_nm, sd_nm; delta=0.25, weight=6.0))
+                        push!(ops, UCLNStdevRescaleOperator(tn, rn, mean_nm, sd_nm; delta=0.25, weight=ucln_ncp_weight))
+                    end
+                    if ucln_hyper_block && mean_nm !== nothing && sd_nm !== nothing
+                        push!(ops, UCLNHyperparameterBlockOperator(tn, rn, mean_nm, sd_nm; n_inner=8, delta=0.20, weight=ucln_hyper_weight))
                     end
                     if ucln_swap
                         push!(ops, UCLNRateSwapOperator(tn, rn; delta=0.25, weight=max(8.0, 0.25 * ntips(tr_tn))))
@@ -418,6 +429,13 @@ function default_operators(
                 # I4/J1: Auto-wire zero-pruning exact GMRF Gibbs + Laplace + NCP precision block for Skygrid
                 if skygrid_block && tnd_sg.last_dist isa SkygridCoalescentPrior && log_ne_nm !== nothing
                     push!(ops, SkygridBlockOperator(tn, log_ne_nm, tau_nm; weight=12.0))
+                end
+                # M2a: Auto-wire zero-pruning correlated AVMVN block for Structured Coalescent priors
+                if sc_block && tnd_sg.last_dist isa AbstractStructuredCoalescentPrior
+                    _, _, _, _, _, _, _, _, _, _, sc_d = _discover_sc_block_params(dag, tn)
+                    if sc_d >= 2
+                        push!(ops, StructuredCoalescentBlockOperator(dag, tn; weight=sc_block_weight, n_inner=sc_block_n_inner))
+                    end
                 end
             end
         end
@@ -482,10 +500,10 @@ end
             end
         end
     end
-    # Freeze NUTS and AVMVN adaptation after burnin for exact detailed balance
+    # Freeze NUTS, AVMVN, and StructuredCoalescentBlock adaptation after burnin for exact detailed balance
     if state.iter == sampler.burnin + 1
         for op in sampler.operators
-            if op isa NUTSOperator || op isa AVMVNOperator
+            if op isa NUTSOperator || op isa AVMVNOperator || op isa StructuredCoalescentBlockOperator
                 op.adapt = false
             end
         end

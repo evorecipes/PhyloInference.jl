@@ -1097,7 +1097,8 @@ function _structured_coalescent_logpdf_2deme(
     min_substeps::Int,
     step_size_res::Float64,
     min_y::Float64,
-    enforce_pop_bound::Bool
+    enforce_pop_bound::Bool;
+    node_probs_out::Union{Nothing, Matrix{Float64}} = nothing
 )::R where {R<:Real, S<:Real}
     nt = ntips(tree)
     ntot = ntotal_nodes(tree)
@@ -1167,7 +1168,13 @@ function _structured_coalescent_logpdf_2deme(
             n_ext += 1
             @inbounds node_to_col[u] = n_ext
             @inbounds col_to_node[n_ext] = u
-            @inbounds p1[n_ext] = R(_tip_p1_val(tip_src, u))
+            p1_tip = R(_tip_p1_val(tip_src, u))
+            @inbounds p1[n_ext] = p1_tip
+            if node_probs_out !== nothing
+                p1v = Float64(ForwardDiff.value(p1_tip))
+                @inbounds node_probs_out[u, 1] = p1v
+                @inbounds node_probs_out[u, 2] = 1.0 - p1v
+            end
         else
             @inbounds chs = tree.children[u]
             length(chs) == 2 || error("Structured coalescent requires binary TimeTree")
@@ -1214,7 +1221,13 @@ function _structured_coalescent_logpdf_2deme(
             loglik += log(corate) - L_accum
             L_accum = zero(R)
 
-            @inbounds p1[col1] = pa1 / corate
+            p1_par = pa1 / corate
+            @inbounds p1[col1] = p1_par
+            if node_probs_out !== nothing
+                p1v = Float64(ForwardDiff.value(p1_par))
+                @inbounds node_probs_out[u, 1] = p1v
+                @inbounds node_probs_out[u, 2] = 1.0 - p1v
+            end
             @inbounds node_to_col[c1] = 0
             @inbounds node_to_col[u] = col1
             @inbounds col_to_node[col1] = u
@@ -1417,7 +1430,8 @@ function _structured_coalescent_logpdf_const_general_d(
     G_in,
     Y_in::AbstractVector,
     min_y::Float64;
-    island_M = nothing
+    island_M = nothing,
+    node_probs_out::Union{Nothing, Matrix{Float64}} = nothing
 )::R where {R<:Real, S<:Real}
     nt = ntips(tree)
     ntot = ntotal_nodes(tree)
@@ -1591,11 +1605,19 @@ function _structured_coalescent_logpdf_const_general_d(
             if tip_src isa AbstractVector{Int}
                 @inbounds st = tip_src[u]
                 @inbounds for k in 1:m
-                    P[k, n_ext] = (k == st) ? one(R) : zero(R)
+                    pk = (k == st) ? one(R) : zero(R)
+                    P[k, n_ext] = pk
+                    if node_probs_out !== nothing
+                        node_probs_out[u, k] = (k == st) ? 1.0 : 0.0
+                    end
                 end
             else
                 @inbounds for k in 1:m
-                    P[k, n_ext] = R(tip_src[u, k])
+                    pk = Float64(tip_src[u, k])
+                    P[k, n_ext] = R(pk)
+                    if node_probs_out !== nothing
+                        node_probs_out[u, k] = pk
+                    end
                 end
             end
         else
@@ -1631,7 +1653,11 @@ function _structured_coalescent_logpdf_const_general_d(
 
             inv_cr = one(R) / corate
             @inbounds for k in 1:m
-                P[k, col1] = pa[k] * inv_cr
+                pk = pa[k] * inv_cr
+                P[k, col1] = pk
+                if node_probs_out !== nothing
+                    node_probs_out[u, k] = Float64(ForwardDiff.value(pk))
+                end
             end
             @inbounds node_to_col[c1] = 0
             @inbounds node_to_col[u] = col1
@@ -1839,7 +1865,8 @@ function structured_coalescent_logpdf(
     min_y::Float64 = 1e-6,
     time_of_origin_boundary_condition::Bool = false,
     enforce_pop_bound::Bool = true,
-    use_2deme_fast::Bool = true
+    use_2deme_fast::Bool = true,
+    node_probs_out::Union{Nothing, Matrix{Float64}} = nothing
 ) where {S<:Real, T<:Real}
     R = promote_type(typeof(float(zero(S))), typeof(float(zero(T))))
     nt = ntips(tree)
@@ -1876,7 +1903,8 @@ function structured_coalescent_logpdf(
         if all_sum1
             return _structured_coalescent_logpdf_2deme(
                 R, heights, tree, sample_states, traj, nothing,
-                is_mascot, min_substeps, step_size_res, min_y, enforce_pop_bound
+                is_mascot, min_substeps, step_size_res, min_y, enforce_pop_bound;
+                node_probs_out = node_probs_out
             )
         end
     end
@@ -1884,7 +1912,8 @@ function structured_coalescent_logpdf(
     # L1a specialized M0-collapsed matrix-exponential Boole kernel for constant D >= 3 :PL2
     if use_2deme_fast && m >= 3 && (traj.constant || length(traj.heights) == 1) && !is_ql && !is_mascot && !enforce_pop_bound
         return _structured_coalescent_logpdf_const_general_d(
-            R, heights, tree, sample_states, m, traj.Fs[1], traj.Gs[1], traj.Ys[1], min_y
+            R, heights, tree, sample_states, m, traj.Fs[1], traj.Gs[1], traj.Ys[1], min_y;
+            node_probs_out = node_probs_out
         )
     end
 
@@ -1954,7 +1983,11 @@ function structured_coalescent_logpdf(
             node_to_col[u] = n_ext
             col_to_node[n_ext] = u
             @inbounds for k in 1:m
-                P[k, n_ext] = R(sample_states[u, k])
+                pk = sample_states[u, k]
+                P[k, n_ext] = R(pk)
+                if node_probs_out !== nothing
+                    node_probs_out[u, k] = pk
+                end
             end
         else
             # Internal coalescent event u with daughters c1, c2
@@ -2003,7 +2036,11 @@ function structured_coalescent_logpdf(
             # Replace col1 with parent node u (state pa / corate) and swap-remove col2
             inv_cr = one(R) / corate
             @inbounds for k in 1:m
-                P[k, col1] = pa[k] * inv_cr
+                pk = pa[k] * inv_cr
+                P[k, col1] = pk
+                if node_probs_out !== nothing
+                    node_probs_out[u, k] = Float64(ForwardDiff.value(pk))
+                end
             end
             node_to_col[c1] = 0
             node_to_col[u] = col1
@@ -2572,4 +2609,156 @@ function _structured_coalescent_height_grad!(
         end
     end
     return val
+end
+
+"""
+    structured_coalescent_ancestral_states(p::AbstractStructuredCoalescentPrior, tree::TimeTree)
+    structured_coalescent_ancestral_states(heights, tree, sample_states, traj; ...)
+
+Compute the structured coalescent log-likelihood and exact internal-node / root
+deme posterior probability distributions (`pa / corate` at every coalescent node)
+in a single backward ODE sweep.
+
+Supports all native structured coalescent priors (`IslandStructuredCoalescentPrior`,
+`ODEStructuredCoalescentPrior`, `StructuredCoalescentTrajectoryPrior`) across the
+exact 2-deme kernel, constant `D >= 3` Boole kernel, and general time-varying
+`:PL2` / `:MASCOT` / `:QL` RK4 kernels.
+
+Returns a `NamedTuple`:
+- `loglik::Float64`: structured coalescent log-likelihood (identical to `tree_logpdf`)
+- `node_probs::Matrix{Float64}`: `ntotal_nodes(tree) × m` matrix where row `u` is
+  the deme probability vector at node `u` (tips `1:ntips` hold sample states; internal
+  nodes `(ntips+1):ntotal` hold coalescent parent deme probabilities)
+- `root_probs::Vector{Float64}`: length-`m` inferred root deme probability vector
+- `demes::Vector{String}`: deme names
+"""
+function structured_coalescent_ancestral_states(
+    heights::AbstractVector{<:Real},
+    tree::TimeTree,
+    sample_states::AbstractMatrix{Float64},
+    traj::DemographicTrajectory;
+    likelihood::Symbol = :PL2,
+    min_substeps::Int = 4,
+    step_size_res::Float64 = 2.0,
+    min_y::Float64 = 1e-6,
+    time_of_origin_boundary_condition::Bool = false,
+    enforce_pop_bound::Bool = true,
+    use_2deme_fast::Bool = true
+)
+    ntot = ntotal_nodes(tree)
+    m = ndemes(traj)
+    node_probs = fill(NaN, ntot, m)
+    ll = Float64(ForwardDiff.value(structured_coalescent_logpdf(
+        heights, tree, sample_states, traj;
+        likelihood = likelihood,
+        min_substeps = min_substeps,
+        step_size_res = step_size_res,
+        min_y = min_y,
+        time_of_origin_boundary_condition = time_of_origin_boundary_condition,
+        enforce_pop_bound = enforce_pop_bound,
+        use_2deme_fast = use_2deme_fast,
+        node_probs_out = node_probs
+    )))
+    if !isfinite(ll)
+        fill!(node_probs, NaN)
+    end
+    r = root_node(tree)
+    return (
+        loglik = ll,
+        node_probs = node_probs,
+        root_probs = Float64[node_probs[r, k] for k in 1:m],
+        demes = copy(traj.demes)
+    )
+end
+
+function structured_coalescent_ancestral_states(
+    p::_NativeStructuredCoalescentPrior,
+    tree::TimeTree
+)
+    ntot = ntotal_nodes(tree)
+    if p isa IslandStructuredCoalescentPrior && p.likelihood === :PL2 && p.tip_states !== nothing && p.sample_states === nothing
+        m = length(p.Ne)
+        node_probs = fill(NaN, ntot, m)
+        if !is_valid_timetree(tree)
+            return (loglik = -Inf, node_probs = node_probs, root_probs = fill(NaN, m), demes = copy(p.demes))
+        end
+        ll = if m == 2
+            Ne1 = Float64(ForwardDiff.value(p.Ne[1])); Ne2 = Float64(ForwardDiff.value(p.Ne[2]))
+            M21 = Float64(ForwardDiff.value(p.M[2, 1])); M12 = Float64(ForwardDiff.value(p.M[1, 2]))
+            const_fgy = (0.5 * Ne1, 0.0, 0.0, 0.5 * Ne2, Ne2 * M21, Ne1 * M12, Ne1, Ne2)
+            _structured_coalescent_logpdf_2deme(
+                Float64, tree.node_heights, tree, p.tip_states, nothing, const_fgy,
+                false, p.min_substeps, 2.0, p.min_y, false;
+                node_probs_out = node_probs
+            )
+        elseif m >= 3
+            Ne_f = Float64[Float64(ForwardDiff.value(x)) for x in p.Ne]
+            M_f = Float64[Float64(ForwardDiff.value(p.M[i, j])) for i in 1:m, j in 1:m]
+            _structured_coalescent_logpdf_const_general_d(
+                Float64, tree.node_heights, tree, p.tip_states, m, nothing, nothing, Ne_f, p.min_y;
+                island_M = M_f, node_probs_out = node_probs
+            )
+        else
+            traj = demographic_trajectory(p, tree)
+            S = _sc_sample_states(p, tree, m)
+            structured_coalescent_logpdf(
+                tree.node_heights, tree, S, traj;
+                likelihood = :PL2, min_substeps = p.min_substeps, step_size_res = 2.0,
+                min_y = p.min_y, enforce_pop_bound = false, node_probs_out = node_probs
+            )
+        end
+        if !isfinite(ll)
+            fill!(node_probs, NaN)
+        end
+        r = root_node(tree)
+        return (
+            loglik = Float64(ll),
+            node_probs = node_probs,
+            root_probs = Float64[node_probs[r, k] for k in 1:m],
+            demes = copy(p.demes)
+        )
+    elseif p isa ODEStructuredCoalescentPrior && p.ode_rhs! === _two_deme_sir_rhs! && p.fgy_fn === _two_deme_sir_fgy && p.likelihood !== :QL && p.tip_states !== nothing && p.sample_states === nothing
+        node_probs = fill(NaN, ntot, 2)
+        if !is_valid_timetree(tree)
+            return (loglik = -Inf, node_probs = node_probs, root_probs = fill(NaN, 2), demes = copy(p.demes))
+        end
+        t_end = p.t1 === nothing ? tree.max_tip_date : p.t1
+        t_start = p.t0 < t_end ? p.t0 : (t_end - max(root_height(tree) * 1.25, 1.0))
+        traj_f = _solve_two_deme_sir_flat(p.u0, p.params, Float64(t_start), Float64(t_end), p.nsteps)
+        if p.time_of_origin_boundary_condition && root_height(tree) > traj_f.heights[end]
+            return (loglik = -Inf, node_probs = node_probs, root_probs = fill(NaN, 2), demes = copy(p.demes))
+        end
+        R = eltype(traj_f.Y1)
+        ll = Float64(ForwardDiff.value(_structured_coalescent_logpdf_2deme(
+            R, tree.node_heights, tree, p.tip_states, traj_f, nothing,
+            (p.likelihood === :MASCOT || p.likelihood === :PL1),
+            p.min_substeps, p.step_size_res, p.min_y, true;
+            node_probs_out = node_probs
+        )))
+        if !isfinite(ll)
+            fill!(node_probs, NaN)
+        end
+        r = root_node(tree)
+        return (
+            loglik = ll,
+            node_probs = node_probs,
+            root_probs = Float64[node_probs[r, 1], node_probs[r, 2]],
+            demes = copy(p.demes)
+        )
+    end
+    traj = demographic_trajectory(p, tree)
+    S = _sc_sample_states(p, tree, ndemes(traj))
+    if !is_valid_timetree(tree)
+        m = ndemes(traj)
+        return (loglik = -Inf, node_probs = fill(NaN, ntot, m), root_probs = fill(NaN, m), demes = copy(traj.demes))
+    end
+    return structured_coalescent_ancestral_states(
+        tree.node_heights, tree, S, traj;
+        likelihood = _sc_likelihood(p),
+        min_substeps = _sc_min_substeps(p),
+        step_size_res = _sc_step_size_res(p),
+        min_y = _sc_min_y(p),
+        time_of_origin_boundary_condition = _sc_origin_bc(p),
+        enforce_pop_bound = _sc_enforce_pop_bound(p)
+    )
 end

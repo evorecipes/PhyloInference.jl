@@ -305,10 +305,16 @@ function _fit_point_estimate(
     c_names = continuous_nodes(dag)
     has_unrooted_only = !isempty(t_names) && all(tn -> dag[tn] isa UnrootedTree, t_names)
     max_nt = isempty(t_names) ? 0 : maximum(ntips(dag[tn]) for tn in t_names)
-    # Empirical crossover from R2 ablation: analytical-adjoint L-BFGS is faster for
-    # small/medium well-conditioned trees (<= 64t), while O(1) directional Newton +
-    # 4-subtree NNI is ~58x faster on large / low-divergence unrooted trees (>= 80t)!
-    run_dir = use_directional === nothing ? (has_unrooted_only && max_nt >= 80) : (use_directional && has_unrooted_only)
+    max_ns = 0
+    for nd in dag.clamped_nodes
+        if nd.last_dist isa PhyloCTMC
+            max_ns = max(max_ns, nstates(alphabet(nd.last_dist.sub_model)))
+        end
+    end
+    # Empirical crossover from R2 + M5 ablation: analytical-adjoint L-BFGS is faster for
+    # small/medium DNA trees (<= 64t), while O(1) eigenspace directional Newton +
+    # 4-subtree NNI is much faster on large DNA trees (>= 80t) AND 20-state AA / 61-state Codon trees!
+    run_dir = use_directional === nothing ? (has_unrooted_only && (max_nt >= 80 || (max_ns >= 20 && max_nt >= 16))) : (use_directional && has_unrooted_only)
 
     score_fn() = include_prior ? logjoint(dag) : loglikelihood(dag)
     prev_obj = -Inf
@@ -320,17 +326,17 @@ function _fit_point_estimate(
         if run_dir
             # Fast O(N) directional Newton branch optimization + parameter-only L-BFGS!
             for tn in t_names
-                directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+                directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
             end
             obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
             topo_changed = false
             if optimize_topology
                 for tn in t_names
-                    topo_changed |= directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true)
+                    topo_changed |= directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true, do_nni=true)
                 end
                 if topo_changed
                     for tn in t_names
-                        directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+                        directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
                     end
                     obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
                 end
@@ -366,7 +372,7 @@ function _fit_point_estimate(
             if topo_changed
                 if run_dir
                     for tn in t_names
-                        directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+                        directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
                     end
                     obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
                 else
@@ -385,7 +391,7 @@ function _fit_point_estimate(
     # Final joint polish when directional mode was used
     if run_dir
         for tn in t_names
-            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
         end
     end
 
@@ -425,13 +431,13 @@ function _fit_point_estimate(
 
             # Fast directional NNI + branch Newton hill-climbing to local optimum
             for _ in 1:15
-                directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
-                tc = directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true)
+                directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
+                tc = directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true, do_nni=true)
                 !tc && break
             end
-            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
             _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 20), min_alpha=eff_min_alpha)
-            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
             evaluate!(dag; force_full=true)
 
             cand_score = score_fn()
@@ -467,7 +473,7 @@ function _fit_point_estimate(
         mark_all_dirty!(dag[tn])
         evaluate!(dag; force_full=true)
         if run_dir
-            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false)
+            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
             _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
         else
             _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=min(max_lbfgs_iters, 40), min_alpha=eff_min_alpha)
