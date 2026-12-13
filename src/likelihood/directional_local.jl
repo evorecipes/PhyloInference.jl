@@ -668,6 +668,9 @@ function compute_path_up_message!(
         fill!(cache.last_P_subs, -1.0)
     end
 
+    if isempty(cache.q_buf)
+        cache.q_buf = Array{Float64, 3}(undef, ns, np, nc)
+    end
     msg_sib = cache.q_buf # reuse cache scratch (ns × np × nc)
     up_next = Array{Float64, 3}(undef, ns, np, nc)
     sc_next = Matrix{Float64}(undef, np, nc)
@@ -1098,6 +1101,9 @@ function _score_narrow_dir_core!(
         if model_changed
             cache.last_model_hash = mhash
             fill!(cache.last_P_subs, -1.0)
+        end
+        if isempty(cache.q_buf)
+            cache.q_buf = Array{Float64, 3}(undef, ns, np, nc)
         end
         msg_sib = cache.q_buf
         up_next = sc.up_next; sc_next = sc.sc_next
