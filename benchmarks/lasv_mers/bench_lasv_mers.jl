@@ -28,7 +28,7 @@ using Serialization
 using Statistics
 using Printf
 
-const SCRATCH    = "/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch"
+const SCRATCH    = get(ENV, "PHYLO_BENCH_SCRATCH", joinpath(@__DIR__, "scratch"))
 const DATA_DIR   = joinpath(SCRATCH, "lasv_mers")
 const RUN_DIR    = joinpath(DATA_DIR, "runs")
 const TOOLS      = joinpath(SCRATCH, "tools")

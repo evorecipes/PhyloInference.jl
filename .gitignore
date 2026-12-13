@@ -26,3 +26,7 @@ benchmarks/compare_external/beagle_bench/
 benchmarks/compare_external/data/
 benchmarks/nextstrain/data/
 benchmarks/nextstrain/data_cds_aa/
+benchmarks/nextstrain/raw_cache/
+benchmarks/nextstrain/out/
+benchmarks/*/scratch/
+benchmarks/*/tools/

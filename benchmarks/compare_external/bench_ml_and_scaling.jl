@@ -13,7 +13,7 @@ using Random
 using Statistics
 using Printf
 
-const TOOLS = "/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch/tools"
+const TOOLS = get(ENV, "PHYLO_BENCH_TOOLS", joinpath(@__DIR__, "tools"))
 const IQ    = joinpath(TOOLS, "iqtree-3.1.4-macOS-arm", "bin", "iqtree3")
 const BDIR  = joinpath(@__DIR__, "bench_out")
 mkpath(BDIR)

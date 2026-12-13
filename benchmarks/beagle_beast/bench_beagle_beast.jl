@@ -28,7 +28,7 @@ using Random
 using Statistics
 using Printf
 
-const SCRATCH   = "/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch"
+const SCRATCH   = get(ENV, "PHYLO_BENCH_SCRATCH", joinpath(@__DIR__, "scratch"))
 const REPO_DIR  = joinpath(SCRATCH, "BeagleBeastBenchmark")
 const RUN_DIR   = joinpath(SCRATCH, "beagle_beast_runs")
 const TOOLS     = joinpath(SCRATCH, "tools")

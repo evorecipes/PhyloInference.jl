@@ -6,7 +6,7 @@ makedocs(
     modules = [PhyloInference],
     format = Documenter.HTML(
         prettyurls = get(ENV, "CI", "false") == "true",
-        canonical = "https://epirecip.es/PhyloInference.jl/",
+        canonical = "https://evorecipes.github.io/PhyloInference.jl/",
     ),
     pages = [
         "Home" => "index.md",

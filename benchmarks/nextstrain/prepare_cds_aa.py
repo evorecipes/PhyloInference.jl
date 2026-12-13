@@ -120,7 +120,7 @@ def main():
         ("flu_h3n2_ha", os.path.join(ROOT, "data/flu_h3n2_ha/aligned.fasta"), os.path.join(ROOT, "data/flu_h3n2_ha/dates.tsv")),
         ("flu_h1n1pdm_ha", os.path.join(ROOT, "data/flu_h1n1pdm_ha/aligned.fasta"), os.path.join(ROOT, "data/flu_h1n1pdm_ha/dates.tsv")),
         ("flu_h5n1_ha", os.path.join(ROOT, "data/flu_h5n1_ha/aligned.fasta"), os.path.join(ROOT, "data/flu_h5n1_ha/dates.tsv")),
-        ("mers_spike", "/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch/lasv_mers/mers_spike.fasta", None),
+        ("mers_spike", os.environ.get("PHYLO_MERS_SPIKE_FASTA", os.path.join(ROOT, "data/mers_spike/aligned.fasta")), None),
     ]
     rows = []
     for name, fa_path, dt_path in sources:

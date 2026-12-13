@@ -3,10 +3,10 @@ using PhyloInference, Distributions, MCMCDiagnosticTools, Random, Statistics, Pr
 const NS_ROOT = @__DIR__
 const DATA_DIR = joinpath(NS_ROOT, "data")
 const MANIFEST = joinpath(NS_ROOT, "manifest.tsv")
-const OUT_DIR = "/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch/nextstrain_bench"
+const OUT_DIR = get(ENV, "PHYLO_NEXTSTRAIN_OUT", joinpath(@__DIR__, "out"))
 mkpath(OUT_DIR)
 
-const TOOLS = "/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch/tools"
+const TOOLS = get(ENV, "PHYLO_BENCH_TOOLS", joinpath(@__DIR__, "tools"))
 const JAVA = joinpath(TOOLS, "jdk-21.0.13.1+2", "Contents", "Home", "bin", "java")
 const BX_JAR = joinpath(TOOLS, "BEASTv10.6.0", "lib", "beast.jar")
 const BEAGLE_LIB = "/opt/homebrew/lib"

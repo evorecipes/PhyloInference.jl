@@ -1,5 +1,6 @@
 # Benchmarks & Profiling
 
+* [Master Experiment Ledger (Promoted, Opt-In & Rejected/Deferred Mechanisms)](experiment-ledger.md) - Consolidated index of all promoted, opt-in, and rejected/deferred experiments across every ablation series (A/M1–M6 through M1–M5), preserving the complete experimental record in `lab/wiki`.
 * [CPU Pruning Throughput & Allocation Profile](pruning-performance.md) - Measured single-threaded Julia 1.13.4 performance and allocation results for DNA, AA, and Codon pruning and O(N) gradients.
 * [External Tool Validation (IQ-TREE 3, MrBayes, BEAST 2/X, RevBayes)](external-tool-comparison.md) - Head-to-head fixed-tree log-likelihood, ML, and Bayesian posterior comparisons against IQ-TREE 3.1.4, MrBayes 3.2.10, BEAST 2.6.7, and RevBayes 1.4.2.
 * [Head-to-Head Speed, ESS/s, and Scaling Benchmarks](speed-and-ess-benchmarks.md) - Single-threaded Apple M5 Max ML runtime, Bayesian ESS/second, and 16-to-256-taxa pruning/gradient scaling benchmarks.

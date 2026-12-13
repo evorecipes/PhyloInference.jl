@@ -13,6 +13,7 @@ import lzma
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,9 +23,9 @@ ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-ZSTD_BIN = "/Users/sdwfrost/.julia/juliaup/julia-1.13.4+0.aarch64.apple.darwin14/Julia-1.13.app/Contents/Resources/julia/libexec/julia/zstd"
-NEXTCLADE_BIN = "/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch/tools/nextclade"
-RAW_CACHE = Path("/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch/nextstrain_raw")
+ZSTD_BIN = os.environ.get("ZSTD_BIN") or shutil.which("zstd") or "zstd"
+NEXTCLADE_BIN = os.environ.get("NEXTCLADE_BIN") or shutil.which("nextclade") or "nextclade"
+RAW_CACHE = Path(os.environ.get("PHYLO_NEXTSTRAIN_CACHE", str(ROOT / "raw_cache")))
 RAW_CACHE.mkdir(parents=True, exist_ok=True)
 
 # 16 diverse real viral pathogens linked from https://nextstrain.org/pathogens

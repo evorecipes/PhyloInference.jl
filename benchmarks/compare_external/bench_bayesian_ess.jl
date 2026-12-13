@@ -17,7 +17,7 @@ using Random
 using Statistics
 using Printf
 
-const TOOLS = "/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch/tools"
+const TOOLS = get(ENV, "PHYLO_BENCH_TOOLS", joinpath(@__DIR__, "tools"))
 const BASE  = @__DIR__
 const DATA  = joinpath(BASE, "data")
 const JAVA_HOME = joinpath(TOOLS, "jdk-21.0.13.1+2", "Contents", "Home")

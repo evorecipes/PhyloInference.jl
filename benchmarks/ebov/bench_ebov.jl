@@ -30,7 +30,7 @@ using Random
 using Statistics
 using Printf
 
-const SCRATCH  = "/Users/sdwfrost/.gemini/antigravity/brain/76565daf-2c8d-4945-8bca-844a8cff18c3/scratch"
+const SCRATCH  = get(ENV, "PHYLO_BENCH_SCRATCH", joinpath(@__DIR__, "scratch"))
 const EBOV_DIR = joinpath(SCRATCH, "ebov")
 const TOOLS    = joinpath(SCRATCH, "tools")
 const JAVA_BIN = joinpath(TOOLS, "jdk-21.0.13.1+2", "Contents", "Home", "bin", "java")
