@@ -13,6 +13,8 @@ Provides `ncategories(r)`, `category_rates(r)`, and `category_weights(r)`.
 """
 abstract type AbstractRateModel end
 
+const _UNIFORM_ONE = Float64[1.0]
+
 """
     UniformRates()
 
@@ -21,8 +23,8 @@ Homogeneous rate across all sites (1 category with rate 1.0 and weight 1.0).
 struct UniformRates <: AbstractRateModel end
 
 Distributions.ncategories(::UniformRates) = 1
-category_rates(::UniformRates) = Float64[1.0]
-category_weights(::UniformRates) = Float64[1.0]
+category_rates(::UniformRates) = copy(_UNIFORM_ONE)
+category_weights(::UniformRates) = copy(_UNIFORM_ONE)
 
 """
     DiscreteGamma(alpha::Real, ncat::Int = 4; method::Symbol = :mean)

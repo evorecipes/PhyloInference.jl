@@ -324,13 +324,16 @@ function default_operators(
                 is_pos_vec = (dist isa BranchRatePrior) ||
                              (dist isa Distributions.Product && all(d -> minimum(d) >= 0.0, dist.v))
                 skip_idx = dist isa BranchRatePrior ? dist.root_idx : 0
-                if skip_idx == 0
-                    for (tn, rname) in relaxed_rate_nodes
-                        rname == cn && (skip_idx = root_node(dag[tn]); break)
+                tn_for_rate = nothing
+                for (tn, rname) in relaxed_rate_nodes
+                    if rname == cn
+                        tn_for_rate = tn
+                        skip_idx == 0 && (skip_idx = root_node(dag[tn]))
+                        break
                     end
                 end
                 if is_pos_vec
-                    push!(ops, BactrianVectorScaleOperator(cn; skip_index=skip_idx, delta=0.35, m=(use_bactrian ? 0.95 : 0.0), weight=max(10.0, 0.5 * length(nd.value))))
+                    push!(ops, BactrianVectorScaleOperator(cn; skip_index=skip_idx, delta=0.35, m=(use_bactrian ? 0.95 : 0.0), weight=max(10.0, 0.5 * length(nd.value)), tree_name=tn_for_rate))
                 else
                     push!(ops, BactrianVectorSlideOperator(cn; skip_index=skip_idx, width=0.5, m=(use_bactrian ? 0.95 : 0.0), weight=max(10.0, 0.5 * length(nd.value))))
                 end
@@ -528,13 +531,19 @@ function AbstractMCMC.step(
     return _snapshot_state(state.dag, state.iter), state
 end
 
+@inline function _copy_param_val(v)
+    v isa AbstractArray && return copy(v)
+    isbitstype(typeof(v)) && return v
+    return deepcopy(v)
+end
+
 function _snapshot_state(dag::ModelDAG, iter::Int)
     return (
         iter = iter,
         lp = logprior(dag),
         ll = loglikelihood(dag),
         lj = logjoint(dag),
-        params = Dict{Symbol, Any}(cn => deepcopy(dag[cn]) for cn in continuous_nodes(dag)),
+        params = Dict{Symbol, Any}(cn => _copy_param_val(dag[cn]) for cn in continuous_nodes(dag)),
         trees = Dict{Symbol, AbstractPhyloTree}(tn => copy(dag[tn]) for tn in tree_nodes(dag))
     )
 end
@@ -612,7 +621,7 @@ function sample_mcmc(
             push!(ll_tr, loglikelihood(st_dag))
             push!(lj_tr, logjoint(st_dag))
             for cn in c_names
-                push!(p_traces[cn], deepcopy(st_dag[cn]))
+                push!(p_traces[cn], _copy_param_val(st_dag[cn]))
             end
             for tn in t_names
                 push!(t_traces[tn], copy(st_dag[tn]))

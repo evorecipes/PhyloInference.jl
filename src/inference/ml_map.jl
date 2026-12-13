@@ -71,7 +71,7 @@ function _optimize_continuous_lbfgs!(
         z0[ai] < z_alpha_lo && (z0[ai] = z_alpha_lo)
     end
     best_z = copy(z0)
-    best_val = LogDensityProblems.logdensity(ldp, z0)
+    best_val = -Inf
 
     last_z = fill(NaN, D)
     last_val = -Inf
@@ -105,6 +105,9 @@ function _optimize_continuous_lbfgs!(
         return last_val, last_grad
     end
 
+    # Single initial evaluation seeds best_val, last_z, last_val, and last_grad (reused by L-BFGS at z0!)
+    eval_cached!(z0)
+
     f(z) = -first(eval_cached!(z))
     function g!(G, z)
         _, gr = eval_cached!(z)
@@ -118,11 +121,17 @@ function _optimize_continuous_lbfgs!(
         Optim.Options(iterations = max_iters, g_tol = g_tol, allow_f_increases = true)
     )
 
+    clamped_alpha = false
     for ai in alpha_idxs
-        best_z[ai] < z_alpha_lo && (best_z[ai] = z_alpha_lo)
+        if best_z[ai] < z_alpha_lo
+            best_z[ai] = z_alpha_lo
+            clamped_alpha = true
+        end
     end
-    unpack_unconstrained!(ldp, best_z)
-    evaluate!(dag; force_full=true)
+    if clamped_alpha || best_z != last_z || !_all_native_ctmc_caches(ldp)
+        unpack_unconstrained!(ldp, best_z)
+        evaluate!(dag; force_full=true)
+    end
     return include_prior ? logjoint(dag) : loglikelihood(dag)
 end
 
@@ -287,6 +296,8 @@ function _fit_point_estimate(
     optimize_topology::Bool = true,
     use_directional::Union{Nothing, Bool} = nothing,
     use_spr::Bool = false,
+    resolve_polytomies::Bool = true,
+    n_starts::Int = 1,
     max_rounds::Int = 10,
     max_lbfgs_iters::Int = 80,
     tol::Float64 = 1e-4,
@@ -306,44 +317,131 @@ function _fit_point_estimate(
     has_unrooted_only = !isempty(t_names) && all(tn -> dag[tn] isa UnrootedTree, t_names)
     max_nt = isempty(t_names) ? 0 : maximum(ntips(dag[tn]) for tn in t_names)
     max_ns = 0
+    primary_aln = nothing
     for nd in dag.clamped_nodes
         if nd.last_dist isa PhyloCTMC
             max_ns = max(max_ns, nstates(alphabet(nd.last_dist.sub_model)))
+            if primary_aln === nothing && nd.value isa SiteAlignment
+                primary_aln = nd.value::SiteAlignment
+            end
         end
     end
-    # Empirical crossover from R2 + M5 ablation: analytical-adjoint L-BFGS is faster for
-    # small/medium DNA trees (<= 64t), while O(1) eigenspace directional Newton +
-    # 4-subtree NNI is much faster on large DNA trees (>= 80t) AND 20-state AA / 61-state Codon trees!
-    run_dir = use_directional === nothing ? (has_unrooted_only && (max_nt >= 80 || (max_ns >= 20 && max_nt >= 16))) : (use_directional && has_unrooted_only)
+    # Empirical crossover from R2 + M5 + polytomy ablation: eigenspace directional Newton +
+    # 4-subtree NNI is faster and higher-logL on DNA trees (>= 32t) and AA/Codon trees (>= 16t)!
+    run_dir = use_directional === nothing ? (has_unrooted_only && (max_nt >= 32 || (max_ns >= 20 && max_nt >= 16))) : (use_directional && has_unrooted_only)
+
+    # Optional multi-start parsimony screening (e.g., n_starts = 6 on extreme polytomy-heavy outbreaks)
+    if n_starts > 1 && optimize_topology && has_unrooted_only && length(t_names) == 1 &&
+       primary_aln !== nothing && max_nt >= 5 && nstates(primary_aln) <= 64
+        tn0 = t_names[1]
+        best_init_dag = dag
+        # Screen current starting tree + (n_starts - 1) randomized stepwise-addition parsimony trees
+        cand_trees = UnrootedTree[copy(dag[tn0]::UnrootedTree)]
+        for _ in 2:n_starts
+            push!(cand_trees, parsimony_stepwise_tree(primary_aln; rng=rng))
+        end
+        best_screen = -Inf
+        for tr_c in cand_trees
+            dc = deepcopy(dag_in)
+            set_value!(dc, tn0, tr_c)
+            # Clear inherited likelihood caches so tip-label mappings match tr_c
+            for dnd in dc.clamped_nodes
+                if dnd.last_dist isa PhyloCTMC
+                    dnd.cache = nothing
+                end
+            end
+            mark_all_dirty!(dc[tn0])
+            evaluate!(dc; force_full=true)
+            directional_branch_and_nni_sweep!(dc, tn0; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
+            for _ in 1:3
+                tc = directional_branch_and_nni_sweep!(dc, tn0; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true, do_nni=true)
+                !tc && break
+            end
+            directional_branch_and_nni_sweep!(dc, tn0; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
+            sc = include_prior ? logjoint(dc) : loglikelihood(dc)
+            if isfinite(sc) && sc > best_screen
+                best_screen = sc
+                best_init_dag = dc
+            end
+        end
+        dag = best_init_dag
+    end
 
     score_fn() = include_prior ? logjoint(dag) : loglikelihood(dag)
     prev_obj = -Inf
     converged = false
     n_rounds = 0
 
+    # Initial continuous / branch optimization ONCE before topology rounds (avoids back-to-back duplicate passes!)
+    if run_dir
+        for tn in t_names
+            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
+        end
+        obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
+        prev_obj = obj
+    else
+        obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters, min_alpha=eff_min_alpha)
+        prev_obj = obj
+    end
+
     for round in 1:max_rounds
         n_rounds = round
+        topo_changed = false
         if run_dir
-            # Fast O(N) directional Newton branch optimization + parameter-only L-BFGS!
-            for tn in t_names
-                directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
-            end
-            obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
-            topo_changed = false
             if optimize_topology
                 for tn in t_names
-                    topo_changed |= directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true, do_nni=true)
+                    # Inner directional NNI hill-climbing to convergence (prevents premature max_rounds cutoff!)
+                    for sw in 1:25
+                        tc = directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true, do_nni=true)
+                        if tc
+                            topo_changed = true
+                            if sw % 3 == 0
+                                directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
+                            end
+                        else
+                            break
+                        end
+                    end
                 end
                 if topo_changed
                     for tn in t_names
                         directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
                     end
                     obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
+                else
+                    # Refine branches + continuous params to match optimize_topology=false convergence
+                    for tn in t_names
+                        directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
+                    end
+                    cur_s = score_fn()
+                    if abs(cur_s - prev_obj) >= tol
+                        obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
+                    else
+                        obj = cur_s
+                    end
                 end
+                # Exact ML zero-branch polytomy collapse & greedy re-resolution once NNI plateaus
+                if resolve_polytomies
+                    poly_changed = false
+                    for tn in t_names
+                        poly_changed |= resolve_polytomies_ml!(dag, tn; include_prior=include_prior)
+                    end
+                    if poly_changed
+                        topo_changed = true
+                        for tn in t_names
+                            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
+                        end
+                        obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
+                    end
+                end
+            else
+                # Topology fixed: refine branches + continuous params until converged
+                for tn in t_names
+                    directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
+                end
+                obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 35), min_alpha=eff_min_alpha)
             end
         else
-            obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters, min_alpha=eff_min_alpha)
-            topo_changed = false
             if optimize_topology
                 for tn in t_names
                     tr = dag[tn]
@@ -360,6 +458,8 @@ function _fit_point_estimate(
                 if topo_changed
                     obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters, min_alpha=eff_min_alpha)
                 end
+            elseif round > 1
+                obj = _optimize_continuous_lbfgs!(dag; include_prior=include_prior, max_iters=max_lbfgs_iters, min_alpha=eff_min_alpha)
             end
         end
 
@@ -388,7 +488,7 @@ function _fit_point_estimate(
         prev_obj = obj
     end
 
-    # Final joint polish when directional mode was used
+    # Final branch polish only if directional mode ran L-BFGS after the last branch sweep
     if run_dir
         for tn in t_names
             directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
@@ -429,16 +529,13 @@ function _fit_point_estimate(
             mark_all_dirty!(dag[tn])
             evaluate!(dag; force_full=true)
 
-            # Fast directional NNI + branch Newton hill-climbing to local optimum
+            # Fast fused directional NNI + branch Newton hill-climbing to local optimum
             for _ in 1:15
-                directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
-                tc = directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=false, optimize_nni_branch=true, do_nni=true)
+                tc = directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=true, do_nni=true)
                 !tc && break
             end
-            directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
             _optimize_continuous_lbfgs!(dag; include_prior=include_prior, include_trees=false, max_iters=min(max_lbfgs_iters, 20), min_alpha=eff_min_alpha)
             directional_branch_and_nni_sweep!(dag, tn; include_prior=include_prior, optimize_branches=true, optimize_nni_branch=false, do_nni=false)
-            evaluate!(dag; force_full=true)
 
             cand_score = score_fn()
             cand_tree = copy(dag[tn]::UnrootedTree)

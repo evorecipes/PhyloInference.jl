@@ -90,14 +90,31 @@ function _leapfrog_step(
     eps::Float64,
     inv_mass::Vector{Float64}
 )
-    p_half = p .+ (0.5 * eps) .* grad
-    q_new = q .+ eps .* (inv_mass .* p_half)
+    D = length(q)
+    half_eps = 0.5 * eps
+    p_half = Vector{Float64}(undef, D)
+    q_new = Vector{Float64}(undef, D)
+    @inbounds @simd for i in 1:D
+        ph = muladd(half_eps, grad[i], p[i])
+        p_half[i] = ph
+        q_new[i] = muladd(eps * inv_mass[i], ph, q[i])
+    end
     lp_new, grad_new = LogDensityProblems.logdensity_and_gradient(ldp, q_new)
     if !isfinite(lp_new) || any(!isfinite, grad_new)
-        return q_new, p_half, -Inf, zeros(length(q))
+        fill!(grad_new, 0.0)
+        return q_new, p_half, -Inf, grad_new
     end
-    p_new = p_half .+ (0.5 * eps) .* grad_new
-    return q_new, p_new, lp_new, grad_new
+    @inbounds @simd for i in 1:D
+        p_half[i] = muladd(half_eps, grad_new[i], p_half[i])
+    end
+    return q_new, p_half, lp_new, grad_new
+end
+
+@inline function _all_native_ctmc_caches(ldp::ContinuousBlockLogDensity)::Bool
+    @inbounds for nd in ldp.clamped_ctmcs
+        nd.cache isa TreeLikelihoodCache || return false
+    end
+    return true
 end
 
 @inline function _kinetic(p::Vector{Float64}, inv_mass::Vector{Float64})
@@ -194,6 +211,7 @@ function step_operator!(op::NUTSOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     lp0, g0 = LogDensityProblems.logdensity_and_gradient(ldp, q0)
     if !isfinite(lp0) || any(!isfinite, g0)
         rollback!(dag)
+        _invalidate_ctmc_partials!(dag)
         return false
     end
 
@@ -204,6 +222,7 @@ function step_operator!(op::NUTSOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
 
     accepted = false
     accept_stat = 0.0
+    q_final = q0
 
     if !op.use_nuts
         # Fixed-trajectory HMC
@@ -221,9 +240,12 @@ function step_operator!(op::NUTSOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
             dH = H1 - H0
             accept_stat = isfinite(dH) ? min(1.0, exp(-dH)) : 0.0
             if rand(rng) < accept_stat
-                unpack_unconstrained!(ldp, q)
-                evaluate!(dag; force_full=true)
+                # Reuse DAG state only when logdensity_and_gradient completed cleanly with up-to-date native caches
+                if !(ldp.z_work_valid && _all_native_ctmc_caches(ldp))
+                    evaluate!(dag; force_full=true)
+                end
                 accepted = true
+                q_final = q
             end
         end
     else
@@ -262,13 +284,17 @@ function step_operator!(op::NUTSOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
 
         accept_stat = n_alpha > 0 ? clamp(alpha_sum / n_alpha, 0.0, 1.0) : 0.0
         if accepted
-            unpack_unconstrained!(ldp, q_cur)
-            evaluate!(dag; force_full=true)
+            q_final = q_cur
+            if !(ldp.z_work_valid && q_cur == ldp.z_work && _all_native_ctmc_caches(ldp))
+                unpack_unconstrained!(ldp, q_cur)
+                evaluate!(dag; force_full=true)
+            end
         end
     end
 
     if !accepted
         rollback!(dag)
+        _invalidate_ctmc_partials!(dag)
     else
         op.stats.accepted += 1
     end
@@ -278,7 +304,7 @@ function step_operator!(op::NUTSOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
         # Welford online diagonal mass-matrix adaptation (only for non-TimeTree coordinates
         # unless adapt_mass is explicitly enabled, preventing topology swaps from mixing height indices)
         if op.adapt_mass
-            q_now = pack_unconstrained(ldp)
+            q_now = accepted ? q_final : q0
             op.welford_n += 1
             n = op.welford_n
             @inbounds for i in 1:D

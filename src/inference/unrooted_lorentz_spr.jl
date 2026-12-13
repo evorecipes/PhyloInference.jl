@@ -104,25 +104,36 @@ function _unrooted_fitch_up!(fc::BitPlaneFitchCache, tr::UnrootedTree, r::Int, s
     st = fc.stack
     empty!(st)
     ch_r = tr.children[r]
-    rc1 = ch_r[1] == skip_p ? repl_s : ch_r[1]
-    rc2 = ch_r[2] == skip_p ? repl_s : ch_r[2]
-    rc3 = ch_r[3] == skip_p ? repl_s : ch_r[3]
-    @inbounds for c in 1:nc
-        oA, oC, oG, oT = _fitch_combine_64(dA[c, rc2], dC[c, rc2], dG[c, rc2], dT[c, rc2],
-                                           dA[c, rc3], dC[c, rc3], dG[c, rc3], dT[c, rc3])
-        uA[c, rc1] = oA; uC[c, rc1] = oC; uG[c, rc1] = oG; uT[c, rc1] = oT
-
-        oA2, oC2, oG2, oT2 = _fitch_combine_64(dA[c, rc1], dC[c, rc1], dG[c, rc1], dT[c, rc1],
+    if length(ch_r) == 2
+        rc1 = ch_r[1] == skip_p ? repl_s : ch_r[1]
+        rc2 = ch_r[2] == skip_p ? repl_s : ch_r[2]
+        @inbounds for c in 1:nc
+            uA[c, rc1] = dA[c, rc2]; uC[c, rc1] = dC[c, rc2]; uG[c, rc1] = dG[c, rc2]; uT[c, rc1] = dT[c, rc2]
+            uA[c, rc2] = dA[c, rc1]; uC[c, rc2] = dC[c, rc1]; uG[c, rc2] = dG[c, rc1]; uT[c, rc2] = dT[c, rc1]
+        end
+        rc1 > nt && push!(st, rc1)
+        rc2 > nt && push!(st, rc2)
+    else
+        rc1 = ch_r[1] == skip_p ? repl_s : ch_r[1]
+        rc2 = ch_r[2] == skip_p ? repl_s : ch_r[2]
+        rc3 = ch_r[3] == skip_p ? repl_s : ch_r[3]
+        @inbounds for c in 1:nc
+            oA, oC, oG, oT = _fitch_combine_64(dA[c, rc2], dC[c, rc2], dG[c, rc2], dT[c, rc2],
                                                dA[c, rc3], dC[c, rc3], dG[c, rc3], dT[c, rc3])
-        uA[c, rc2] = oA2; uC[c, rc2] = oC2; uG[c, rc2] = oG2; uT[c, rc2] = oT2
+            uA[c, rc1] = oA; uC[c, rc1] = oC; uG[c, rc1] = oG; uT[c, rc1] = oT
 
-        oA3, oC3, oG3, oT3 = _fitch_combine_64(dA[c, rc1], dC[c, rc1], dG[c, rc1], dT[c, rc1],
-                                               dA[c, rc2], dC[c, rc2], dG[c, rc2], dT[c, rc2])
-        uA[c, rc3] = oA3; uC[c, rc3] = oC3; uG[c, rc3] = oG3; uT[c, rc3] = oT3
+            oA2, oC2, oG2, oT2 = _fitch_combine_64(dA[c, rc1], dC[c, rc1], dG[c, rc1], dT[c, rc1],
+                                                   dA[c, rc3], dC[c, rc3], dG[c, rc3], dT[c, rc3])
+            uA[c, rc2] = oA2; uC[c, rc2] = oC2; uG[c, rc2] = oG2; uT[c, rc2] = oT2
+
+            oA3, oC3, oG3, oT3 = _fitch_combine_64(dA[c, rc1], dC[c, rc1], dG[c, rc1], dT[c, rc1],
+                                                   dA[c, rc2], dC[c, rc2], dG[c, rc2], dT[c, rc2])
+            uA[c, rc3] = oA3; uC[c, rc3] = oC3; uG[c, rc3] = oG3; uT[c, rc3] = oT3
+        end
+        rc1 > nt && push!(st, rc1)
+        rc2 > nt && push!(st, rc2)
+        rc3 > nt && push!(st, rc3)
     end
-    rc1 > nt && push!(st, rc1)
-    rc2 > nt && push!(st, rc2)
-    rc3 > nt && push!(st, rc3)
     @inbounds while !isempty(st)
         v = pop!(st)
         ch = tr.children[v]
@@ -357,10 +368,7 @@ function step_operator!(op::UnrootedLorentzFitchSPROperator, dag::ModelDAG, rng:
         log_q_fwd = log(q_fwd); log_q_rev = log(q_rev)
     elseif op.zanella_k >= 2 && op.fitch_bp !== nothing && rand(rng) < op.zanella_prob
         K_top = min(op.zanella_k, ncand)
-        empty!(op.top_idx)
-        for j in 1:ncand; push!(op.top_idx, j); end
-        sort!(op.top_idx; by = j -> (op.cand_dist[j], op.cand_nodes[j]))
-        resize!(op.top_idx, K_top)
+        _select_top_k_indices!(op.top_idx, op.cand_dist, op.cand_nodes, ncand, K_top)
         pos_orig = 0
         @inbounds for m in 1:K_top; if op.top_idx[m] == orig_idx; pos_orig = m; break; end; end
         pos_orig == 0 && return false
@@ -535,17 +543,27 @@ end
 function _gen64_fitch_up!(fc::_Gen64FitchCache, tr::UnrootedTree, r::Int, skip_p::Int, repl_s::Int)
     nt = ntips(tr); np = fc.np; dn = fc.down; up = fc.up; st = fc.stack
     ch_r = tr.children[r]
-    rc1 = ch_r[1] == skip_p ? repl_s : ch_r[1]
-    rc2 = ch_r[2] == skip_p ? repl_s : ch_r[2]
-    rc3 = ch_r[3] == skip_p ? repl_s : ch_r[3]
-    @inbounds for p in 1:np
-        a1 = dn[p, rc1]; a2 = dn[p, rc2]; a3 = dn[p, rc3]
-        i23 = a2 & a3; up[p, rc1] = i23 != UInt64(0) ? i23 : (a2 | a3)
-        i13 = a1 & a3; up[p, rc2] = i13 != UInt64(0) ? i13 : (a1 | a3)
-        i12 = a1 & a2; up[p, rc3] = i12 != UInt64(0) ? i12 : (a1 | a2)
-    end
     empty!(st)
-    rc1 > nt && push!(st, rc1); rc2 > nt && push!(st, rc2); rc3 > nt && push!(st, rc3)
+    if length(ch_r) == 2
+        rc1 = ch_r[1] == skip_p ? repl_s : ch_r[1]
+        rc2 = ch_r[2] == skip_p ? repl_s : ch_r[2]
+        @inbounds for p in 1:np
+            up[p, rc1] = dn[p, rc2]
+            up[p, rc2] = dn[p, rc1]
+        end
+        rc1 > nt && push!(st, rc1); rc2 > nt && push!(st, rc2)
+    else
+        rc1 = ch_r[1] == skip_p ? repl_s : ch_r[1]
+        rc2 = ch_r[2] == skip_p ? repl_s : ch_r[2]
+        rc3 = ch_r[3] == skip_p ? repl_s : ch_r[3]
+        @inbounds for p in 1:np
+            a1 = dn[p, rc1]; a2 = dn[p, rc2]; a3 = dn[p, rc3]
+            i23 = a2 & a3; up[p, rc1] = i23 != UInt64(0) ? i23 : (a2 | a3)
+            i13 = a1 & a3; up[p, rc2] = i13 != UInt64(0) ? i13 : (a1 | a3)
+            i12 = a1 & a2; up[p, rc3] = i12 != UInt64(0) ? i12 : (a1 | a2)
+        end
+        rc1 > nt && push!(st, rc1); rc2 > nt && push!(st, rc2); rc3 > nt && push!(st, rc3)
+    end
     @inbounds while !isempty(st)
         v = pop!(st)
         ch = tr.children[v]
@@ -645,6 +663,8 @@ function spr_escape_unrooted!(
     fc_dna = use_dna_bp ? build_unrooted_bitplane_fitch_cache(aln_any::SiteAlignment{DNAAlphabet}, tr) : nothing
     fc_gen = use_dna_bp ? nothing : _build_gen64_fitch_cache(aln_any, tr)
 
+    total_sites_spr = Float64(sum(aln_any.patterns.weights))
+    t_min_spr = clamp(0.1 / max(total_sites_spr, 1.0), 1e-6, 1e-4)
     score_fn() = include_prior ? logjoint(dag) : loglikelihood(dag)
     best_global = score_fn()
     improved_any = false
@@ -715,7 +735,7 @@ function spr_escape_unrooted!(
         best_bls = (0.0, 0.0, 0.0)
         l_s = tr.branch_length[s]
         l_p = tr.branch_length[p]
-        l_s_new = max(l_s + l_p, 1e-4)
+        l_s_new = max(l_s + l_p, t_min_spr)
 
         n_polished = 0
         for idx in 1:n_try
@@ -733,10 +753,10 @@ function spr_escape_unrooted!(
             tr.parent[v_new] = p
 
             tr.branch_length[s] = l_s_new
-            tr.branch_length[v_new] = max(0.5 * l_v, 1e-4)
-            tr.branch_length[p] = max(0.5 * l_v, 1e-4)
-            if tr.branch_length[u] < 1e-3
-                tr.branch_length[u] = 0.01
+            tr.branch_length[v_new] = max(0.5 * l_v, t_min_spr)
+            tr.branch_length[p] = max(0.5 * l_v, t_min_spr)
+            if tr.branch_length[u] < t_min_spr
+                tr.branch_length[u] = t_min_spr
             end
 
             mark_dirty_to_root!(tr, p)
@@ -744,9 +764,11 @@ function spr_escape_unrooted!(
             mark_node_dirty!(dag, tree_name)
             evaluate_tree_move!(dag, tree_name)
             sc = score_fn()
+            did_polish = false
             if polish_branches && n_polished < 2 && sc > best_sc - polish_margin
                 sc = _polish_spr_incident_branches!(dag, tree_name, tr, u, p, v_new, score_fn)
                 n_polished += 1
+                did_polish = true
             end
             if sc > best_sc
                 best_sc = sc
@@ -754,6 +776,7 @@ function spr_escape_unrooted!(
                 best_bls = (tr.branch_length[u], tr.branch_length[p], tr.branch_length[v_new])
             end
             rollback!(dag)
+            did_polish && _invalidate_ctmc_partials!(dag)
         end
 
         if best_v > 0

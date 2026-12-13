@@ -134,6 +134,8 @@ mutable struct ModelDAG
     clamped_nodes::Vector{StochasticNode}
     descendant_nodes::Dict{Symbol, Vector{AbstractDAGNode}}
     has_det_desc::Dict{Symbol, Bool}
+    parent_idxs::Vector{Vector{Int}}
+    recomputed_buf::BitVector
 end
 
 ModelDAG() = ModelDAG(
@@ -146,7 +148,9 @@ ModelDAG() = ModelDAG(
     StochasticNode[],
     StochasticNode[],
     Dict{Symbol, Vector{AbstractDAGNode}}(),
-    Dict{Symbol, Bool}()
+    Dict{Symbol, Bool}(),
+    Vector{Int}[],
+    BitVector()
 )
 
 Base.getindex(dag::ModelDAG, name::Symbol) = dag.nodes[name].value
@@ -246,6 +250,17 @@ function _rebuild_cached_lists!(dag::ModelDAG)
         dag.descendant_nodes[name] = dnds
         dag.has_det_desc[name] = any(x -> x isa DeterministicNode, dnds)
     end
+    pos_map = Dict{Symbol, Int}(name => i for (i, name) in enumerate(dag.order))
+    empty!(dag.parent_idxs)
+    for nd in dag.ordered_nodes
+        if nd isa DeterministicNode || nd isa StochasticNode
+            push!(dag.parent_idxs, Int[pos_map[p] for p in nd.parents])
+        else
+            push!(dag.parent_idxs, Int[])
+        end
+    end
+    resize!(dag.recomputed_buf, length(dag.ordered_nodes))
+    fill!(dag.recomputed_buf, false)
     return dag
 end
 
@@ -295,7 +310,8 @@ function Base.clamp!(dag::ModelDAG, name::Symbol, data)
     dist = node.dist_fn(dag)
     node.last_dist = dist
     if dist isa PhyloCTMC && data isa SiteAlignment
-        node.cache = make_likelihood_cache(dist.backend, data, dist.tree, dist.sub_model, dist.rate_model)
+        # Clear any stale cache so evaluate! allocates with scaled rate_model and forces initial full pruning
+        node.cache = nothing
     end
     _rebuild_cached_lists!(dag)
     evaluate!(dag)
@@ -383,20 +399,27 @@ function evaluate!(dag::ModelDAG; force_full::Bool = false)
     # Multi-partition guard: if multiple dirty PhyloCTMC nodes share a tree, preserve
     # `tree.dirty` across all of them so partition 1 clearing `tree.dirty` does not skip partitions 2..K.
     saved_tree_dirty = nothing
-    for name in dag.order
-        nd = dag.nodes[name]
+    ordered = dag.ordered_nodes
+    pidxs = dag.parent_idxs
+    recomp = dag.recomputed_buf
+    n_ord = length(ordered)
+    length(recomp) == n_ord || resize!(recomp, n_ord)
+    fill!(recomp, false)
+
+    @inbounds for i in 1:n_ord
+        nd = ordered[i]
         if nd isa DeterministicNode
             if force_full || nd.dirty
                 nd.value = nd.fn(dag)
                 nd.dirty = false
+                recomp[i] = true
             end
         elseif nd isa StochasticNode
             if force_full || nd.dirty
                 ctmc_force = force_full
                 if !ctmc_force && nd.last_dist isa PhyloCTMC
-                    for p in nd.parents
-                        pnd = dag.nodes[p]
-                        if !(pnd.value isa AbstractPhyloTree)
+                    for pi in pidxs[i]
+                        if recomp[pi] && !(ordered[pi].value isa AbstractPhyloTree)
                             ctmc_force = true
                             break
                         end
@@ -414,6 +437,7 @@ function evaluate!(dag::ModelDAG; force_full::Bool = false)
                 end
                 nd.logp = _eval_stochastic_logp(nd, dag; force_full=ctmc_force, allow_unchanged_skip=!force_full)
                 nd.dirty = false
+                recomp[i] = true
             end
         end
     end
@@ -575,6 +599,65 @@ function logjoint(dag::ModelDAG)::Float64
     return lp + beta * ll
 end
 
+"""Scoped checkpoint for a single non-tree stochastic node and its Markov-blanket descendants (zero TimeTree copy!)."""
+function _checkpoint_node!(dag::ModelDAG, sym::Symbol)
+    nd = dag.nodes[sym]::StochasticNode
+    nd.saved_logp = nd.logp
+    nd.saved_last_dist = nd.last_dist
+    if !nd.clamped
+        if nd.value isa AbstractArray
+            if nd.saved_value isa AbstractArray && size(nd.saved_value) == size(nd.value)
+                copyto!(nd.saved_value, nd.value)
+            else
+                nd.saved_value = copy(nd.value)
+            end
+        else
+            nd.saved_value = nd.value
+        end
+    end
+    @inbounds for dnd in dag.descendant_nodes[sym]
+        if dnd isa DeterministicNode
+            dnd.saved_value = dnd.value
+        elseif dnd isa StochasticNode
+            dnd.saved_logp = dnd.logp
+            dnd.saved_last_dist = dnd.last_dist
+            if dnd.cache !== nothing
+                checkpoint_cache!(dnd.cache)
+            end
+        end
+    end
+    return dag
+end
+
+"""Scoped rollback matching `_checkpoint_node!(dag, sym)` (zero TimeTree copy!)."""
+function _rollback_node!(dag::ModelDAG, sym::Symbol)
+    nd = dag.nodes[sym]::StochasticNode
+    nd.logp = nd.saved_logp
+    nd.last_dist = nd.saved_last_dist
+    nd.dirty = false
+    if !nd.clamped
+        if nd.value isa AbstractArray && nd.saved_value isa AbstractArray && size(nd.value) == size(nd.saved_value)
+            copyto!(nd.value, nd.saved_value)
+        else
+            nd.value = nd.saved_value
+        end
+    end
+    @inbounds for dnd in dag.descendant_nodes[sym]
+        if dnd isa DeterministicNode
+            dnd.value = dnd.saved_value
+            dnd.dirty = false
+        elseif dnd isa StochasticNode
+            dnd.logp = dnd.saved_logp
+            dnd.last_dist = dnd.saved_last_dist
+            dnd.dirty = false
+            if dnd.cache !== nothing
+                rollback_cache!(dnd.cache)
+            end
+        end
+    end
+    return dag
+end
+
 """Save current DAG state (values, logps, trees, and pruning cache slots) for MCMC rollback."""
 function checkpoint!(dag::ModelDAG)
     @inbounds for nd in dag.ordered_nodes
@@ -631,6 +714,16 @@ function rollback!(dag::ModelDAG)
     return dag
 end
 
+"""Invalidate cached partials on all clamped `PhyloCTMC` nodes after multi-evaluation rollback."""
+function _invalidate_ctmc_partials!(dag::ModelDAG)
+    @inbounds for nd in dag.clamped_nodes
+        if nd.cache !== nothing
+            _invalidate_cache_partials!(nd.cache)
+        end
+    end
+    return dag
+end
+
 function tree_nodes(dag::ModelDAG)
     return [n for n in dag.order if dag.nodes[n] isa StochasticNode && !dag.nodes[n].clamped && !dag.nodes[n].fixed && dag.nodes[n].value isa AbstractPhyloTree]
 end
@@ -675,6 +768,71 @@ mutable struct ContinuousBlockLogDensity
     include_prior::Bool
     include_jacobian::Bool
     fd_eps::Float64
+    # Precomputed static dependency tables (zero per-eval discovery/allocations!)
+    has_continuous::Bool
+    clamped_ctmcs::Vector{StochasticNode}
+    clamped_ctmc_is_mix::BitVector
+    clamped_other::Vector{StochasticNode}
+    ad_prior_specs::Vector{_BlockParamSpec}
+    ad_prior_mask::BitVector
+    ad_prior_touched_dets::Vector{DeterministicNode}
+    ad_prior_touched_stochs::Vector{StochasticNode}
+    ad_prior_local_offs::Vector{Int}
+    ad_prior_z_buf::Vector{Float64}
+    ad_prior_g_buf::Vector{Float64}
+    spec_nodes::Vector{StochasticNode}
+    spec_dep_ctmc_idxs::Vector{Vector{Int}}
+    spec_dep_mix::BitVector
+    spec_dep_priors::Vector{Vector{StochasticNode}}
+    spec_dep_dets::Vector{Vector{DeterministicNode}}
+    # Reusable scratch buffers
+    z_work::Vector{Float64}
+    z_work_valid::Bool
+    ctmc_adjoints::Vector{Union{Nothing, FullLikelihoodAdjoint}}
+    ctmc_branch_grads::Vector{Vector{Float64}}
+    tree_grad_buf::Vector{Float64}
+    subs_buf::Vector{Float64}
+end
+
+# Concrete function barriers eliminating dynamic dispatch inside O(N) gradient loops
+function _accumulate_unrooted_branch_prior_grad!(
+    total_gb::Vector{Float64},
+    bp::D,
+    tr::UnrootedTree,
+    r::Int
+) where {D<:UnivariateDistribution}
+    ntot = ntotal_nodes(tr)
+    @inbounds for u in 1:ntot
+        u == r && continue
+        b = tr.branch_length[u]
+        total_gb[u] += ForwardDiff.derivative(x -> logpdf(bp, x), b)
+    end
+    return total_gb
+end
+
+function _accumulate_height_grad_from_clock!(
+    total_gh::Vector{Float64},
+    gs::Vector{Float64},
+    clock::C,
+    tr::TimeTree,
+    beta::Float64
+) where {C<:AbstractClockModel}
+    ntot = ntotal_nodes(tr)
+    r = root_node(tr)
+    rates = clock isa LocalClock ? effective_branch_rates(clock, tr) : nothing
+    @inbounds for u in (tr.ntips + 1):ntot
+        g = 0.0
+        for c in tr.children[u]
+            rc = rates === nothing ? branch_rate(clock, c) : rates[c]
+            g += rc * gs[c]
+        end
+        if u != r
+            ru = rates === nothing ? branch_rate(clock, u) : rates[u]
+            g -= ru * gs[u]
+        end
+        total_gh[u] += beta * g
+    end
+    return total_gh
 end
 
 """
@@ -696,7 +854,10 @@ function compile_continuous_block(
     include_jacobian::Bool = true,
     fd_eps::Float64 = 1e-6
 )
-    evaluate!(dag; force_full=true)
+    need_eval = _any_dirty(dag) ||
+                any(nd -> nd.last_dist === nothing, dag.clamped_nodes) ||
+                any(nd -> nd.last_dist === nothing, dag.prior_nodes)
+    need_eval && evaluate!(dag)
     specs = _BlockParamSpec[]
     off = 1
 
@@ -712,6 +873,7 @@ function compile_continuous_block(
         end
     end
 
+    max_ntot = 0
     if include_trees
         t_names = params === nothing ? tree_nodes(dag) : Symbol[p for p in params if dag.nodes[p].value isa AbstractPhyloTree]
         for tname in t_names
@@ -721,16 +883,141 @@ function compile_continuous_block(
                 d = unconstrained_dim(bj)
                 push!(specs, _BlockParamSpec(tname, :timetree_heights, bj, off, d))
                 off += d
+                max_ntot = max(max_ntot, ntotal_nodes(tr))
             elseif tr isa UnrootedTree
                 nedges = ntotal_nodes(tr) - 1
                 bj = PositiveVectorBijector(nedges)
                 push!(specs, _BlockParamSpec(tname, :unrooted_branches, bj, off, nedges))
                 off += nedges
+                max_ntot = max(max_ntot, ntotal_nodes(tr))
             end
         end
     end
 
-    return ContinuousBlockLogDensity(dag, specs, off - 1, include_prior, include_jacobian, fd_eps)
+    dim = off - 1
+    has_continuous = any(sp -> sp.kind == :continuous, specs)
+
+    # Pre-resolve clamped PhyloCTMC vs other clamped nodes
+    clamped_ctmcs = StochasticNode[]
+    clamped_ctmc_is_mix_vec = Bool[]
+    clamped_other = StochasticNode[]
+    ctmc_name_to_idx = Dict{Symbol, Int}()
+    for dnd in dag.clamped_nodes
+        if dnd.last_dist isa PhyloCTMC
+            push!(clamped_ctmcs, dnd)
+            push!(clamped_ctmc_is_mix_vec, dnd.last_dist.sub_model isa MixtureSubstitutionModel)
+            ctmc_name_to_idx[dnd.name] = length(clamped_ctmcs)
+        else
+            push!(clamped_other, dnd)
+        end
+    end
+    clamped_ctmc_is_mix = BitVector(clamped_ctmc_is_mix_vec)
+    n_ctmcs = length(clamped_ctmcs)
+
+    # Pre-resolve per-spec node handles & static dependency lists
+    nspecs = length(specs)
+    spec_nodes = Vector{StochasticNode}(undef, nspecs)
+    spec_dep_ctmc_idxs = Vector{Vector{Int}}(undef, nspecs)
+    spec_dep_mix = falses(nspecs)
+    spec_dep_priors = Vector{Vector{StochasticNode}}(undef, nspecs)
+    spec_dep_dets = Vector{Vector{DeterministicNode}}(undef, nspecs)
+
+    ad_prior_specs = _BlockParamSpec[]
+    ad_prior_mask = falses(nspecs)
+
+    for (si, sp) in enumerate(specs)
+        spec_nodes[si] = dag.nodes[sp.name]::StochasticNode
+        desc = dag.descendants[sp.name]
+        cidxs = Int[]
+        priors = StochasticNode[]
+        dets = DeterministicNode[]
+        has_mix = false
+        for d in desc
+            cidx = get(ctmc_name_to_idx, d, 0)
+            if cidx != 0
+                push!(cidxs, cidx)
+                if clamped_ctmc_is_mix[cidx]
+                    has_mix = true
+                end
+            else
+                dnd = dag.nodes[d]
+                if dnd isa DeterministicNode
+                    push!(dets, dnd)
+                elseif dnd isa StochasticNode && !dnd.clamped
+                    push!(priors, dnd)
+                end
+            end
+        end
+        spec_dep_ctmc_idxs[si] = cidxs
+        spec_dep_mix[si] = has_mix
+        spec_dep_priors[si] = priors
+        spec_dep_dets[si] = dets
+
+        if sp.kind == :continuous && isempty(cidxs)
+            all_ad = all(priors) do pnd
+                ld = pnd.last_dist
+                !(ld isa AbstractTreePrior) || supports_ad_params(ld)
+            end
+            if all_ad
+                push!(ad_prior_specs, sp)
+                ad_prior_mask[si] = true
+            end
+        end
+    end
+
+    # Precompute deduplicated topological AD prior subgraphs
+    ad_prior_touched_dets = DeterministicNode[]
+    ad_prior_touched_stochs = StochasticNode[]
+    ad_prior_local_offs = Int[]
+    total_ad_dim = 0
+    if !isempty(ad_prior_specs)
+        td_set = Set{Symbol}()
+        ts_set = Set{Symbol}()
+        for sp in ad_prior_specs
+            push!(ts_set, sp.name)
+            for d in dag.descendants[sp.name]
+                nd = dag.nodes[d]
+                if nd isa DeterministicNode
+                    push!(td_set, d)
+                elseif nd isa StochasticNode && !nd.clamped
+                    push!(ts_set, d)
+                end
+            end
+        end
+        for n in dag.order
+            if n in td_set
+                push!(ad_prior_touched_dets, dag.nodes[n]::DeterministicNode)
+            elseif n in ts_set
+                push!(ad_prior_touched_stochs, dag.nodes[n]::StochasticNode)
+            end
+        end
+        pos = 1
+        for sp in ad_prior_specs
+            push!(ad_prior_local_offs, pos)
+            pos += sp.dim
+        end
+        total_ad_dim = pos - 1
+    end
+
+    ctmc_branch_grads = Vector{Vector{Float64}}(undef, n_ctmcs)
+    for ci in 1:n_ctmcs
+        tr_c = clamped_ctmcs[ci].last_dist.tree
+        ctmc_branch_grads[ci] = zeros(Float64, ntotal_nodes(tr_c))
+    end
+
+    return ContinuousBlockLogDensity(
+        dag, specs, dim, include_prior, include_jacobian, fd_eps,
+        has_continuous, clamped_ctmcs, clamped_ctmc_is_mix, clamped_other,
+        ad_prior_specs, ad_prior_mask, ad_prior_touched_dets, ad_prior_touched_stochs,
+        ad_prior_local_offs, Vector{Float64}(undef, total_ad_dim), zeros(Float64, total_ad_dim),
+        spec_nodes, spec_dep_ctmc_idxs, spec_dep_mix, spec_dep_priors, spec_dep_dets,
+        Vector{Float64}(undef, dim),
+        false,
+        Vector{Union{Nothing, FullLikelihoodAdjoint}}(nothing, n_ctmcs),
+        ctmc_branch_grads,
+        zeros(Float64, max_ntot),
+        zeros(Float64, max_ntot)
+    )
 end
 
 LogDensityProblems.dimension(p::ContinuousBlockLogDensity) = p.dim
@@ -739,8 +1026,8 @@ LogDensityProblems.capabilities(::Type{ContinuousBlockLogDensity}) = LogDensityP
 """Pack current constrained DAG parameter values into unconstrained vector `z`."""
 function pack_unconstrained(p::ContinuousBlockLogDensity)::Vector{Float64}
     z = Vector{Float64}(undef, p.dim)
-    for sp in p.specs
-        val = p.dag.nodes[sp.name].value
+    for (si, sp) in enumerate(p.specs)
+        val = p.spec_nodes[si].value
         if sp.kind == :continuous
             to_unconstrained!(z, sp.offset, sp.bijector, val)
         elseif sp.kind == :timetree_heights
@@ -749,7 +1036,7 @@ function pack_unconstrained(p::ContinuousBlockLogDensity)::Vector{Float64}
             tr = val::UnrootedTree
             r = root_node(tr)
             k = 0
-            for u in 1:ntotal_nodes(tr)
+            @inbounds for u in 1:ntotal_nodes(tr)
                 u == r && continue
                 z[sp.offset + k] = log(max(tr.branch_length[u], 1e-12))
                 k += 1
@@ -761,8 +1048,10 @@ end
 
 """Unpack unconstrained vector `z` into the DAG, returning `log|det J|`."""
 function unpack_unconstrained!(p::ContinuousBlockLogDensity, z::AbstractVector{Float64})::Float64
+    p.z_work_valid = false
     lj = 0.0
-    for sp in p.specs
+    for (si, sp) in enumerate(p.specs)
+        nd = p.spec_nodes[si]
         if sp.kind == :continuous
             val = to_constrained(sp.bijector, z, sp.offset)
             set_value!(p.dag, sp.name, val)
@@ -770,14 +1059,14 @@ function unpack_unconstrained!(p::ContinuousBlockLogDensity, z::AbstractVector{F
                 lj += logabsdetjac(sp.bijector, z, sp.offset)
             end
         elseif sp.kind == :timetree_heights
-            tr = p.dag.nodes[sp.name].value::TimeTree
+            tr = nd.value::TimeTree
             lj_h = decode_heights!(tr, sp.bijector::TimeTreeHeightBijector, z, sp.offset)
             mark_node_dirty!(p.dag, sp.name)
             if p.include_jacobian
                 lj += lj_h
             end
         elseif sp.kind == :unrooted_branches
-            tr = p.dag.nodes[sp.name].value::UnrootedTree
+            tr = nd.value::UnrootedTree
             r = root_node(tr)
             k = 0
             @inbounds for u in 1:ntotal_nodes(tr)
@@ -802,93 +1091,140 @@ function LogDensityProblems.logdensity(p::ContinuousBlockLogDensity, z::Abstract
     return isfinite(val) ? (val + lj_jac) : -Inf
 end
 
+@inline function _eval_stochastic_logp_ad(nd::StochasticNode, dag::ModelDAG)
+    dist = nd.dist_fn(dag)
+    val = nd.value
+    if dist isa AbstractTreePrior
+        return tree_logpdf(dist, val)
+    elseif dist isa Distribution
+        return logpdf(dist, val)
+    else
+        error("Unsupported AD distribution $(typeof(dist)) on node :$(nd.name)")
+    end
+end
+
 function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity, z::AbstractVector{Float64})
     lj_jac = unpack_unconstrained!(p, z)
-    val = p.include_prior ? logjoint(p.dag) : loglikelihood(p.dag)
-    target = isfinite(val) ? (val + lj_jac) : -Inf
     grad = zeros(Float64, p.dim)
+    dag = p.dag
+
+    # Step 0: Evaluate dirty deterministic nodes, prior stochastic nodes, and non-CTMC clamped nodes
+    #         WITHOUT running full tree pruning on PhyloCTMC nodes (eliminates 100% double pruning!).
+    for nd in dag.ordered_nodes
+        if nd isa DeterministicNode
+            if nd.dirty
+                nd.value = nd.fn(dag)
+                nd.dirty = false
+            end
+        elseif nd isa StochasticNode
+            if nd.dirty
+                if nd.clamped && nd.last_dist isa PhyloCTMC
+                    # Refresh distribution object only; adjoint pass below computes both logp and grad in ONE pass!
+                    nd.last_dist = nd.dist_fn(dag)
+                else
+                    nd.logp = _eval_stochastic_logp(nd, dag; force_full=false, allow_unchanged_skip=true)
+                    nd.dirty = false
+                end
+            end
+        end
+    end
+
+    lp = 0.0
+    if p.include_prior
+        @inbounds for nd in dag.prior_nodes
+            lp += nd.logp
+            isfinite(lp) || return -Inf, grad
+        end
+    end
+
+    beta = p.include_prior ? dag.likelihood_beta : 1.0
+    ll_other = 0.0
+    if beta != 0.0
+        @inbounds for nd in p.clamped_other
+            ll_other += nd.logp
+            isfinite(ll_other) || return -Inf, grad
+        end
+    end
+
+    # Step 1: Compute ONE analytical O(N) adjoint pass per clamped PhyloCTMC node,
+    #         simultaneously obtaining its exact log-likelihood and all partial derivatives!
+    ll_ctmc = 0.0
+    n_ctmcs = length(p.clamped_ctmcs)
+    if beta != 0.0
+        @inbounds for ci in 1:n_ctmcs
+            dnd = p.clamped_ctmcs[ci]
+            dist = dnd.last_dist::PhyloCTMC
+            rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
+            nc_needed = effective_ncategories(dist.sub_model, rm)
+            if dnd.cache === nothing || dnd.cache.ncats != nc_needed
+                dnd.cache = make_likelihood_cache(dist.backend, dnd.value, dist.tree, dist.sub_model, rm)
+            end
+            if p.has_continuous && !p.clamped_ctmc_is_mix[ci]
+                adj = loglikelihood_and_full_adjoint(dnd.cache, dist.tree, dist.sub_model, rm, dist.clock)
+                p.ctmc_adjoints[ci] = adj
+                copyto!(p.ctmc_branch_grads[ci], adj.grad_subs)
+                ll_i = adj.loglik
+            else
+                p.ctmc_adjoints[ci] = nothing
+                gb = p.ctmc_branch_grads[ci]
+                ll_i = loglikelihood_and_branch_gradient!(gb, dnd.cache, dist.tree, dist.sub_model, rm, dist.clock)
+            end
+            dnd.logp = ll_i
+            dnd.dirty = false
+            isfinite(ll_i) || return -Inf, grad
+            ll_ctmc += ll_i
+        end
+    end
+    # Note: when beta == 0.0, leave clamped_ctmcs dirty so loglikelihood(dag)
+    # (e.g. for NRPT swaps) recomputes exact sequence likelihoods rather than reading stale logp.
+
+    val = (p.include_prior ? lp : 0.0) + beta * (ll_other + ll_ctmc)
+    target = isfinite(val) ? (val + lj_jac) : -Inf
     isfinite(target) || return target, grad
 
-    has_continuous = any(sp -> sp.kind == :continuous, p.specs)
     eps_fd = p.fd_eps
-    z_work = collect(Float64, z)
-
-    # 1. Compute ONE analytical O(N) adjoint pass per clamped PhyloCTMC node!
-    #    - If any continuous params are in the block (and non-mixture), compute full
-    #      (grad_subs, grad_Q, grad_pi, grad_cat_rates, grad_cat_weights) in ONE pass!
-    #    - If only tree branches/heights are in the block (e.g. :NUTS_TREE), compute
-    #      lightweight grad_subs only!
-    ctmc_adjoints = Dict{Symbol, FullLikelihoodAdjoint}()
-    ctmc_branch_grads = Dict{Symbol, Vector{Float64}}()
-    ctmc_is_mixture = Set{Symbol}()
-
-    for obs_name in observed_nodes(p.dag)
-        dnd = p.dag.nodes[obs_name]::StochasticNode
-        dnd.last_dist isa PhyloCTMC || continue
-        dist = dnd.last_dist
-        rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
-        if has_continuous && !(dist.sub_model isa MixtureSubstitutionModel)
-            adj = loglikelihood_and_full_adjoint(dnd.cache, dist.tree, dist.sub_model, rm, dist.clock)
-            ctmc_adjoints[obs_name] = adj
-            ctmc_branch_grads[obs_name] = adj.grad_subs
-        else
-            dist.sub_model isa MixtureSubstitutionModel && push!(ctmc_is_mixture, obs_name)
-            gb = zeros(Float64, ntotal_nodes(dist.tree))
-            loglikelihood_and_branch_gradient!(gb, dnd.cache, dist.tree, dist.sub_model, rm, dist.clock)
-            ctmc_branch_grads[obs_name] = gb
-        end
-    end
-
-    # Helper: zero-mutation ForwardDiff-compatible logp evaluation for stochastic nodes
-    function _eval_stochastic_logp_ad(nd::StochasticNode, dag::ModelDAG)
-        dist = nd.dist_fn(dag)
-        val = nd.value
-        if dist isa AbstractTreePrior
-            return tree_logpdf(dist, val)
-        elseif dist isa Distribution
-            return logpdf(dist, val)
-        else
-            error("Unsupported AD distribution $(typeof(dist)) on node :$(nd.name)")
-        end
-    end
+    z_work = p.z_work
+    copyto!(z_work, z)
 
     # Helper: zero-pruning analytical surrogate for a single continuous parameter spec
-    function eval_continuous_surrogate(sp::_BlockParamSpec, z_vec::Vector{Float64}, dep_ctmcs::Vector{Symbol}, dep_priors::Vector{Symbol})::Float64
-        x_val = to_constrained(sp.bijector, z_vec, sp.offset)
-        p.dag.nodes[sp.name].value = x_val
-        # Recompute ONLY lightweight deterministic descendants (no tree pruning!)
-        for dname in p.dag.descendants[sp.name]
-            dnd = p.dag.nodes[dname]
-            if dnd isa DeterministicNode
-                dnd.value = dnd.fn(p.dag)
-            end
+    function eval_continuous_surrogate(
+        sp::_BlockParamSpec,
+        sp_nd::StochasticNode,
+        z_vec::Vector{Float64},
+        dep_cidxs::Vector{Int},
+        dep_priors::Vector{StochasticNode},
+        dep_dets::Vector{DeterministicNode}
+    )::Float64
+        sp_nd.value = to_constrained(sp.bijector, z_vec, sp.offset)
+        for dnd in dep_dets
+            dnd.value = dnd.fn(dag)
         end
         s_val = 0.0
-        # Analytical inner products with precomputed Frechet/RHAS/Clock adjoints
-        for cname in dep_ctmcs
-            cnd = p.dag.nodes[cname]::StochasticNode
-            dist = cnd.dist_fn(p.dag)::PhyloCTMC
-            adj = ctmc_adjoints[cname]
-            rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
-            # Q and pi contributions
-            Q_cur = rate_matrix(dist.sub_model)
-            pi_cur = frequencies(dist.sub_model)
-            s_val += dot(adj.grad_Q, Q_cur) + dot(adj.grad_pi, pi_cur)
-            # RHAS rate & weight contributions
-            cr = category_rates(rm)
-            cw = category_weights(rm)
-            if length(cr) == length(adj.grad_cat_rates)
-                s_val += dot(adj.grad_cat_rates, cr) + dot(adj.grad_cat_weights, cw)
+        if beta != 0.0
+            for ci in dep_cidxs
+                cnd = p.clamped_ctmcs[ci]
+                dist = cnd.dist_fn(dag)::PhyloCTMC
+                adj = p.ctmc_adjoints[ci]::FullLikelihoodAdjoint
+                rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
+                Q_cur = rate_matrix(dist.sub_model)
+                pi_cur = frequencies(dist.sub_model)
+                s_c = dot(adj.grad_Q, Q_cur) + dot(adj.grad_pi, pi_cur)
+                cr = category_rates(rm)
+                cw = category_weights(rm)
+                if length(cr) == length(adj.grad_cat_rates)
+                    s_c += dot(adj.grad_cat_rates, cr) + dot(adj.grad_cat_weights, cw)
+                end
+                nt_cur = ntotal_nodes(dist.tree)
+                length(p.subs_buf) == nt_cur || resize!(p.subs_buf, nt_cur)
+                branch_substitutions!(p.subs_buf, dist.clock, dist.tree)
+                s_c += dot(adj.grad_subs, p.subs_buf)
+                s_val += beta * s_c
             end
-            # Clock branch-substitution contribution
-            subs_cur = branch_substitutions(dist.clock, dist.tree)
-            s_val += dot(adj.grad_subs, subs_cur)
         end
-        # Prior contributions (node itself + dependent non-CTMC priors like ConstantCoalescentPrior(Ne))
         if p.include_prior
-            s_val += _eval_stochastic_logp(p.dag.nodes[sp.name]::StochasticNode, p.dag)
-            for pname in dep_priors
-                s_val += _eval_stochastic_logp(p.dag.nodes[pname]::StochasticNode, p.dag)
+            s_val += _eval_stochastic_logp(sp_nd, dag)
+            for pnd in dep_priors
+                s_val += _eval_stochastic_logp(pnd, dag)
             end
         end
         if p.include_jacobian
@@ -897,81 +1233,44 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
         return s_val
     end
 
-    # 2a. Collect all pure-prior continuous specs (no downstream PhyloCTMC, all downstream
-    #     priors AD-compatible) so their parameters differentiate together in ONE exact
-    #     ForwardDiff pass (e.g. solving a structured coalescent ODE ONCE for all θ)!
-    ad_prior_specs = _BlockParamSpec[]
-    ad_prior_names = Set{Symbol}()
-    for sp in p.specs
-        sp.kind == :continuous || continue
-        desc = p.dag.descendants[sp.name]
-        any(d -> haskey(ctmc_adjoints, d) || d in ctmc_is_mixture, desc) && continue
-        dep_priors = Symbol[d for d in desc if p.dag.nodes[d] isa StochasticNode && !p.dag.nodes[d].clamped]
-        all_ad = all(dep_priors) do pname
-            ld = p.dag.nodes[pname].last_dist
-            !(ld isa AbstractTreePrior) || supports_ad_params(ld)
-        end
-        if all_ad
-            push!(ad_prior_specs, sp)
-            push!(ad_prior_names, sp.name)
-        end
-    end
-
-    if !isempty(ad_prior_specs)
-        # Collect deduplicated topological list of touched deterministic & stochastic nodes
-        touched_det_set = Set{Symbol}()
-        touched_stoch_set = Set{Symbol}()
-        for sp in ad_prior_specs
-            push!(touched_stoch_set, sp.name)
-            for d in p.dag.descendants[sp.name]
-                nd = p.dag.nodes[d]
-                if nd isa DeterministicNode
-                    push!(touched_det_set, d)
-                elseif nd isa StochasticNode && !nd.clamped
-                    push!(touched_stoch_set, d)
-                end
-            end
-        end
-        touched_dets = Symbol[n for n in p.dag.order if n in touched_det_set]
-        touched_stochs = Symbol[n for n in p.dag.order if n in touched_stoch_set]
-
-        total_ad_dim = sum(sp.dim for sp in ad_prior_specs)
-        z_group = Vector{Float64}(undef, total_ad_dim)
-        local_offs = Vector{Int}(undef, length(ad_prior_specs))
-        pos = 1
-        for (k, sp) in enumerate(ad_prior_specs)
-            local_offs[k] = pos
+    # 2a. Differentiate all pure-prior AD-compatible continuous specs together in ONE ForwardDiff pass
+    ad_ok = !isempty(p.ad_prior_specs)
+    if ad_ok
+        ad_specs = p.ad_prior_specs
+        local_offs = p.ad_prior_local_offs
+        z_group = p.ad_prior_z_buf
+        g_group = p.ad_prior_g_buf
+        touched_dets = p.ad_prior_touched_dets
+        touched_stochs = p.ad_prior_touched_stochs
+        @inbounds for (k, sp) in enumerate(ad_specs)
+            lo = local_offs[k]
             for j in 0:(sp.dim - 1)
-                z_group[pos + j] = z_work[sp.offset + j]
+                z_group[lo + j] = z_work[sp.offset + j]
             end
-            pos += sp.dim
         end
-
-        ad_ok = true
-        g_group = zeros(Float64, total_ad_dim)
+        fill!(g_group, 0.0)
         try
             f_group = function (zg::AbstractVector{D}) where {D<:Real}
                 s_val = zero(float(zero(D)))
-                for (k, sp) in enumerate(ad_prior_specs)
+                for (k, sp) in enumerate(ad_specs)
                     lo = local_offs[k]
-                    p.dag.nodes[sp.name].value = to_constrained(sp.bijector, zg, lo)
+                    dag.nodes[sp.name].value = to_constrained(sp.bijector, zg, lo)
                     if p.include_jacobian
                         s_val += logabsdetjac(sp.bijector, zg, lo)
                     end
                 end
-                for dname in touched_dets
-                    dnd = p.dag.nodes[dname]::DeterministicNode
-                    dnd.value = dnd.fn(p.dag)
+                for dnd in touched_dets
+                    dnd.value = dnd.fn(dag)
                 end
                 if p.include_prior
-                    for sname in touched_stochs
-                        s_val += _eval_stochastic_logp_ad(p.dag.nodes[sname]::StochasticNode, p.dag)
+                    for snd in touched_stochs
+                        s_val += _eval_stochastic_logp_ad(snd, dag)
                     end
                 end
                 return s_val
             end
             ForwardDiff.gradient!(g_group, f_group, z_group)
-            for (k, sp) in enumerate(ad_prior_specs)
+            @inbounds for (k, sp) in enumerate(ad_specs)
                 lo = local_offs[k]
                 for j in 0:(sp.dim - 1)
                     gj = g_group[lo + j]
@@ -981,51 +1280,44 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
         catch
             ad_ok = false
         finally
-            # Always restore plain Float64 node values & deterministic descendants
-            for sp in ad_prior_specs
-                p.dag.nodes[sp.name].value = to_constrained(sp.bijector, z_work, sp.offset)
+            for sp in ad_specs
+                dag.nodes[sp.name].value = to_constrained(sp.bijector, z_work, sp.offset)
             end
-            for dname in touched_dets
-                dnd = p.dag.nodes[dname]::DeterministicNode
-                dnd.value = dnd.fn(p.dag)
+            for dnd in touched_dets
+                dnd.value = dnd.fn(dag)
             end
-        end
-        if !ad_ok
-            empty!(ad_prior_names)
         end
     end
 
     # 2b. Compute exact gradients for every remaining parameter spec in the block
-    for sp in p.specs
+    for (si, sp) in enumerate(p.specs)
+        sp_nd = p.spec_nodes[si]
         if sp.kind == :continuous
-            sp.name in ad_prior_names && continue
-            desc = p.dag.descendants[sp.name]
-            dep_ctmcs = Symbol[d for d in desc if haskey(ctmc_adjoints, d)]
-            dep_mix   = any(d -> d in ctmc_is_mixture, desc)
-            dep_priors = Symbol[d for d in desc if p.dag.nodes[d] isa StochasticNode && !p.dag.nodes[d].clamped]
+            (ad_ok && p.ad_prior_mask[si]) && continue
+            dep_cidxs = p.spec_dep_ctmc_idxs[si]
+            dep_mix = p.spec_dep_mix[si]
+            dep_priors = p.spec_dep_priors[si]
+            dep_dets = p.spec_dep_dets[si]
 
             if !dep_mix
-                # Zero-pruning analytical adjoint pullback (microsecond surrogate!)
                 for j in 0:(sp.dim - 1)
                     idx = sp.offset + j
                     orig = z_work[idx]
                     z_work[idx] = orig + eps_fd
-                    fp = eval_continuous_surrogate(sp, z_work, dep_ctmcs, dep_priors)
+                    fp = eval_continuous_surrogate(sp, sp_nd, z_work, dep_cidxs, dep_priors, dep_dets)
                     z_work[idx] = orig - eps_fd
-                    fm = eval_continuous_surrogate(sp, z_work, dep_ctmcs, dep_priors)
+                    fm = eval_continuous_surrogate(sp, sp_nd, z_work, dep_cidxs, dep_priors, dep_dets)
                     z_work[idx] = orig
                     grad[idx] = (isfinite(fp) && isfinite(fm)) ? (fp - fm) / (2.0 * eps_fd) : 0.0
                 end
-                # Restore sp and its deterministic descendants cleanly to z
-                p.dag.nodes[sp.name].value = to_constrained(sp.bijector, z_work, sp.offset)
-                for dname in desc
-                    dnd = p.dag.nodes[dname]
-                    if dnd isa DeterministicNode
-                        dnd.value = dnd.fn(p.dag)
-                    end
+                sp_nd.value = to_constrained(sp.bijector, z_work, sp.offset)
+                for dnd in dep_dets
+                    dnd.value = dnd.fn(dag)
+                end
+                for pnd in dep_priors
+                    pnd.last_dist = pnd.dist_fn(dag)
                 end
             else
-                # Fallback FD only for MixtureSubstitutionModel parameters
                 for j in 0:(sp.dim - 1)
                     idx = sp.offset + j
                     orig = z_work[idx]
@@ -1037,32 +1329,30 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
                     grad[idx] = (isfinite(fp) && isfinite(fm)) ? (fp - fm) / (2.0 * eps_fd) : 0.0
                 end
                 unpack_unconstrained!(p, z_work)
-                evaluate!(p.dag; force_full=true)
+                evaluate!(dag; force_full=true)
             end
 
         elseif sp.kind == :unrooted_branches
-            # Reuse already-computed O(N) analytical branch gradients from step 1!
-            tr = p.dag.nodes[sp.name].value::UnrootedTree
+            tr = sp_nd.value::UnrootedTree
             ntot = ntotal_nodes(tr)
             r = root_node(tr)
-            total_gb = zeros(Float64, ntot)
+            total_gb = p.tree_grad_buf
+            length(total_gb) < ntot && resize!(total_gb, ntot)
+            @inbounds for u in 1:ntot; total_gb[u] = 0.0; end
 
-            for dname in p.dag.descendants[sp.name]
-                if haskey(ctmc_branch_grads, dname)
-                    total_gb .+= ctmc_branch_grads[dname]
+            if beta != 0.0
+                for ci in p.spec_dep_ctmc_idxs[si]
+                    gs = p.ctmc_branch_grads[ci]
+                    @inbounds @simd for u in 1:ntot
+                        total_gb[u] += beta * gs[u]
+                    end
                 end
             end
 
             if p.include_prior
-                tnd = p.dag.nodes[sp.name]::StochasticNode
-                tp = tnd.last_dist
+                tp = sp_nd.last_dist
                 if tp isa UniformTreePrior && tp.branch_prior !== nothing
-                    bp = tp.branch_prior
-                    for u in 1:ntot
-                        u == r && continue
-                        b = tr.branch_length[u]
-                        total_gb[u] += ForwardDiff.derivative(x -> logpdf(bp, x), b)
-                    end
+                    _accumulate_unrooted_branch_prior_grad!(total_gb, tp.branch_prior, tr, r)
                 end
             end
 
@@ -1074,44 +1364,29 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
             end
 
         elseif sp.kind == :timetree_heights
-            # Reuse already-computed O(N) branch gradients -> chain rule to heights -> O(N) bijector pullback!
-            tr = p.dag.nodes[sp.name].value::TimeTree
+            tr = sp_nd.value::TimeTree
             bj = sp.bijector::TimeTreeHeightBijector
             ntot = ntotal_nodes(tr)
-            r = root_node(tr)
-            total_gh = zeros(Float64, ntot)
+            total_gh = p.tree_grad_buf
+            length(total_gh) < ntot && resize!(total_gh, ntot)
+            @inbounds for u in 1:ntot; total_gh[u] = 0.0; end
 
-            for dname in p.dag.descendants[sp.name]
-                if haskey(ctmc_branch_grads, dname)
-                    dnd = p.dag.nodes[dname]::StochasticNode
-                    clock = dnd.last_dist.clock
-                    gs = ctmc_branch_grads[dname]
-                    rates = clock isa LocalClock ? effective_branch_rates(clock, tr) : nothing
-                    @inbounds for u in (tr.ntips + 1):ntot
-                        g = 0.0
-                        for c in tr.children[u]
-                            rc = rates === nothing ? branch_rate(clock, c) : rates[c]
-                            g += rc * gs[c]
-                        end
-                        if u != r
-                            ru = rates === nothing ? branch_rate(clock, u) : rates[u]
-                            g -= ru * gs[u]
-                        end
-                        total_gh[u] += g
-                    end
+            if beta != 0.0
+                for ci in p.spec_dep_ctmc_idxs[si]
+                    dnd = p.clamped_ctmcs[ci]
+                    _accumulate_height_grad_from_clock!(total_gh, p.ctmc_branch_grads[ci], dnd.last_dist.clock, tr, beta)
                 end
             end
 
             if p.include_prior
-                tnd = p.dag.nodes[sp.name]::StochasticNode
-                tp = tnd.last_dist
-                tree_logpdf_and_height_gradient!(total_gh, tp, tr)
+                tree_logpdf_and_height_gradient!(total_gh, sp_nd.last_dist, tr)
             end
 
             pullback_heights!(grad, sp.offset, bj, tr, total_gh, z; include_jacobian=p.include_jacobian)
         end
     end
 
+    p.z_work_valid = (beta != 0.0 || isempty(p.clamped_ctmcs))
     return target, grad
 end
 

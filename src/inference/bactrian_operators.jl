@@ -20,6 +20,7 @@ Draw from the zero-mean, unit-variance symmetric bimodal Bactrian distribution:
     return sign_val * m + s * randn(rng)
 end
 
+@inline _dag_f64(dag::ModelDAG, sym::Symbol)::Float64 = Float64(dag[sym])
 @inline _logit_safe(p::Float64) = log(p / (1.0 - p))
 @inline _logistic_safe(x::Float64) = x >= 0.0 ? 1.0 / (1.0 + exp(-x)) : (ex = exp(x); ex / (1.0 + ex))
 
@@ -38,16 +39,42 @@ end
 BactrianScaleOperator(name::Symbol; delta::Float64 = 0.30, m::Float64 = 0.95, weight::Float64 = 5.0) =
     BactrianScaleOperator(name, delta, m, weight, OperatorStats())
 
+function _scale_copy_vec(val::AbstractVector{<:Real}, mult::Float64, skip::Int)::Tuple{Vector{Float64}, Int}
+    vnew = val isa Vector{Float64} ? copy(val) : Vector{Float64}(val)
+    n_scaled = 0
+    @inbounds for i in eachindex(vnew)
+        i == skip && continue
+        vnew[i] *= mult
+        n_scaled += 1
+    end
+    return vnew, n_scaled
+end
+
+function _shift_copy_vec(val::AbstractVector{<:Real}, u::Float64, idxs::Union{Nothing, Vector{Int}})::Vector{Float64}
+    vnew = val isa Vector{Float64} ? copy(val) : Vector{Float64}(val)
+    if idxs === nothing
+        @inbounds for i in eachindex(vnew)
+            vnew[i] += u
+        end
+    else
+        n = length(vnew)
+        @inbounds for i in idxs
+            1 <= i <= n && (vnew[i] += u)
+        end
+    end
+    return vnew
+end
+
 function step_operator!(op::BactrianScaleOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
-    x_old = Float64(dag[op.name])
-    lj_old = logjoint(dag)
-    checkpoint!(dag)
+    x_old = _dag_f64(dag, op.name)
     u = op.delta * bactrian_draw(rng, op.m)
     x_new = x_old * exp(u)
-    (isfinite(x_new) && x_new > 0.0) || (rollback!(dag); return false)
+    (isfinite(x_new) && x_new > 0.0) || return false
+    lj_old = logjoint(dag)
+    _checkpoint_node!(dag, op.name)
     set_value!(dag, op.name, x_new)
-    acc = _mh_accept_general!(dag, lj_old, u, rng)
+    acc = _mh_accept_node!(dag, op.name, lj_old, u, rng)
     acc && (op.stats.accepted += 1)
     return acc
 end
@@ -65,7 +92,7 @@ BactrianSlideOperator(name::Symbol; width::Float64 = 0.15, m::Float64 = 0.95, we
 
 function step_operator!(op::BactrianSlideOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
-    x_old = Float64(dag[op.name])
+    x_old = _dag_f64(dag, op.name)
     x_new = x_old + op.width * bactrian_draw(rng, op.m)
     isfinite(x_new) || return false
     nd = dag.nodes[op.name]
@@ -74,9 +101,9 @@ function step_operator!(op::BactrianSlideOperator, dag::ModelDAG, rng::AbstractR
         (x_new > minimum(dist) && x_new < maximum(dist)) || return false
     end
     lj_old = logjoint(dag)
-    checkpoint!(dag)
+    _checkpoint_node!(dag, op.name)
     set_value!(dag, op.name, x_new)
-    acc = _mh_accept_general!(dag, lj_old, 0.0, rng)
+    acc = _mh_accept_node!(dag, op.name, lj_old, 0.0, rng)
     acc && (op.stats.accepted += 1)
     return acc
 end
@@ -88,10 +115,17 @@ mutable struct BactrianVectorScaleOperator <: AbstractPhyloOperator
     delta::Float64
     m::Float64
     weight::Float64
+    tree_name::Union{Nothing, Symbol} # optional TimeTree for O(depth) incremental branch-rate pruning!
     stats::OperatorStats
 end
-BactrianVectorScaleOperator(name::Symbol; skip_index::Int = 0, delta::Float64 = 0.35, m::Float64 = 0.95, weight::Float64 = 15.0) =
-    BactrianVectorScaleOperator(name, skip_index, delta, m, weight, OperatorStats())
+BactrianVectorScaleOperator(
+    name::Symbol;
+    skip_index::Int = 0,
+    delta::Float64 = 0.35,
+    m::Float64 = 0.95,
+    weight::Float64 = 15.0,
+    tree_name::Union{Nothing, Symbol} = nothing
+) = BactrianVectorScaleOperator(name, skip_index, delta, m, weight, tree_name, OperatorStats())
 
 function step_operator!(op::BactrianVectorScaleOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
@@ -104,15 +138,115 @@ function step_operator!(op::BactrianVectorScaleOperator, dag::ModelDAG, rng::Abs
     else
         rand(rng, 1:n)
     end
-    lj_old = logjoint(dag)
-    checkpoint!(dag)
     u = op.delta * bactrian_draw(rng, op.m)
-    new_v = vec_old[idx] * exp(u)
-    (isfinite(new_v) && new_v > 0.0) || (rollback!(dag); return false)
-    vec_new = copy(vec_old)
-    vec_new[idx] = new_v
-    set_value!(dag, op.name, vec_new)
-    acc = _mh_accept_general!(dag, lj_old, u, rng)
+    old_v = vec_old[idx]
+    new_v = old_v * exp(u)
+    (isfinite(new_v) && new_v > 0.0) || return false
+
+    # Fast O(depth) incremental path pruning + O(1) rollback for relaxed-clock branch rates!
+    if op.tree_name !== nothing && haskey(dag.nodes, op.tree_name)
+        tr_val = dag.nodes[op.tree_name].value
+        if tr_val isa TimeTree
+            tr = tr_val::TimeTree
+            p_idx = idx <= ntotal_nodes(tr) ? tr.parent[idx] : 0
+            dnds = dag.descendant_nodes[op.name]
+            can_incr = (p_idx != 0)
+            n_ctmc = 0
+            if can_incr
+                @inbounds for dnd in dnds
+                    if dnd isa DeterministicNode
+                        continue
+                    elseif dnd isa StochasticNode && dnd.clamped && dnd.last_dist isa PhyloCTMC &&
+                           dnd.last_dist.tree === tr && dnd.cache !== nothing
+                        n_ctmc += 1
+                    else
+                        can_incr = false
+                        break
+                    end
+                end
+            end
+            if can_incr && n_ctmc >= 1
+                rnd = dag.nodes[op.name]::StochasticNode
+                old_lp_r = rnd.logp
+                dist_r = rnd.last_dist
+                new_lp_r = if dist_r isa BranchRatePrior && isfinite(old_lp_r) && idx != dist_r.root_idx
+                    old_lp_r + Float64(logpdf(dist_r.dist, new_v)) - Float64(logpdf(dist_r.dist, old_v))
+                else
+                    vec_old[idx] = new_v
+                    lp_tmp = _eval_stochastic_logp(rnd, dag)
+                    vec_old[idx] = old_v
+                    lp_tmp
+                end
+                isfinite(new_lp_r) || return false
+
+                @inbounds for dnd in dnds
+                    if dnd isa DeterministicNode
+                        dnd.saved_value = dnd.value
+                    elseif dnd isa StochasticNode
+                        dnd.saved_logp = dnd.logp
+                        dnd.saved_last_dist = dnd.last_dist
+                        checkpoint_cache!(dnd.cache)
+                    end
+                end
+
+                vec_old[idx] = new_v
+                rnd.logp = new_lp_r
+                rnd.dirty = false
+
+                saved_pre_dirty = _snapshot_tree_dirty(tr)
+                mark_dirty_to_root!(tr, p_idx)
+                saved_dirty = n_ctmc >= 2 ? copy(tr.dirty) : nothing
+                delta_ll = 0.0
+                ll_ok = true
+                @inbounds for dnd in dnds
+                    if dnd isa DeterministicNode
+                        dnd.value = dnd.fn(dag)
+                        dnd.dirty = false
+                    elseif dnd isa StochasticNode
+                        saved_dirty !== nothing && copyto!(tr.dirty, saved_dirty)
+                        dnd.last_dist = dnd.dist_fn(dag)
+                        ll_new = _eval_ctmc_incremental!(dnd, dag)
+                        dnd.logp = ll_new
+                        dnd.dirty = false
+                        if !isfinite(ll_new)
+                            ll_ok = false
+                            break
+                        end
+                        delta_ll += ll_new - dnd.saved_logp
+                    end
+                end
+
+                delta_lj = (new_lp_r - old_lp_r) + dag.likelihood_beta * delta_ll
+                if ll_ok && isfinite(delta_lj) && log(rand(rng)) < (delta_lj + u)
+                    op.stats.accepted += 1
+                    return true
+                else
+                    vec_old[idx] = old_v
+                    rnd.logp = old_lp_r
+                    rnd.dirty = false
+                    @inbounds for dnd in dnds
+                        if dnd isa DeterministicNode
+                            dnd.value = dnd.saved_value
+                            dnd.dirty = false
+                        elseif dnd isa StochasticNode
+                            dnd.logp = dnd.saved_logp
+                            dnd.last_dist = dnd.saved_last_dist
+                            dnd.dirty = false
+                            rollback_cache!(dnd.cache)
+                        end
+                    end
+                    _restore_tree_dirty!(tr, saved_pre_dirty)
+                    return false
+                end
+            end
+        end
+    end
+
+    lj_old = logjoint(dag)
+    _checkpoint_node!(dag, op.name)
+    vec_old[idx] = new_v
+    mark_node_dirty!(dag, op.name)
+    acc = _mh_accept_node!(dag, op.name, lj_old, u, rng)
     acc && (op.stats.accepted += 1)
     return acc
 end
@@ -347,6 +481,16 @@ function step_operator!(op::BactrianUpDownOperator, dag::ModelDAG, rng::Abstract
     nt = ntips(tr)
     ni = ninternal(tr)
 
+    is_homo = true
+    @inbounds for i in 1:nt
+        if tr.node_heights[i] != 0.0
+            is_homo = false
+            break
+        end
+    end
+    v_test = nt >= 1 ? 1 : 0
+    old_bl_test = v_test > 0 ? tr.branch_length[v_test] : 0.0
+
     lj_old = logjoint(dag)
     checkpoint!(dag)
     u = op.delta * bactrian_draw(rng, op.m)
@@ -362,23 +506,17 @@ function step_operator!(op::BactrianUpDownOperator, dag::ModelDAG, rng::Abstract
         return false
     end
     sync_branch_lengths!(tr)
-    mark_all_dirty!(tr)
-    mark_node_dirty!(dag, op.tree_name)
 
     dim_net = ni
     for nm in op.up_names
         val = dag[nm]
         if val isa AbstractVector{<:Real}
             skip = get(op.skip_vector_idx, nm, 0)
-            vnew = copy(Float64.(val))
-            for i in eachindex(vnew)
-                i == skip && continue
-                vnew[i] *= mult
-                dim_net += 1
-            end
+            vnew, ns_v = _scale_copy_vec(val, mult, skip)
+            dim_net += ns_v
             set_value!(dag, nm, vnew)
         else
-            set_value!(dag, nm, Float64(val) * mult)
+            set_value!(dag, nm, Float64(val)::Float64 * mult)
             dim_net += 1
         end
     end
@@ -386,15 +524,11 @@ function step_operator!(op::BactrianUpDownOperator, dag::ModelDAG, rng::Abstract
         val = dag[nm]
         if val isa AbstractVector{<:Real}
             skip = get(op.skip_vector_idx, nm, 0)
-            vnew = copy(Float64.(val))
-            for i in eachindex(vnew)
-                i == skip && continue
-                vnew[i] *= inv_mult
-                dim_net -= 1
-            end
+            vnew, ns_v = _scale_copy_vec(val, inv_mult, skip)
+            dim_net -= ns_v
             set_value!(dag, nm, vnew)
         else
-            set_value!(dag, nm, Float64(val) * inv_mult)
+            set_value!(dag, nm, Float64(val)::Float64 * inv_mult)
             dim_net -= 1
         end
     end
@@ -402,10 +536,77 @@ function step_operator!(op::BactrianUpDownOperator, dag::ModelDAG, rng::Abstract
     for nm in op.log_up_names
         val = dag[nm]
         if val isa AbstractVector{<:Real}
-            set_value!(dag, nm, Float64.(val) .+ u)
+            set_value!(dag, nm, _shift_copy_vec(val, u, nothing))
         else
-            set_value!(dag, nm, Float64(val) + u)
+            set_value!(dag, nm, Float64(val)::Float64 + u)
         end
+    end
+
+    skip_ctmc = false
+    if is_homo && !isempty(op.down_names) && v_test > 0 && old_bl_test > 0.0
+        mark_node_dirty!(dag, op.tree_name)
+        for nd in dag.ordered_nodes
+            if nd isa DeterministicNode && nd.dirty
+                nd.value = nd.fn(dag)
+                nd.dirty = false
+            end
+        end
+        all_inv = true
+        for cnd in dag.clamped_nodes
+            cnd.dirty || continue
+            old_d = cnd.saved_last_dist
+            if !(old_d isa PhyloCTMC)
+                all_inv = false
+                break
+            end
+            new_d = cnd.dist_fn(dag)
+            if !(new_d isa PhyloCTMC) || new_d.tree !== tr ||
+               new_d.sub_model !== old_d.sub_model || new_d.rate_model !== old_d.rate_model ||
+               new_d.rate_multiplier != old_d.rate_multiplier ||
+               !(new_d.clock isa StrictClock || new_d.clock isa UncorrelatedRelaxedClock) ||
+               !(old_d.clock isa StrictClock || old_d.clock isa UncorrelatedRelaxedClock)
+                all_inv = false
+                break
+            end
+            if new_d.clock isa UncorrelatedRelaxedClock || old_d.clock isa UncorrelatedRelaxedClock
+                r_tr = root_node(tr)
+                for v in 1:ntotal_nodes(tr)
+                    v == r_tr && continue
+                    r_old_v = branch_rate(old_d.clock, v)
+                    r_new_v = branch_rate(new_d.clock, v)
+                    if abs(r_new_v * mult - r_old_v) > 1e-11 * max(r_old_v, 1e-12)
+                        all_inv = false
+                        break
+                    end
+                end
+                all_inv || break
+            else
+                s_old = branch_rate(old_d.clock, v_test) * old_bl_test
+                s_new = branch_rate(new_d.clock, v_test) * tr.branch_length[v_test]
+                if abs(s_new - s_old) > 1e-11 * max(s_old, 1e-12)
+                    all_inv = false
+                    break
+                end
+            end
+            cnd.last_dist = new_d
+        end
+        if all_inv
+            for nd in dag.prior_nodes
+                if nd.dirty
+                    nd.logp = _eval_stochastic_logp(nd, dag)
+                    nd.dirty = false
+                end
+            end
+            for cnd in dag.clamped_nodes
+                cnd.dirty = false
+            end
+            skip_ctmc = true
+        end
+    end
+
+    if !skip_ctmc
+        mark_all_dirty!(tr)
+        mark_node_dirty!(dag, op.tree_name)
     end
 
     acc = _mh_accept_general!(dag, lj_old, dim_net * u, rng)
@@ -502,15 +703,11 @@ function step_operator!(op::HeightCutoffUpDownOperator, dag::ModelDAG, rng::Abst
         val = dag[nm]
         if val isa AbstractVector{<:Real}
             skip = get(op.skip_vector_idx, nm, 0)
-            vnew = copy(Float64.(val))
-            for i in eachindex(vnew)
-                i == skip && continue
-                vnew[i] *= mult
-                dim_net += 1
-            end
+            vnew, ns_v = _scale_copy_vec(val, mult, skip)
+            dim_net += ns_v
             set_value!(dag, nm, vnew)
         else
-            set_value!(dag, nm, Float64(val) * mult)
+            set_value!(dag, nm, Float64(val)::Float64 * mult)
             dim_net += 1
         end
     end
@@ -518,15 +715,11 @@ function step_operator!(op::HeightCutoffUpDownOperator, dag::ModelDAG, rng::Abst
         val = dag[nm]
         if val isa AbstractVector{<:Real}
             skip = get(op.skip_vector_idx, nm, 0)
-            vnew = copy(Float64.(val))
-            for i in eachindex(vnew)
-                i == skip && continue
-                vnew[i] *= inv_mult
-                dim_net -= 1
-            end
+            vnew, ns_v = _scale_copy_vec(val, inv_mult, skip)
+            dim_net -= ns_v
             set_value!(dag, nm, vnew)
         else
-            set_value!(dag, nm, Float64(val) * inv_mult)
+            set_value!(dag, nm, Float64(val)::Float64 * inv_mult)
             dim_net -= 1
         end
     end
@@ -534,17 +727,9 @@ function step_operator!(op::HeightCutoffUpDownOperator, dag::ModelDAG, rng::Abst
         val = dag[nm]
         if val isa AbstractVector{<:Real}
             idxs = get(op.log_up_indices, nm, nothing)
-            if idxs !== nothing
-                vnew = copy(Float64.(val))
-                for i in idxs
-                    1 <= i <= length(vnew) && (vnew[i] += u)
-                end
-                set_value!(dag, nm, vnew)
-            else
-                set_value!(dag, nm, Float64.(val) .+ u)
-            end
+            set_value!(dag, nm, _shift_copy_vec(val, u, idxs))
         else
-            set_value!(dag, nm, Float64(val) + u)
+            set_value!(dag, nm, Float64(val)::Float64 + u)
         end
     end
 
@@ -729,6 +914,21 @@ end
 # 3. Coordinated Height-Rate Operator for Relaxed Clocks (Spec §5.1)
 # ------------------------------------------------------------------------------
 
+@inline function _is_ctmc_invariant_under_rates(
+    dnd::StochasticNode,
+    r_dnds::Vector{AbstractDAGNode},
+    rates_vec::Vector{Float64}
+)::Bool
+    dist = dnd.last_dist
+    dist isa PhyloCTMC || return false
+    clk = dist.clock
+    (clk isa UncorrelatedRelaxedClock && clk.branch_rates === rates_vec) || return false
+    @inbounds for x in r_dnds
+        x === dnd && return true
+    end
+    return false
+end
+
 """
     CoordinatedHeightRateOperator(tree_name, rates_name; sigma = 0.60, m = 0.95, weight = 15.0)
 
@@ -776,9 +976,11 @@ function step_operator!(op::CoordinatedHeightRateOperator, dag::ModelDAG, rng::A
     t_c2_old = h_old - h_c2
     (t_c1_old > 1e-12 && t_c2_old > 1e-12) || return false
 
-    rates_new = copy(rates_old)
     log_hr = 0.0
     h_new = h_old
+    r_c1_old = rates_old[c1]; r_c2_old = rates_old[c2]; r_u_old = rates_old[u]
+    r_c1_new = r_c1_old; r_c2_new = r_c2_old; r_u_new = r_u_old
+    t_c1_new = t_c1_old; t_c2_new = t_c2_old; t_u_old = 0.0; t_u_new = 0.0
 
     if u == r
         gap_old = h_old - h_lo
@@ -789,8 +991,8 @@ function step_operator!(op::CoordinatedHeightRateOperator, dag::ModelDAG, rng::A
         h_new = h_lo + gap_new
         t_c1_new = h_new - h_c1
         t_c2_new = h_new - h_c2
-        rates_new[c1] = rates_old[c1] * (t_c1_old / t_c1_new)
-        rates_new[c2] = rates_old[c2] * (t_c2_old / t_c2_new)
+        r_c1_new = r_c1_old * (t_c1_old / t_c1_new)
+        r_c2_new = r_c2_old * (t_c2_old / t_c2_new)
         log_hr = w + log(t_c1_old / t_c1_new) + log(t_c2_old / t_c2_new)
     else
         p_node = tr.parent[u]
@@ -812,71 +1014,154 @@ function step_operator!(op::CoordinatedHeightRateOperator, dag::ModelDAG, rng::A
         t_c2_new = h_new - h_c2
         (t_u_new > 1e-12 && t_c1_new > 1e-12 && t_c2_new > 1e-12) || return false
 
-        rates_new[u] = rates_old[u] * (t_u_old / t_u_new)
-        rates_new[c1] = rates_old[c1] * (t_c1_old / t_c1_new)
-        rates_new[c2] = rates_old[c2] * (t_c2_old / t_c2_new)
+        r_u_new = r_u_old * (t_u_old / t_u_new)
+        r_c1_new = r_c1_old * (t_c1_old / t_c1_new)
+        r_c2_new = r_c2_old * (t_c2_old / t_c2_new)
         log_hr = log(p_new * (1.0 - p_new)) - log(p_old * (1.0 - p_old)) +
                  log(t_u_old / t_u_new) + log(t_c1_old / t_c1_new) + log(t_c2_old / t_c2_new)
     end
 
-    # Fast exact likelihood-invariant evaluation:
-    # Since t_k' * r_k' == t_k * r_k to machine precision on all branches, ONLY the
-    # tree prior and branch-rate prior (and deterministic clock object) change!
-    # We update tree & rates, re-evaluate ONLY non-CTMC dirty nodes (prior terms),
-    # and keep the PhyloCTMC cache clean (verifying invariance in tests!).
-    lj_old = logjoint(dag)
-    checkpoint!(dag)
-    tr.node_heights[u] = h_new
-    sync_branch_lengths!(tr)
-    # Note: do NOT mark tree dirty for CTMC pruning since branch_substitutions are identical!
     tnd = dag.nodes[op.tree_name]::StochasticNode
-    tnd.dirty = true
     rnd = dag.nodes[op.rates_name]::StochasticNode
-    rnd.value = rates_new
-    rnd.dirty = true
-    # Update deterministic clock descendants, but skip PhyloCTMC re-pruning because
-    # expected branch substitutions r_k * t_k are strictly invariant!
-    for dname in dag.descendants[op.rates_name]
-        dnd = dag.nodes[dname]
-        if dnd isa DeterministicNode
-            dnd.value = dnd.fn(dag)
-            dnd.dirty = false
-        elseif dnd isa StochasticNode
-            if dnd.last_dist isa PhyloCTMC
-                # Refresh PhyloCTMC wrapper to point to updated clock without re-pruning
-                dnd.last_dist = dnd.dist_fn(dag)
-            else
-                dnd.dirty = true
-            end
+    old_lp_t = tnd.logp
+    old_lp_r = rnd.logp
+
+    dist_r = rnd.last_dist
+    new_lp_r = if dist_r isa BranchRatePrior && isfinite(old_lp_r)
+        d_uni = dist_r.dist
+        dl = Float64(logpdf(d_uni, r_c1_new)) - Float64(logpdf(d_uni, r_c1_old)) +
+             Float64(logpdf(d_uni, r_c2_new)) - Float64(logpdf(d_uni, r_c2_old))
+        if u != r
+            dl += Float64(logpdf(d_uni, r_u_new)) - Float64(logpdf(d_uni, r_u_old))
         end
+        old_lp_r + dl
+    else
+        rates_old[c1] = r_c1_new; rates_old[c2] = r_c2_new
+        u != r && (rates_old[u] = r_u_new)
+        lp_tmp = _eval_stochastic_logp(rnd, dag)
+        rates_old[c1] = r_c1_old; rates_old[c2] = r_c2_old
+        u != r && (rates_old[u] = r_u_old)
+        lp_tmp
     end
-    for dname in dag.descendants[op.tree_name]
-        dnd = dag.nodes[dname]
-        if dnd isa DeterministicNode
-            dnd.value = dnd.fn(dag)
-            dnd.dirty = false
-        elseif dnd isa StochasticNode
-            if dnd.last_dist isa PhyloCTMC
-                # Refresh PhyloCTMC wrapper to point to updated clock without re-pruning
-                dnd.last_dist = dnd.dist_fn(dag)
-            else
-                dnd.dirty = true
-            end
-        end
-    end
-    # Recompute dirty non-CTMC stochastic nodes (tree prior & branch_rates prior)
-    tnd.logp = _eval_stochastic_logp(tnd, dag)
-    tnd.dirty = false
-    rnd.logp = _eval_stochastic_logp(rnd, dag)
-    rnd.dirty = false
-    for name in dag.order
-        nd = dag.nodes[name]
-        if nd isa StochasticNode && nd.dirty && !(nd.last_dist isa PhyloCTMC)
-            nd.logp = _eval_stochastic_logp(nd, dag)
-            nd.dirty = false
+    isfinite(new_lp_r) || return false
+
+    @inbounds begin
+        tr.node_heights[u] = h_new
+        tr.branch_length[c1] = t_c1_new
+        tr.branch_length[c2] = t_c2_new
+        rates_old[c1] = r_c1_new
+        rates_old[c2] = r_c2_new
+        if u != r
+            tr.branch_length[u] = t_u_new
+            rates_old[u] = r_u_new
         end
     end
 
+    t_dnds = dag.descendant_nodes[op.tree_name]
+    r_dnds = dag.descendant_nodes[op.rates_name]
+    has_other_stoch = false
+    @inbounds for dnd in t_dnds
+        if dnd isa StochasticNode && !_is_ctmc_invariant_under_rates(dnd, r_dnds, rates_old)
+            has_other_stoch = true; break
+        end
+    end
+    if !has_other_stoch
+        @inbounds for dnd in r_dnds
+            if dnd isa StochasticNode && !_is_ctmc_invariant_under_rates(dnd, r_dnds, rates_old)
+                has_other_stoch = true; break
+            end
+        end
+    end
+
+    if !has_other_stoch
+        new_lp_t = tree_logpdf(tnd.last_dist, tr)
+        delta_lj = (new_lp_t - old_lp_t) + (new_lp_r - old_lp_r)
+        if isfinite(new_lp_t) && log(rand(rng)) < (delta_lj + log_hr)
+            tnd.logp = new_lp_t; tnd.dirty = false
+            rnd.logp = new_lp_r; rnd.dirty = false
+            @inbounds for dnd in r_dnds
+                if dnd isa DeterministicNode
+                    dnd.value = dnd.fn(dag); dnd.dirty = false
+                elseif dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC
+                    dnd.last_dist = dnd.dist_fn(dag)
+                end
+            end
+            @inbounds for dnd in t_dnds
+                if dnd isa DeterministicNode
+                    dnd.value = dnd.fn(dag); dnd.dirty = false
+                end
+            end
+            op.stats.accepted += 1
+            return true
+        else
+            @inbounds begin
+                tr.node_heights[u] = h_old
+                tr.branch_length[c1] = t_c1_old
+                tr.branch_length[c2] = t_c2_old
+                rates_old[c1] = r_c1_old
+                rates_old[c2] = r_c2_old
+                if u != r
+                    tr.branch_length[u] = t_u_old
+                    rates_old[u] = r_u_old
+                end
+            end
+            return false
+        end
+    end
+
+    @inbounds begin
+        tr.node_heights[u] = h_old
+        tr.branch_length[c1] = t_c1_old; tr.branch_length[c2] = t_c2_old
+        rates_old[c1] = r_c1_old; rates_old[c2] = r_c2_old
+        if u != r; tr.branch_length[u] = t_u_old; rates_old[u] = r_u_old; end
+    end
+    lj_old = logjoint(dag)
+    checkpoint!(dag)
+    @inbounds begin
+        tr.node_heights[u] = h_new
+        tr.branch_length[c1] = t_c1_new; tr.branch_length[c2] = t_c2_new
+        rates_old[c1] = r_c1_new; rates_old[c2] = r_c2_new
+        if u != r; tr.branch_length[u] = t_u_new; rates_old[u] = r_u_new; end
+    end
+    tnd.logp = _eval_stochastic_logp(tnd, dag); tnd.dirty = false
+    rnd.logp = new_lp_r; rnd.dirty = false
+    n_noninv_ctmc = 0
+    for dnd in r_dnds
+        if dnd isa DeterministicNode
+            dnd.value = dnd.fn(dag); dnd.dirty = false
+        elseif dnd isa StochasticNode
+            if _is_ctmc_invariant_under_rates(dnd, r_dnds, rates_old)
+                dnd.last_dist = dnd.dist_fn(dag)
+                dnd.dirty = false
+            else
+                dnd.dirty = true
+                (dnd.last_dist isa PhyloCTMC) && (n_noninv_ctmc += 1)
+            end
+        end
+    end
+    for dnd in t_dnds
+        if dnd isa DeterministicNode
+            dnd.value = dnd.fn(dag); dnd.dirty = false
+        elseif dnd isa StochasticNode && !_is_ctmc_invariant_under_rates(dnd, r_dnds, rates_old)
+            dnd.dirty = true
+            (dnd.last_dist isa PhyloCTMC) && (n_noninv_ctmc += 1)
+        end
+    end
+    if n_noninv_ctmc > 0
+        mark_dirty_to_root!(tr, u)
+    end
+    saved_dirty_fb = n_noninv_ctmc >= 2 ? copy(tr.dirty) : nothing
+    seen_noninv = 0
+    for nd in dag.ordered_nodes
+        if nd isa StochasticNode && nd.dirty
+            if saved_dirty_fb !== nothing && nd.last_dist isa PhyloCTMC && seen_noninv > 0
+                copyto!(tr.dirty, saved_dirty_fb)
+            end
+            nd.logp = _eval_stochastic_logp(nd, dag)
+            nd.dirty = false
+            (nd.last_dist isa PhyloCTMC) && (seen_noninv += 1)
+        end
+    end
     lj_new = logjoint(dag)
     if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + log_hr)
         op.stats.accepted += 1
@@ -919,8 +1204,8 @@ UCLNStdevRescaleOperator(
 
 function step_operator!(op::UCLNStdevRescaleOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
-    sd_old = Float64(dag[op.stdev_name])
-    mean_r = Float64(dag[op.mean_name])
+    sd_old = _dag_f64(dag, op.stdev_name)
+    mean_r = _dag_f64(dag, op.mean_name)
     (sd_old > 0.0 && mean_r > 0.0) || return false
     rates_old = dag[op.rates_name]::Vector{Float64}
     n = length(rates_old)
@@ -1200,46 +1485,124 @@ function step_operator!(op::UCLNRateSwapOperator, dag::ModelDAG, rng::AbstractRN
     ri = rates_old[i]; rj = rates_old[j]
     (ri > 0.0 && rj > 0.0) || return false
 
-    rates_new = copy(rates_old)
-    if rand(rng) < 0.5
-        # Symmetric swap: zero Hastings ratio & zero branch-rate prior change
-        rates_new[i] = rj
-        rates_new[j] = ri
-    else
-        # Constant-product Bactrian pair scale: det J = exp(u)*exp(-u) = 1 => log_hr = 0
+    ri_new = rj; rj_new = ri
+    is_swap = rand(rng) < 0.5
+    if !is_swap
         u = op.delta * bactrian_draw(rng, op.m)
         s = exp(u)
         ri_new = ri * s
         rj_new = rj / s
         (isfinite(ri_new) && isfinite(rj_new) && ri_new > 1e-12 && rj_new > 1e-12 && ri_new < 1e4 && rj_new < 1e4) || return false
-        rates_new[i] = ri_new
-        rates_new[j] = rj_new
+    end
+
+    rnd = dag.nodes[op.rates_name]::StochasticNode
+    old_lp_r = rnd.logp
+    dist_r = rnd.last_dist
+    new_lp_r = if is_swap && dist_r isa BranchRatePrior && isfinite(old_lp_r)
+        old_lp_r
+    elseif dist_r isa BranchRatePrior && isfinite(old_lp_r)
+        d_uni = dist_r.dist
+        old_lp_r + Float64(logpdf(d_uni, ri_new)) + Float64(logpdf(d_uni, rj_new)) -
+                   Float64(logpdf(d_uni, ri)) - Float64(logpdf(d_uni, rj))
+    else
+        rates_old[i] = ri_new; rates_old[j] = rj_new
+        lp_tmp = _eval_stochastic_logp(rnd, dag)
+        rates_old[i] = ri; rates_old[j] = rj
+        lp_tmp
+    end
+    isfinite(new_lp_r) || return false
+
+    dnds = dag.descendant_nodes[op.rates_name]
+    n_ctmc = 0
+    all_simple = true
+    @inbounds for dnd in dnds
+        if dnd isa DeterministicNode
+            dnd.saved_value = dnd.value
+        elseif dnd isa StochasticNode && dnd.clamped && dnd.last_dist isa PhyloCTMC && dnd.cache !== nothing
+            dnd.saved_logp = dnd.logp
+            dnd.saved_last_dist = dnd.last_dist
+            checkpoint_cache!(dnd.cache)
+            n_ctmc += 1
+        else
+            all_simple = false
+        end
+    end
+
+    if all_simple && n_ctmc >= 1
+        rates_old[i] = ri_new
+        rates_old[j] = rj_new
+        rnd.logp = new_lp_r
+        rnd.dirty = false
+        saved_pre_dirty = _snapshot_tree_dirty(tr)
+        pi_p = tr.parent[i]; pj_p = tr.parent[j]
+        pi_p != 0 && mark_dirty_to_root!(tr, pi_p)
+        pj_p != 0 && mark_dirty_to_root!(tr, pj_p)
+        saved_dirty = n_ctmc >= 2 ? copy(tr.dirty) : nothing
+        delta_ll = 0.0
+        ll_ok = true
+        @inbounds for dnd in dnds
+            if dnd isa DeterministicNode
+                dnd.value = dnd.fn(dag); dnd.dirty = false
+            elseif dnd isa StochasticNode
+                saved_dirty !== nothing && copyto!(tr.dirty, saved_dirty)
+                dnd.last_dist = dnd.dist_fn(dag)
+                ll_new = _eval_ctmc_incremental!(dnd, dag)
+                dnd.logp = ll_new
+                dnd.dirty = false
+                if !isfinite(ll_new)
+                    ll_ok = false; break
+                end
+                delta_ll += ll_new - dnd.saved_logp
+            end
+        end
+        delta_lj = (new_lp_r - old_lp_r) + dag.likelihood_beta * delta_ll
+        if ll_ok && isfinite(delta_lj) && log(rand(rng)) < delta_lj
+            op.stats.accepted += 1
+            return true
+        else
+            rates_old[i] = ri; rates_old[j] = rj
+            rnd.logp = old_lp_r; rnd.dirty = false
+            @inbounds for dnd in dnds
+                if dnd isa DeterministicNode
+                    dnd.value = dnd.saved_value; dnd.dirty = false
+                elseif dnd isa StochasticNode
+                    dnd.logp = dnd.saved_logp
+                    dnd.last_dist = dnd.saved_last_dist
+                    dnd.dirty = false
+                    rollback_cache!(dnd.cache)
+                end
+            end
+            _restore_tree_dirty!(tr, saved_pre_dirty)
+            return false
+        end
     end
 
     lj_old = logjoint(dag)
-    checkpoint!(dag)
-    set_value!(dag, op.rates_name, rates_new)
-    mark_dirty_to_root!(tr, i)
-    mark_dirty_to_root!(tr, j)
-    # Mark tree dirty only along i and j paths without forcing full-tree recomputation!
-    for dname in dag.descendants[op.rates_name]
-        dnd = dag.nodes[dname]
+    _checkpoint_node!(dag, op.rates_name)
+    saved_pre_dirty = _snapshot_tree_dirty(tr)
+    rates_old[i] = ri_new; rates_old[j] = rj_new
+    mark_node_dirty!(dag, op.rates_name)
+    pi_p = tr.parent[i]; pj_p = tr.parent[j]
+    pi_p != 0 && mark_dirty_to_root!(tr, pi_p)
+    pj_p != 0 && mark_dirty_to_root!(tr, pj_p)
+    n_ctmc_fb = count(dnd -> (dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC), dnds)
+    saved_dirty_fb = n_ctmc_fb >= 2 ? copy(tr.dirty) : nothing
+    seen_fb = 0
+    for dnd in dnds
         if dnd isa DeterministicNode
-            dnd.value = dnd.fn(dag)
-            dnd.dirty = false
+            dnd.value = dnd.fn(dag); dnd.dirty = false
         elseif dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC
+            saved_dirty_fb !== nothing && seen_fb > 0 && copyto!(tr.dirty, saved_dirty_fb)
             dnd.last_dist = dnd.dist_fn(dag)
             dnd.logp = _eval_ctmc_incremental!(dnd, dag)
             dnd.dirty = false
+            seen_fb += 1
         elseif dnd isa StochasticNode
             dnd.dirty = true
         end
     end
-    rnd = dag.nodes[op.rates_name]::StochasticNode
-    rnd.logp = _eval_stochastic_logp(rnd, dag)
-    rnd.dirty = false
-    for name in dag.order
-        nd = dag.nodes[name]
+    rnd.logp = new_lp_r; rnd.dirty = false
+    for nd in dag.ordered_nodes
         if nd isa StochasticNode && nd.dirty
             nd.logp = _eval_stochastic_logp(nd, dag)
             nd.dirty = false
@@ -1251,18 +1614,20 @@ function step_operator!(op::UCLNRateSwapOperator, dag::ModelDAG, rng::AbstractRN
         op.stats.accepted += 1
         return true
     else
-        rollback!(dag)
+        _rollback_node!(dag, op.rates_name)
+        _restore_tree_dirty!(tr, saved_pre_dirty)
         return false
     end
 end
 
 function _eval_ctmc_incremental!(dnd::StochasticNode, dag::ModelDAG)::Float64
     dist = dnd.last_dist::PhyloCTMC
+    rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
     if dnd.cache === nothing
-        dnd.cache = make_likelihood_cache(dist.backend, dnd.value, dist.tree, dist.sub_model, dist.rate_model)
-        return tree_loglikelihood!(dnd.cache, dist.tree, dist.sub_model, dist.rate_model, dist.clock; force_full=true)
+        dnd.cache = make_likelihood_cache(dist.backend, dnd.value, dist.tree, dist.sub_model, rm)
+        return tree_loglikelihood!(dnd.cache, dist.tree, dist.sub_model, rm, dist.clock; force_full=true)
     end
-    return tree_loglikelihood!(dnd.cache, dist.tree, dist.sub_model, dist.rate_model, dist.clock; force_full=false)
+    return tree_loglikelihood!(dnd.cache, dist.tree, dist.sub_model, rm, dist.clock; force_full=false)
 end
 
 """
@@ -1333,10 +1698,11 @@ function _ucln_ncp_lp_and_grad!(
     tmp_gs = length(ctmc_nodes) > 1 ? similar(grad_subs_buf) : grad_subs_buf
     for lnd in ctmc_nodes
         dist = lnd.last_dist::PhyloCTMC
+        rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
         if lnd.cache === nothing
-            lnd.cache = make_likelihood_cache(dist.backend, lnd.value, tr, dist.sub_model, dist.rate_model)
+            lnd.cache = make_likelihood_cache(dist.backend, lnd.value, tr, dist.sub_model, rm)
         end
-        ll_i = loglikelihood_and_branch_gradient!(tmp_gs, lnd.cache, tr, dist.sub_model, dist.rate_model, clk)
+        ll_i = loglikelihood_and_branch_gradient!(tmp_gs, lnd.cache, tr, dist.sub_model, rm, clk)
         isfinite(ll_i) || return -Inf
         ll_tot += ll_i
         if tmp_gs !== grad_subs_buf
@@ -1374,8 +1740,8 @@ function step_operator!(op::UCLNNonCenteredHMCOperator, dag::ModelDAG, rng::Abst
     op.stats.proposed += 1
     tr = dag[op.tree_name]::TimeTree
     r_idx = root_node(tr)
-    m_old = Float64(dag[op.mean_name])
-    s_old = Float64(dag[op.stdev_name])
+    m_old = _dag_f64(dag, op.mean_name)
+    s_old = _dag_f64(dag, op.stdev_name)
     (m_old > 0.0 && s_old > 0.0) || return false
     r_old = dag[op.rates_name]::Vector{Float64}
     n = length(r_old)
@@ -1426,7 +1792,10 @@ function step_operator!(op::UCLNNonCenteredHMCOperator, dag::ModelDAG, rng::Abst
     grad_subs_buf = zeros(Float64, n)
     g0 = zeros(Float64, dim)
     lp0 = _ucln_ncp_lp_and_grad!(g0, q0, active, r_idx, tr, r_old, r_buf, grad_subs_buf, mean_dist, sd_dist, ctmc_nodes)
-    isfinite(lp0) || return false
+    if !isfinite(lp0)
+        mark_all_dirty!(tr)
+        return false
+    end
 
     # Sample momentum p ~ N(0, M)
     p0 = Vector{Float64}(undef, dim)
@@ -1489,7 +1858,6 @@ function step_operator!(op::UCLNNonCenteredHMCOperator, dag::ModelDAG, rng::Abst
         @inbounds for i in 1:m_act
             r_new[active[i]] = exp(mu_new + s_new * q[2 + i])
         end
-        checkpoint!(dag)
         set_value!(dag, op.mean_name, m_new)
         set_value!(dag, op.stdev_name, s_new)
         set_value!(dag, op.rates_name, r_new)
@@ -1625,41 +1993,61 @@ function step_operator!(op::CoordinatedSubtreeRateOperator, dag::ModelDAG, rng::
     rnd.value = rates_new
     rnd.dirty = true
 
-    for dname in dag.descendants[op.rates_name]
-        dnd = dag.nodes[dname]
+    r_dnds = dag.descendant_nodes[op.rates_name]
+    t_dnds = dag.descendant_nodes[op.tree_name]
+    inv_ctmcs = StochasticNode[]
+    for dnd in t_dnds
+        if dnd isa StochasticNode && _is_ctmc_invariant_under_rates(dnd, r_dnds, rates_old)
+            push!(inv_ctmcs, dnd)
+        end
+    end
+    n_noninv_ctmc = 0
+    for dnd in r_dnds
         if dnd isa DeterministicNode
             dnd.value = dnd.fn(dag)
             dnd.dirty = false
         elseif dnd isa StochasticNode
-            if dnd.last_dist isa PhyloCTMC
+            if dnd in inv_ctmcs
                 dnd.last_dist = dnd.dist_fn(dag)
+                dnd.dirty = false
             else
                 dnd.dirty = true
+                (dnd.last_dist isa PhyloCTMC) && (n_noninv_ctmc += 1)
             end
         end
     end
-    for dname in dag.descendants[op.tree_name]
-        dnd = dag.nodes[dname]
+    for dnd in t_dnds
         if dnd isa DeterministicNode
             dnd.value = dnd.fn(dag)
             dnd.dirty = false
         elseif dnd isa StochasticNode
-            if dnd.last_dist isa PhyloCTMC
+            if dnd in inv_ctmcs
                 dnd.last_dist = dnd.dist_fn(dag)
+                dnd.dirty = false
             else
                 dnd.dirty = true
+                (dnd.last_dist isa PhyloCTMC) && (n_noninv_ctmc += 1)
             end
         end
+    end
+    if n_noninv_ctmc > 0
+        mark_all_dirty!(tr)
     end
     tnd.logp = _eval_stochastic_logp(tnd, dag)
     tnd.dirty = false
     rnd.logp = _eval_stochastic_logp(rnd, dag)
     rnd.dirty = false
+    saved_dirty_fb = n_noninv_ctmc >= 2 ? copy(tr.dirty) : nothing
+    seen_noninv = 0
     for name in dag.order
         nd = dag.nodes[name]
-        if nd isa StochasticNode && nd.dirty && !(nd.last_dist isa PhyloCTMC)
+        if nd isa StochasticNode && nd.dirty
+            if saved_dirty_fb !== nothing && nd.last_dist isa PhyloCTMC && seen_noninv > 0
+                copyto!(tr.dirty, saved_dirty_fb)
+            end
             nd.logp = _eval_stochastic_logp(nd, dag)
             nd.dirty = false
+            (nd.last_dist isa PhyloCTMC) && (seen_noninv += 1)
         end
     end
 
@@ -1766,7 +2154,7 @@ function step_operator!(op::HeteroCoordinatedCrownRateOperator, dag::ModelDAG, r
 
     m_new = 0.0
     if op.mean_name !== nothing
-        m_old = Float64(dag[op.mean_name])
+        m_old = _dag_f64(dag, op.mean_name)
         (m_old > 0.0 && isfinite(m_old)) || return false
         alpha_s = (n_above_edges + 0.5 * n_cross_edges) / max(1, ntot - 1)
         m_new = m_old * exp(-alpha_s * u)
@@ -1780,7 +2168,7 @@ function step_operator!(op::HeteroCoordinatedCrownRateOperator, dag::ModelDAG, r
 
     pop_new = 0.0
     if op.pop_name !== nothing
-        p_old = Float64(dag[op.pop_name])
+        p_old = _dag_f64(dag, op.pop_name)
         (p_old > 0.0 && isfinite(p_old)) || return false
         pop_new = p_old * c
         (isfinite(pop_new) && pop_new > 1e-12 && pop_new < 1e12) || return false
@@ -1818,9 +2206,17 @@ function step_operator!(op::HeteroCoordinatedCrownRateOperator, dag::ModelDAG, r
         pnd.dirty = true
     end
 
+    r_dnds = dag.descendant_nodes[op.rates_name]
+    inv_ctmcs = StochasticNode[]
+    for dnd in dag.descendant_nodes[op.tree_name]
+        if dnd isa StochasticNode && _is_ctmc_invariant_under_rates(dnd, r_dnds, rates_old)
+            push!(inv_ctmcs, dnd)
+        end
+    end
     changed_syms = Symbol[op.tree_name, op.rates_name]
     op.mean_name !== nothing && push!(changed_syms, op.mean_name)
     op.pop_name !== nothing && push!(changed_syms, op.pop_name)
+    n_noninv_ctmc = 0
     for sym in changed_syms
         for dname in dag.descendants[sym]
             dnd = dag.nodes[dname]
@@ -1828,19 +2224,30 @@ function step_operator!(op::HeteroCoordinatedCrownRateOperator, dag::ModelDAG, r
                 dnd.value = dnd.fn(dag)
                 dnd.dirty = false
             elseif dnd isa StochasticNode
-                if dnd.last_dist isa PhyloCTMC
+                if dnd in inv_ctmcs
                     dnd.last_dist = dnd.dist_fn(dag)
+                    dnd.dirty = false
                 else
                     dnd.dirty = true
+                    (dnd.last_dist isa PhyloCTMC) && (n_noninv_ctmc += 1)
                 end
             end
         end
     end
+    if n_noninv_ctmc > 0
+        mark_all_dirty!(tr)
+    end
+    saved_dirty_fb = n_noninv_ctmc >= 2 ? copy(tr.dirty) : nothing
+    seen_noninv = 0
     for name in dag.order
         nd = dag.nodes[name]
-        if nd isa StochasticNode && nd.dirty && !(nd.last_dist isa PhyloCTMC)
+        if nd isa StochasticNode && nd.dirty
+            if saved_dirty_fb !== nothing && nd.last_dist isa PhyloCTMC && seen_noninv > 0
+                copyto!(tr.dirty, saved_dirty_fb)
+            end
             nd.logp = _eval_stochastic_logp(nd, dag)
             nd.dirty = false
+            (nd.last_dist isa PhyloCTMC) && (seen_noninv += 1)
         end
     end
 
@@ -1941,10 +2348,11 @@ function _ucln_joint_hr_lp_and_grad!(
     tmp_gs = length(ctmc_nodes) > 1 ? similar(grad_subs_buf) : grad_subs_buf
     for lnd in ctmc_nodes
         dist = lnd.last_dist::PhyloCTMC
+        rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
         if lnd.cache === nothing
-            lnd.cache = make_likelihood_cache(dist.backend, lnd.value, tr_work, dist.sub_model, dist.rate_model)
+            lnd.cache = make_likelihood_cache(dist.backend, lnd.value, tr_work, dist.sub_model, rm)
         end
-        ll_i = loglikelihood_and_branch_gradient!(tmp_gs, lnd.cache, tr_work, dist.sub_model, dist.rate_model, clk)
+        ll_i = loglikelihood_and_branch_gradient!(tmp_gs, lnd.cache, tr_work, dist.sub_model, rm, clk)
         isfinite(ll_i) || return -Inf
         ll_tot += ll_i
         if tmp_gs !== grad_subs_buf
@@ -1994,8 +2402,8 @@ function step_operator!(op::UCLNJointHeightRateHMCOperator, dag::ModelDAG, rng::
     op.stats.proposed += 1
     tr = dag[op.tree_name]::TimeTree
     r_idx = root_node(tr)
-    m_old = Float64(dag[op.mean_name])
-    s_old = Float64(dag[op.stdev_name])
+    m_old = _dag_f64(dag, op.mean_name)
+    s_old = _dag_f64(dag, op.stdev_name)
     (m_old > 0.0 && s_old > 0.0) || return false
     r_old = dag[op.rates_name]::Vector{Float64}
     n = length(r_old)
@@ -2047,7 +2455,7 @@ function step_operator!(op::UCLNJointHeightRateHMCOperator, dag::ModelDAG, rng::
     inv_m[ni + 1] = 1.0 / max(10.0, 4.0 * m_act)
     inv_m[ni + 2] = 1.0 / max(4.0, 0.5 * m_act)
 
-    tr_work = deepcopy(tr)
+    tr_work = copy(tr)
     r_buf = copy(r_old)
     grad_subs_buf = zeros(Float64, n)
     grad_h_buf = zeros(Float64, n)
@@ -2116,7 +2524,6 @@ function step_operator!(op::UCLNJointHeightRateHMCOperator, dag::ModelDAG, rng::
         @inbounds for i in 1:m_act
             r_new[active[i]] = exp(mu_new + s_new * q[ni + 2 + i])
         end
-        checkpoint!(dag)
         copyto!(tr.node_heights, tr_work.node_heights)
         sync_branch_lengths!(tr)
         set_value!(dag, op.mean_name, m_new)
@@ -2138,45 +2545,125 @@ end
 
 function _skygrid_epoch_suffstats(tree::TimeTree, grid_times::Vector{Float64}, M::Int)
     nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    ni = ntot - nt
     heights = tree.node_heights
-    order = _coalescent_event_order(heights, nt)
+    sc = _get_coal_scratch(nt, ni, M)
+    homo = _prepare_sorted_events!(sc, heights, nt, ni)
+    tip_h = sc.tip_h
+    int_idx = sc.int_idx
     c_cnt = zeros(Float64, M)
     A_int = zeros(Float64, M)
-    k = 0
-    prev_h = heights[order[1]]
 
-    @inline function epoch_at(h_val::Float64)
-        for m in 1:(M - 1)
-            h_val < grid_times[m] && return m
+    ep = 1
+    if homo
+        k = nt
+        prev_h = 0.0
+        @inbounds for j in 1:ni
+            h = heights[int_idx[j]]
+            while ep < M && grid_times[ep] <= prev_h
+                ep += 1
+            end
+            if h > prev_h && k >= 2
+                rate_k = 0.5 * k * (k - 1)
+                t_cur = prev_h
+                while t_cur < h
+                    t_next = (ep < M && grid_times[ep] < h) ? grid_times[ep] : h
+                    dt = t_next - t_cur
+                    dt > 0.0 && (A_int[ep] += rate_k * dt)
+                    t_cur = t_next
+                    (t_cur < h && ep < M) && (ep += 1)
+                end
+            end
+            while ep < M && grid_times[ep] <= h
+                ep += 1
+            end
+            c_cnt[ep] += 1.0
+            k -= 1
+            prev_h = h
         end
-        return M
+        return c_cnt, A_int
     end
 
-    @inbounds for u in order
-        h = heights[u]
+    k = 0
+    i = 1
+    j = 1
+    prev_h = @inbounds (tip_h[1] <= heights[int_idx[1]] ? tip_h[1] : heights[int_idx[1]])
+    @inbounds while i <= nt && j <= ni
+        ti = tip_h[i]
+        hj = heights[int_idx[j]]
+        is_coal = hj < ti
+        h = is_coal ? hj : ti
+        while ep < M && grid_times[ep] <= prev_h
+            ep += 1
+        end
         if h > prev_h && k >= 2
             rate_k = 0.5 * k * (k - 1)
             t_cur = prev_h
-            ep = epoch_at(t_cur)
             while t_cur < h
                 t_next = (ep < M && grid_times[ep] < h) ? grid_times[ep] : h
                 dt = t_next - t_cur
-                if dt > 0.0
-                    A_int[ep] += rate_k * dt
-                end
+                dt > 0.0 && (A_int[ep] += rate_k * dt)
                 t_cur = t_next
-                if t_cur < h && ep < M
-                    ep += 1
-                end
+                (t_cur < h && ep < M) && (ep += 1)
             end
         end
-        if u > nt
-            c_cnt[epoch_at(h)] += 1.0
+        if is_coal
+            while ep < M && grid_times[ep] <= h
+                ep += 1
+            end
+            c_cnt[ep] += 1.0
             k -= 1
+            j += 1
         else
             k += 1
+            i += 1
         end
         prev_h = h
+    end
+    @inbounds while i <= nt
+        h = tip_h[i]
+        while ep < M && grid_times[ep] <= prev_h
+            ep += 1
+        end
+        if h > prev_h && k >= 2
+            rate_k = 0.5 * k * (k - 1)
+            t_cur = prev_h
+            while t_cur < h
+                t_next = (ep < M && grid_times[ep] < h) ? grid_times[ep] : h
+                dt = t_next - t_cur
+                dt > 0.0 && (A_int[ep] += rate_k * dt)
+                t_cur = t_next
+                (t_cur < h && ep < M) && (ep += 1)
+            end
+        end
+        k += 1
+        prev_h = h
+        i += 1
+    end
+    @inbounds while j <= ni
+        h = heights[int_idx[j]]
+        while ep < M && grid_times[ep] <= prev_h
+            ep += 1
+        end
+        if h > prev_h && k >= 2
+            rate_k = 0.5 * k * (k - 1)
+            t_cur = prev_h
+            while t_cur < h
+                t_next = (ep < M && grid_times[ep] < h) ? grid_times[ep] : h
+                dt = t_next - t_cur
+                dt > 0.0 && (A_int[ep] += rate_k * dt)
+                t_cur = t_next
+                (t_cur < h && ep < M) && (ep += 1)
+            end
+        end
+        while ep < M && grid_times[ep] <= h
+            ep += 1
+        end
+        c_cnt[ep] += 1.0
+        k -= 1
+        prev_h = h
+        j += 1
     end
     return c_cnt, A_int
 end
@@ -2222,8 +2709,7 @@ function _skygrid_update_nonctmc!(dag::ModelDAG, changed_nodes::Tuple)
         nd = dag.nodes[nm]::StochasticNode
         nd.logp = _eval_stochastic_logp(nd, dag)
         nd.dirty = false
-        for dname in dag.descendants[nm]
-            dnd = dag.nodes[dname]
+        for dnd in dag.descendant_nodes[nm]
             if dnd isa DeterministicNode
                 dnd.value = dnd.fn(dag)
                 dnd.dirty = false
@@ -2232,8 +2718,7 @@ function _skygrid_update_nonctmc!(dag::ModelDAG, changed_nodes::Tuple)
             end
         end
     end
-    for name in dag.order
-        nd = dag.nodes[name]
+    for nd in dag.ordered_nodes
         if nd isa StochasticNode && nd.dirty && !(nd.last_dist isa PhyloCTMC)
             nd.logp = _eval_stochastic_logp(nd, dag)
             nd.dirty = false
@@ -2263,14 +2748,17 @@ function _skygrid_laplace_proposal!(op::SkygridBlockOperator, dag::ModelDAG, rng
     x_init_val = clamp(log(max(tot_A / tot_c, 1e-4)), -15.0, 15.0)
     x_star = fill(x_init_val, M)
 
-    # Detect diagonal prior (DiagNormal or Distributions.Product) for O(M) tridiagonal Cholesky!
-    is_diag_norm = pdist isa DiagNormal && length(pdist) == M
+    # Detect isotropic or diagonal MvNormal (IsoNormal, ZeroMeanIsoNormal, DiagNormal, ZeroMeanDiagNormal)
+    # or Distributions.Product for O(M) zero-matrix tridiagonal Cholesky!
+    is_iso_norm = (pdist isa IsoNormal || pdist isa ZeroMeanIsoNormal) && length(pdist) == M
+    is_diag_norm = (pdist isa DiagNormal || pdist isa ZeroMeanDiagNormal) && length(pdist) == M
     has_prod_prior = pdist isa Distributions.Product && length(pdist.v) == M
-    is_tridiag = is_diag_norm || has_prod_prior || !(pdist isa AbstractMvNormal)
+    is_tridiag = is_iso_norm || is_diag_norm || has_prod_prior || !(pdist isa AbstractMvNormal)
 
     if is_tridiag
         # O(M) zero-matrix tridiagonal Newton + bidiagonal Cholesky fast path
-        dn_mu = is_diag_norm ? mean(pdist) : nothing
+        dn_mu = (is_iso_norm || is_diag_norm) ? mean(pdist) : nothing
+        iso_inv_var = is_iso_norm ? (1.0 / Float64(var(pdist)[1])) : 0.0
         dn_inv_var = is_diag_norm ? (1.0 ./ var(pdist)) : nothing
         g = Vector{Float64}(undef, M)
         hd = Vector{Float64}(undef, M)
@@ -2286,7 +2774,10 @@ function _skygrid_laplace_proposal!(op::SkygridBlockOperator, dag::ModelDAG, rng
                 em = exp(-xm)
                 gm = -c_cnt[m] + A_int[m] * em
                 hm = A_int[m] * em + 1e-4
-                if is_diag_norm
+                if is_iso_norm
+                    hm += iso_inv_var
+                    compute_g && (gm -= (xm - dn_mu[m]) * iso_inv_var)
+                elseif is_diag_norm
                     iv = dn_inv_var[m]
                     hm += iv
                     compute_g && (gm -= (xm - dn_mu[m]) * iv)
@@ -2478,14 +2969,14 @@ function _skygrid_laplace_proposal!(op::SkygridBlockOperator, dag::ModelDAG, rng
     end
 
     lj_old = logjoint(dag)
-    checkpoint!(dag)
+    _checkpoint_node!(dag, op.log_ne_name)
     set_value!(dag, op.log_ne_name, x_new)
     _skygrid_update_nonctmc!(dag, (op.log_ne_name,))
     lj_new = logjoint(dag)
     if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + log_hr)
         return true
     else
-        rollback!(dag)
+        _rollback_node!(dag, op.log_ne_name)
         return false
     end
 end
@@ -2513,7 +3004,7 @@ function _skygrid_can_gibbs_tau(op::SkygridBlockOperator, dag::ModelDAG)::Tuple{
     (sg isa SkygridCoalescentPrior && sg.include_gmrf_prior) || return (false, 0.0, 0.0)
     # Verify tau enters SkygridCoalescentPrior directly (no nonlinear reparameterization)
     # and affects no other StochasticNode besides op.tree_name.
-    tau_val = Float64(dag[tau_nm])
+    tau_val = _dag_f64(dag, tau_nm)
     abs(Float64(sg.precision) - tau_val) <= 1e-12 * max(1.0, abs(tau_val)) || return (false, 0.0, 0.0)
     for dname in dag.descendants[tau_nm]
         dnd = dag.nodes[dname]
@@ -2552,7 +3043,7 @@ end
 function _skygrid_ncp_precision!(op::SkygridBlockOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     tau_nm = op.tau_name
     tau_nm === nothing && return false
-    tau_old = Float64(dag[tau_nm])
+    tau_old = _dag_f64(dag, tau_nm)
     tau_old > 0.0 || return false
     x_old = dag[op.log_ne_name]::Vector{Float64}
     M = length(x_old)
@@ -2582,7 +3073,8 @@ function _skygrid_ncp_precision!(op::SkygridBlockOperator, dag::ModelDAG, rng::A
     log_hr = u - 0.5 * (M - 1) * u
 
     lj_old = logjoint(dag)
-    checkpoint!(dag)
+    _checkpoint_node!(dag, tau_nm)
+    _checkpoint_node!(dag, op.log_ne_name)
     set_value!(dag, tau_nm, tau_new)
     set_value!(dag, op.log_ne_name, x_new)
     _skygrid_update_nonctmc!(dag, (tau_nm, op.log_ne_name))
@@ -2591,7 +3083,8 @@ function _skygrid_ncp_precision!(op::SkygridBlockOperator, dag::ModelDAG, rng::A
         op.ncp_accepted += 1
         return true
     else
-        rollback!(dag)
+        _rollback_node!(dag, op.log_ne_name)
+        _rollback_node!(dag, tau_nm)
         return false
     end
 end
@@ -2661,12 +3154,11 @@ function step_operator!(op::BactrianVectorSlideOperator, dag::ModelDAG, rng::Abs
         d = nd.last_dist.v[idx]
         (x_new > minimum(d) && x_new < maximum(d)) || return false
     end
-    vec_new = copy(vec_old)
-    vec_new[idx] = x_new
     lj_old = logjoint(dag)
-    checkpoint!(dag)
-    set_value!(dag, op.node_name, vec_new)
-    acc = _mh_accept_general!(dag, lj_old, 0.0, rng)
+    _checkpoint_node!(dag, op.node_name)
+    vec_old[idx] = x_new
+    mark_node_dirty!(dag, op.node_name)
+    acc = _mh_accept_node!(dag, op.node_name, lj_old, 0.0, rng)
     acc && (op.stats.accepted += 1)
     return acc
 end
@@ -2703,9 +3195,9 @@ function step_operator!(op::BitFlipOperator, dag::ModelDAG, rng::AbstractRNG)::B
         n_on >= op.min_active || return false
     end
     lj_old = logjoint(dag)
-    checkpoint!(dag)
+    _checkpoint_node!(dag, op.node_name)
     set_value!(dag, op.node_name, vec_new)
-    acc = _mh_accept_general!(dag, lj_old, 0.0, rng)
+    acc = _mh_accept_node!(dag, op.node_name, lj_old, 0.0, rng)
     acc && (op.stats.accepted += 1)
     return acc
 end

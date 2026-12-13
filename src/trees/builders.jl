@@ -79,20 +79,30 @@ function neighbor_joining(D_in::AbstractMatrix{<:Real}, taxa::Vector{String}; mi
     children = [Int[] for _ in 1:ntot]
     bl = zeros(Float64, ntot)
 
-    # Active nodes and working distance matrix
+    # Active nodes and working distance matrix (updated in-place: O(N^2) memory, zero per-step matrix allocs!)
     active = collect(1:nt)
     D = Matrix{Float64}(D_in)
+    row_sum = Vector{Float64}(undef, nt)
+    @inbounds for i in 1:nt
+        s = 0.0
+        for j in 1:nt
+            s += D[j, i]
+        end
+        row_sum[i] = s
+    end
     # Allocate internal nodes from ntot down to nt + 2, leaving nt + 1 as the final trifurcating root!
     next_internal = ntot
+    k = nt
 
-    while length(active) > 3
-        k = length(active)
-        row_sum = vec(sum(D; dims=2))
+    @inbounds while k > 3
+        km2 = Float64(k - 2)
         best_q = Inf
         bi, bj = 1, 2
-        for i in 1:(k - 1)
-            for j in (i + 1):k
-                q = (k - 2) * D[i, j] - row_sum[i] - row_sum[j]
+        # Traverse column-major for L1-friendly contiguous loads of D[i, j]
+        for j in 2:k
+            rj = row_sum[j]
+            for i in 1:(j - 1)
+                q = km2 * D[i, j] - row_sum[i] - rj
                 if q < best_q
                     best_q = q
                     bi, bj = i, j
@@ -106,7 +116,7 @@ function neighbor_joining(D_in::AbstractMatrix{<:Real}, taxa::Vector{String}; mi
         nj_node = active[bj]
 
         dij = D[bi, bj]
-        di = 0.5 * dij + (row_sum[bi] - row_sum[bj]) / (2.0 * (k - 2))
+        di = 0.5 * dij + (row_sum[bi] - row_sum[bj]) / (2.0 * km2)
         dj = dij - di
 
         parent[ni_node] = u
@@ -115,23 +125,38 @@ function neighbor_joining(D_in::AbstractMatrix{<:Real}, taxa::Vector{String}; mi
         bl[ni_node] = max(di, min_branch_length)
         bl[nj_node] = max(dj, min_branch_length)
 
-        # Build updated distance matrix of size (k - 1)
-        keep = [idx for idx in 1:k if idx != bi && idx != bj]
-        new_active = [active[keep]; u]
-        new_k = k - 1
-        new_D = zeros(Float64, new_k, new_k)
-        for a in 1:(new_k - 1)
-            for b in (a + 1):(new_k - 1)
-                val = D[keep[a], keep[b]]
-                new_D[a, b] = val
-                new_D[b, a] = val
+        # Overwrite slot bi with new node u and swap slot bj with last active slot k (O(k) update!)
+        active[bi] = u
+        new_rs_u = 0.0
+        for m in 1:k
+            if m == bi || m == bj
+                continue
             end
-            du = 0.5 * (D[keep[a], bi] + D[keep[a], bj] - dij)
-            new_D[a, new_k] = du
-            new_D[new_k, a] = du
+            dm_i = D[m, bi]
+            dm_j = D[m, bj]
+            du = 0.5 * (dm_i + dm_j - dij)
+            D[m, bi] = du
+            D[bi, m] = du
+            row_sum[m] = row_sum[m] - dm_i - dm_j + du
+            new_rs_u += du
         end
-        active = new_active
-        D = new_D
+        D[bi, bi] = 0.0
+        row_sum[bi] = new_rs_u
+
+        if bj != k
+            active[bj] = active[k]
+            row_sum[bj] = row_sum[k]
+            for m in 1:(k - 1)
+                if m == bj
+                    D[bj, bj] = 0.0
+                else
+                    v = D[m, k]
+                    D[m, bj] = v
+                    D[bj, m] = v
+                end
+            end
+        end
+        k -= 1
     end
 
     # Final 3 active nodes join at root = nt + 1
@@ -190,15 +215,18 @@ function upgma(
     D = Matrix{Float64}(D_in)
     # Assign internals from ntot down to nt + 1 so root ends up at nt + 1!
     next_internal = ntot
+    k = nt
 
-    while length(active) > 1
-        k = length(active)
+    @inbounds while k > 1
         best_d = Inf
         bi, bj = 1, 2
-        for i in 1:(k - 1), j in (i + 1):k
-            if D[i, j] < best_d
-                best_d = D[i, j]
-                bi, bj = i, j
+        for j in 2:k
+            for i in 1:(j - 1)
+                dij = D[i, j]
+                if dij < best_d
+                    best_d = dij
+                    bi, bj = i, j
+                end
             end
         end
 
@@ -215,25 +243,34 @@ function upgma(
         h_min = max(heights[ci], heights[cj]) + min_branch_length
         heights[u] = max(h_prop, h_min)
 
-        keep = [idx for idx in 1:k if idx != bi && idx != bj]
-        new_k = k - 1
-        new_active = [active[keep]; u]
-        new_sizes = [sizes[keep]; sizes[bi] + sizes[bj]]
-        new_D = zeros(Float64, new_k, new_k)
-        si, sj = sizes[bi], sizes[bj]
-        for a in 1:(new_k - 1)
-            for b in (a + 1):(new_k - 1)
-                val = D[keep[a], keep[b]]
-                new_D[a, b] = val
-                new_D[b, a] = val
+        si = sizes[bi]; sj = sizes[bj]
+        inv_s = 1.0 / (si + sj)
+        active[bi] = u
+        sizes[bi] = si + sj
+        for m in 1:k
+            if m == bi || m == bj
+                continue
             end
-            du = (si * D[keep[a], bi] + sj * D[keep[a], bj]) / (si + sj)
-            new_D[a, new_k] = du
-            new_D[new_k, a] = du
+            du = (si * D[m, bi] + sj * D[m, bj]) * inv_s
+            D[m, bi] = du
+            D[bi, m] = du
         end
-        active = new_active
-        sizes = new_sizes
-        D = new_D
+        D[bi, bi] = 0.0
+
+        if bj != k
+            active[bj] = active[k]
+            sizes[bj] = sizes[k]
+            for m in 1:(k - 1)
+                if m == bj
+                    D[bj, bj] = 0.0
+                else
+                    v = D[m, k]
+                    D[m, bj] = v
+                    D[bj, m] = v
+                end
+            end
+        end
+        k -= 1
     end
 
     bl = zeros(Float64, ntot)
@@ -245,6 +282,202 @@ end
 
 upgma(aln::Union{SiteAlignment, PartitionedAlignment}; tip_dates = nothing, correction::Symbol = :JC) =
     upgma(pairwise_distances(aln; correction=correction), taxa_names(aln); tip_dates=tip_dates)
+
+# ------------------------------------------------------------------------------
+# Randomized Stepwise-Addition Fitch Parsimony Tree Builder (DNA / AA / Codon)
+# ------------------------------------------------------------------------------
+
+"""
+    parsimony_stepwise_tree(aln::SiteAlignment; rng::AbstractRNG = Random.default_rng(),
+                            init_branch_length::Float64 = 1e-3) -> UnrootedTree
+
+Construct a fast randomized stepwise-addition maximum-parsimony [`UnrootedTree`](@ref)
+for any `SiteAlignment` with `<= 64` states (DNA, RNA, amino acid, or codon) using exact
+bitmask Fitch scoring across all variable site patterns. Useful as a diverse multi-start
+initializer for `fit_ml` on polytomy-heavy viral alignments.
+"""
+function parsimony_stepwise_tree(
+    aln::SiteAlignment;
+    rng::AbstractRNG = Random.default_rng(),
+    init_branch_length::Float64 = 1e-3
+)::UnrootedTree
+    nt = ntaxa(aln)
+    ns = nstates(aln)
+    (nt <= 3 || ns > 64) && return neighbor_joining(pairwise_distances(aln), aln.taxa)
+
+    pats = aln.patterns
+    full_mask = ns == 64 ? typemax(UInt64) : ((UInt64(1) << ns) - UInt64(1))
+    var_pats = Int[]
+    var_w = Int[]
+    @inbounds for p in 1:pats.npatterns
+        first_s = UInt64(0)
+        is_var = false
+        for i in 1:nt
+            tp = pats.tip_partials[i]
+            m = UInt64(0)
+            for s in 1:ns
+                if tp[s, p] > 0.0
+                    m |= (UInt64(1) << (s - 1))
+                end
+            end
+            if m != full_mask && m != UInt64(0)
+                if first_s == UInt64(0)
+                    first_s = m
+                elseif m != first_s
+                    is_var = true
+                    break
+                end
+            end
+        end
+        if is_var
+            push!(var_pats, p)
+            push!(var_w, pats.weights[p])
+        end
+    end
+
+    n_var = length(var_pats)
+    tip_mask = Matrix{UInt64}(undef, n_var, nt)
+    @inbounds for i in 1:nt
+        tp = pats.tip_partials[i]
+        for (j, p) in enumerate(var_pats)
+            m = UInt64(0)
+            for s in 1:ns
+                if tp[s, p] > 0.0
+                    m |= (UInt64(1) << (s - 1))
+                end
+            end
+            tip_mask[j, i] = m == UInt64(0) ? full_mask : m
+        end
+    end
+
+    order = randperm(rng, nt)
+    ntot = 2 * nt - 2
+    r = nt + 1
+    parent = zeros(Int, ntot)
+    children = [Int[] for _ in 1:ntot]
+    bl = fill(init_branch_length, ntot)
+    bl[r] = 0.0
+
+    t1, t2, t3 = order[1], order[2], order[3]
+    children[r] = Int[t1, t2, t3]
+    parent[t1] = r; parent[t2] = r; parent[t3] = r
+
+    down_m = fill(full_mask, n_var, ntot)
+    up_m   = fill(full_mask, n_var, ntot)
+    @inbounds for i in 1:nt, j in 1:n_var
+        down_m[j, i] = tip_mask[j, i]
+    end
+
+    active_edges = Int[t1, t2, t3]
+    next_int = nt + 2
+    preorder = sizehint!(Int[], ntot)
+    stack = sizehint!(Int[], ntot)
+
+    @inbounds for step in 4:nt
+        tip_new = order[step]
+        best_e = active_edges[1]
+        if n_var == 0
+            best_e = active_edges[rand(rng, 1:length(active_edges))]
+        else
+            empty!(preorder); empty!(stack)
+            push!(stack, r)
+            while !isempty(stack)
+                u = pop!(stack)
+                push!(preorder, u)
+                for c in children[u]
+                    c > nt && push!(stack, c)
+                end
+            end
+            # Downward Fitch pass (reverse preorder)
+            for k in length(preorder):-1:1
+                u = preorder[k]
+                ch = children[u]
+                if length(ch) == 2
+                    c1, c2 = ch[1], ch[2]
+                    for j in 1:n_var
+                        a = down_m[j, c1]; b = down_m[j, c2]
+                        inter = a & b
+                        down_m[j, u] = inter != UInt64(0) ? inter : (a | b)
+                    end
+                elseif length(ch) == 3
+                    c1, c2, c3 = ch[1], ch[2], ch[3]
+                    for j in 1:n_var
+                        a = down_m[j, c1]; b = down_m[j, c2]; d = down_m[j, c3]
+                        ab = a & b; t = ab != UInt64(0) ? ab : (a | b)
+                        td = t & d
+                        down_m[j, u] = td != UInt64(0) ? td : (t | d)
+                    end
+                end
+            end
+            # Upward Fitch pass (preorder from root)
+            for u in preorder
+                ch = children[u]
+                nch = length(ch)
+                for idx in 1:nch
+                    c = ch[idx]
+                    if u == r
+                        s1 = ch[idx == 1 ? 2 : 1]
+                        s2 = ch[idx == 3 ? 2 : 3]
+                        for j in 1:n_var
+                            a = down_m[j, s1]; b = down_m[j, s2]
+                            inter = a & b
+                            up_m[j, c] = inter != UInt64(0) ? inter : (a | b)
+                        end
+                    else
+                        sib = ch[idx == 1 ? 2 : 1]
+                        for j in 1:n_var
+                            a = up_m[j, u]; b = down_m[j, sib]
+                            inter = a & b
+                            up_m[j, c] = inter != UInt64(0) ? inter : (a | b)
+                        end
+                    end
+                end
+            end
+
+            best_cost = typemax(Int)
+            n_ties = 0
+            for e in active_edges
+                cost = 0
+                for j in 1:n_var
+                    a = down_m[j, e]; b = up_m[j, e]; x = tip_mask[j, tip_new]
+                    ab = a & b
+                    m_e = ab != UInt64(0) ? ab : (a | b)
+                    if (m_e & x) == UInt64(0)
+                        cost += var_w[j]
+                        cost > best_cost && break
+                    end
+                end
+                if cost < best_cost
+                    best_cost = cost
+                    best_e = e
+                    n_ties = 1
+                elseif cost == best_cost
+                    n_ties += 1
+                    if rand(rng) * n_ties < 1.0
+                        best_e = e
+                    end
+                end
+            end
+        end
+
+        w = next_int; next_int += 1
+        pe = parent[best_e]
+        for idx in eachindex(children[pe])
+            if children[pe][idx] == best_e
+                children[pe][idx] = w
+                break
+            end
+        end
+        parent[w] = pe
+        children[w] = Int[best_e, tip_new]
+        parent[best_e] = w
+        parent[tip_new] = w
+        push!(active_edges, w)
+        push!(active_edges, tip_new)
+    end
+
+    return UnrootedTree(nt, nt - 2, copy(aln.taxa), parent, children, bl, trues(ntot))
+end
 
 # ------------------------------------------------------------------------------
 # Bipartitions & Robinson-Foulds (RF) Distance

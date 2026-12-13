@@ -160,6 +160,134 @@ Discrete-trait CTMC model for phylogeography and host-jump inference
   likelihood, matching BEAST `SVSGeneralSubstitutionModel-connectedness`).
 - When `normalize = true` (default), `Q` is scaled so `-sum(π_i Q_{ii}) == 1.0`.
 """
+# Cached spectral eigendecomposition for diagonalizable non-reversible (asymmetric) CTMC Q matrices.
+# Avoids per-branch Padé-13 exp(Q*t) and enables O(K^2) rank-1 Daleckii-Krein Markov jumps.
+struct NonReversibleEigenCache
+    is_real::Bool
+    V_re::Matrix{Float64}
+    Vinv_re::Matrix{Float64}
+    lam_re::Vector{Float64}
+    V_cx::Matrix{ComplexF64}
+    Vinv_cx::Matrix{ComplexF64}
+    lam_cx::Vector{ComplexF64}
+end
+
+function _build_nonreversible_cache(Q::Matrix{Float64})::Union{Nothing, NonReversibleEigenCache}
+    K = size(Q, 1)
+    qmax = 0.0
+    @inbounds for x in Q
+        ax = abs(x)
+        ax > qmax && (qmax = ax)
+    end
+    (isfinite(qmax) && qmax > 0.0) || return nothing
+    F = try
+        eigen(Q)
+    catch
+        return nothing
+    end
+    vals = F.values
+    vecs = F.vectors
+    (all(isfinite, vals) && all(isfinite, vecs)) || return nothing
+    tol = 1e-10 * (1.0 + qmax)
+    if eltype(vals) <: Real
+        V = Matrix{Float64}(vecs)
+        lam = Vector{Float64}(vals)
+        luV = lu(V; check = false)
+        issuccess(luV) || return nothing
+        Vinv = try
+            inv(luV)
+        catch
+            return nothing
+        end
+        (all(isfinite, Vinv) && maximum(abs, Vinv) < 1e7) || return nothing
+        # Verify reconstruction residual ||V * Diagonal(lam) * Vinv - Q||_inf <= tol
+        max_err = 0.0
+        @inbounds for j in 1:K, i in 1:K
+            s = 0.0
+            for k in 1:K
+                s += V[i, k] * lam[k] * Vinv[k, j]
+            end
+            e = abs(s - Q[i, j])
+            e > max_err && (max_err = e)
+        end
+        max_err <= tol || return nothing
+        return NonReversibleEigenCache(
+            true, V, Vinv, lam,
+            Matrix{ComplexF64}(undef, 0, 0), Matrix{ComplexF64}(undef, 0, 0), ComplexF64[]
+        )
+    else
+        V = Matrix{ComplexF64}(vecs)
+        lam = Vector{ComplexF64}(vals)
+        luV = lu(V; check = false)
+        issuccess(luV) || return nothing
+        Vinv = try
+            inv(luV)
+        catch
+            return nothing
+        end
+        (all(isfinite, Vinv) && maximum(abs, Vinv) < 1e7) || return nothing
+        max_err = 0.0
+        @inbounds for j in 1:K, i in 1:K
+            s = zero(ComplexF64)
+            for k in 1:K
+                s += V[i, k] * lam[k] * Vinv[k, j]
+            end
+            e = abs(s - Q[i, j])
+            e > max_err && (max_err = e)
+        end
+        max_err <= tol || return nothing
+        return NonReversibleEigenCache(
+            false,
+            Matrix{Float64}(undef, 0, 0), Matrix{Float64}(undef, 0, 0), Float64[],
+            V, Vinv, lam
+        )
+    end
+end
+
+function _transition_matrix_nonrev!(P::AbstractMatrix{Float64}, c::NonReversibleEigenCache, t::Float64)
+    K = size(P, 1)
+    if c.is_real
+        V = c.V_re; Vinv = c.Vinv_re; lam = c.lam_re
+        @inbounds begin
+            for j in 1:K, i in 1:K
+                P[i, j] = 0.0
+            end
+            for k in 1:K
+                ek = exp(lam[k] * t)
+                for j in 1:K
+                    vkj = ek * Vinv[k, j]
+                    for i in 1:K
+                        P[i, j] += V[i, k] * vkj
+                    end
+                end
+            end
+            for j in 1:K, i in 1:K
+                P[i, j] < 0.0 && (P[i, j] = 0.0)
+            end
+        end
+    else
+        V = c.V_cx; Vinv = c.Vinv_cx; lam = c.lam_cx
+        @inbounds begin
+            for j in 1:K, i in 1:K
+                P[i, j] = 0.0
+            end
+            for k in 1:K
+                ek = exp(lam[k] * t)
+                for j in 1:K
+                    vkj = ek * Vinv[k, j]
+                    for i in 1:K
+                        P[i, j] += real(V[i, k] * vkj)
+                    end
+                end
+            end
+            for j in 1:K, i in 1:K
+                P[i, j] < 0.0 && (P[i, j] = 0.0)
+            end
+        end
+    end
+    return P
+end
+
 struct DiscreteTraitModel <: AbstractSubstitutionModel
     alpha::DiscreteTraitAlphabet
     symmetric::Bool
@@ -168,6 +296,7 @@ struct DiscreteTraitModel <: AbstractSubstitutionModel
     pi::Vector{Float64}
     Q::Matrix{Float64}
     cache::Union{Nothing, ReversibleEigenCache}
+    asym_cache::Union{Nothing, NonReversibleEigenCache}
     is_valid::Bool
     function DiscreteTraitModel(
         rates::AbstractVector{<:Real},
@@ -201,8 +330,14 @@ struct DiscreteTraitModel <: AbstractSubstitutionModel
                 idx += 1
             end
             valid = any(>(0.0), r) && (!check_connected || _is_undirected_connected(S))
+            if !valid
+                # Short-circuit disconnected BSSVS proposals without expensive eigen()!
+                pi_n = pi_v ./ sum(pi_v)
+                Q_z = zeros(Float64, K, K)
+                return new(alphabet, true, r_raw, ind_vec, pi_n, Q_z, nothing, nothing, false)
+            end
             ec = build_reversible_cache(S, pi_v; normalize = normalize)
-            return new(alphabet, true, r_raw, ind_vec, ec.pi, ec.Q, ec, valid)
+            return new(alphabet, true, r_raw, ind_vec, ec.pi, ec.Q, ec, nothing, true)
         else
             n_exp = K * (K - 1)
             length(r) == n_exp || error("Asymmetric DiscreteTraitModel for K=$K requires $n_exp rates, got $(length(r))")
@@ -222,16 +357,25 @@ struct DiscreteTraitModel <: AbstractSubstitutionModel
                 end
                 Q[i, i] = -row_s
             end
+            if check_connected && !_is_undirected_connected(Q)
+                # Short-circuit disconnected asymmetric BSSVS proposals before LU/eigen!
+                pi_z = freqs === nothing ? fill(1.0 / K, K) : w_f
+                return new(alphabet, false, r_raw, ind_vec, pi_z, Q, nothing, nothing, false)
+            end
             pi_root = freqs === nothing ? _stationary_distribution(Q) : w_f
             mu = 0.0
             @inbounds for i in 1:K
                 mu -= pi_root[i] * Q[i, i]
             end
-            valid = mu > 0.0 && (!check_connected || _is_undirected_connected(Q))
+            valid = mu > 0.0
+            if !valid
+                return new(alphabet, false, r_raw, ind_vec, pi_root, Q, nothing, nothing, false)
+            end
             if normalize && mu > 0.0
                 Q ./= mu
             end
-            return new(alphabet, false, r_raw, ind_vec, pi_root, Q, nothing, valid)
+            ac = _build_nonreversible_cache(Q)
+            return new(alphabet, false, r_raw, ind_vec, pi_root, Q, nothing, ac, true)
         end
     end
 end
@@ -255,6 +399,9 @@ function transition_matrix!(P::AbstractMatrix{Float64}, m::DiscreteTraitModel, t
         fill!(P, 0.0)
         @inbounds for i in 1:K; P[i, i] = 1.0; end
         return P
+    end
+    if m.asym_cache !== nothing
+        return _transition_matrix_nonrev!(P, m.asym_cache, tf)
     end
     E = exp(m.Q .* tf)
     @inbounds for j in 1:K, i in 1:K
@@ -302,6 +449,7 @@ struct BSSVSIndicatorPrior <: DiscreteMultivariateDistribution
     min_active::Int
     uniform_over_configs::Bool
     log_norm::Float64
+    log_pmf_by_s::Vector{Float64} # precomputed O(1) logpdf lookup indexed by (s + 1)
     function BSSVSIndicatorPrior(
         n_routes::Int;
         prob::Union{Nothing, Real} = nothing,
@@ -311,31 +459,45 @@ struct BSSVSIndicatorPrior <: DiscreteMultivariateDistribution
         uniform_over_configs::Bool = false
     )
         n_routes >= 1 || error("n_routes must be >= 1")
-        lo = max(min_active, offset)
-        lo <= n_routes || error("min_active/offset ($lo) > n_routes ($n_routes)")
+        lo_p = max(min_active, prob === nothing ? offset : 0)
+        lo_p <= n_routes || error("min_active/offset ($lo_p) > n_routes ($n_routes)")
         p_opt = prob === nothing ? nothing : Float64(prob)
+        lg_n1 = loggamma(n_routes + 1.0)
+        @inline _log_binom(s::Int) = lg_n1 - loggamma(s + 1.0) - loggamma(n_routes - s + 1.0)
+
+        log_pmf = fill(-Inf, n_routes + 1)
         if p_opt !== nothing
             (0.0 < p_opt < 1.0) || error("prob must be in (0, 1)")
-            # Exact log normalizing constant over configurations with S >= min_active
-            lterms = [log(binomial(big(n_routes), s)) + s * log(p_opt) + (n_routes - s) * log(1.0 - p_opt) for s in min_active:n_routes]
-            ln = logsumexp(Float64.(lterms))
-            return new(n_routes, p_opt, Float64(poisson_mean), offset, min_active, uniform_over_configs, ln)
+            lp_1 = log(p_opt)
+            lp_0 = log(1.0 - p_opt)
+            lterms = Float64[_log_binom(s) + s * lp_1 + (n_routes - s) * lp_0 for s in min_active:n_routes]
+            ln = logsumexp(lterms)
+            @inbounds for s in min_active:n_routes
+                log_pmf[s + 1] = s * lp_1 + (n_routes - s) * lp_0 - ln
+            end
+            return new(n_routes, p_opt, Float64(poisson_mean), offset, min_active, uniform_over_configs, ln, log_pmf)
         else
             lam = Float64(poisson_mean)
             lam > 0.0 || error("poisson_mean must be > 0")
-            lterms = Float64[]
-            for s in lo:n_routes
+            log_lam = log(lam)
+            lterms = Vector{Float64}(undef, n_routes - lo_p + 1)
+            idx = 1
+            for s in lo_p:n_routes
                 k = s - offset
-                lp_s = k * log(lam) - lam - loggamma(k + 1.0)
-                if !uniform_over_configs
-                    # BEAST puts poisson prior directly on sum(δ) -> total mass over configs sums C(R, s) * exp(lp_s)
-                    push!(lterms, lp_s + log(Float64(binomial(big(n_routes), s))))
-                else
-                    push!(lterms, lp_s)
-                end
+                lp_s = k * log_lam - lam - loggamma(k + 1.0)
+                lterms[idx] = uniform_over_configs ? lp_s : (lp_s + _log_binom(s))
+                idx += 1
             end
             ln = logsumexp(lterms)
-            return new(n_routes, nothing, lam, offset, min_active, uniform_over_configs, ln)
+            @inbounds for s in lo_p:n_routes
+                k = s - offset
+                lp_s = k * log_lam - lam - loggamma(k + 1.0)
+                if uniform_over_configs
+                    lp_s -= _log_binom(s)
+                end
+                log_pmf[s + 1] = lp_s - ln
+            end
+            return new(n_routes, nothing, lam, offset, min_active, uniform_over_configs, ln, log_pmf)
         end
     end
 end
@@ -354,19 +516,7 @@ function Distributions._logpdf(d::BSSVSIndicatorPrior, x::AbstractVector{<:Real}
             return -Inf
         end
     end
-    lo = max(d.min_active, d.prob === nothing ? d.offset : 0)
-    (s >= lo && s <= d.n_routes) || return -Inf
-    if d.prob !== nothing
-        p = d.prob::Float64
-        return s * log(p) + (d.n_routes - s) * log(1.0 - p) - d.log_norm
-    else
-        k = s - d.offset
-        lp_s = k * log(d.poisson_mean) - d.poisson_mean - loggamma(k + 1.0)
-        if d.uniform_over_configs
-            lp_s -= log(Float64(binomial(big(d.n_routes), s)))
-        end
-        return lp_s - d.log_norm
-    end
+    return @inbounds d.log_pmf_by_s[s + 1]
 end
 
 Distributions.logpdf(d::BSSVSIndicatorPrior, x::AbstractVector{<:Real}) = Distributions._logpdf(d, x)
@@ -380,19 +530,12 @@ under `d` (used in Lemey et al. 2009 Bayes Factor computation).
 function bssvs_prior_inclusion_prob(d::BSSVSIndicatorPrior)::Float64
     R = d.n_routes
     lo = max(d.min_active, d.prob === nothing ? d.offset : 0)
+    lg_R1 = loggamma(R + 1.0)
     num = 0.0
     den = 0.0
-    for s in lo:R
-        log_c = log(Float64(binomial(big(R), s)))
-        lp = if d.prob !== nothing
-            p = d.prob::Float64
-            log_c + s * log(p) + (R - s) * log(1.0 - p) - d.log_norm
-        else
-            k = s - d.offset
-            lp_s = k * log(d.poisson_mean) - d.poisson_mean - loggamma(k + 1.0)
-            (d.uniform_over_configs ? lp_s : (lp_s + log_c)) - d.log_norm
-        end
-        w = exp(lp)
+    @inbounds for s in lo:R
+        log_c = lg_R1 - loggamma(s + 1.0) - loggamma(R - s + 1.0)
+        w = exp(d.log_pmf_by_s[s + 1] + log_c)
         num += (s / R) * w
         den += w
     end
@@ -645,6 +788,131 @@ and `rewards_subs[i]` (in expected substitutions) using the Van Loan adjoint
 formulation of Minin & Suchard (2008). Works identically for symmetric reversible,
 asymmetric non-reversible, and BSSVS indicator-masked models.
 """
+# Spectral Daleckii-Krein kernel Φ(λ_a, λ_b, s) = ∫_0^s exp(λ_a τ + λ_b (s - τ)) dτ
+@inline function _dk_phi_real(la::Float64, lb::Float64, s::Float64, ea::Float64, eb::Float64)::Float64
+    z = (la - lb) * s
+    if abs(z) < 1e-4
+        return s * eb * (1.0 + z * (0.5 + z * (1.0 / 6.0 + z * (1.0 / 24.0))))
+    end
+    return (ea - eb) / (la - lb)
+end
+
+@inline function _dk_phi_cx(la::ComplexF64, lb::ComplexF64, s::Float64, ea::ComplexF64, eb::ComplexF64)::ComplexF64
+    z = (la - lb) * s
+    if abs(z) < 1e-4
+        return s * eb * (1.0 + z * (0.5 + z * (1.0 / 6.0 + z * (1.0 / 24.0))))
+    end
+    return (ea - eb) / (la - lb)
+end
+
+# Extract spectral decomposition (V, Vinv, lam) if available for fast rank-1 Daleckii-Krein Markov jumps
+function _get_spectral_for_jumps(sub_model::AbstractSubstitutionModel)
+    if sub_model isa DiscreteTraitModel
+        if sub_model.cache !== nothing
+            ec = sub_model.cache
+            return (:real, ec.U, ec.Uinv, ec.lambda)
+        elseif sub_model.asym_cache !== nothing
+            ac = sub_model.asym_cache
+            return ac.is_real ? (:real, ac.V_re, ac.Vinv_re, ac.lam_re) : (:complex, ac.V_cx, ac.Vinv_cx, ac.lam_cx)
+        else
+            return (:none, nothing, nothing, nothing)
+        end
+    end
+    try
+        ec = eigen_cache(sub_model)
+        return (:real, ec.U, ec.Uinv, ec.lambda)
+    catch
+        return (:none, nothing, nothing, nothing)
+    end
+end
+
+function _dk_accum_branch_real!(
+    M_subs::Matrix{Float64},
+    M_time::Matrix{Float64},
+    V::Matrix{Float64},
+    Vinv::Matrix{Float64},
+    lam::Vector{Float64},
+    l_tilde::Vector{Float64},
+    q_tilde::Vector{Float64},
+    exp_buf::Vector{Float64},
+    L_col::AbstractVector{Float64},
+    q_vec::Vector{Float64},
+    inv_Z::Float64,
+    sv::Float64,
+    time_scale::Float64
+)
+    K = length(lam)
+    @inbounds begin
+        for a in 1:K
+            exp_buf[a] = exp(lam[a] * sv)
+            sa = 0.0
+            for j in 1:K
+                sa += Vinv[a, j] * L_col[j]
+            end
+            l_tilde[a] = sa * inv_Z
+            sq = 0.0
+            for i in 1:K
+                sq += q_vec[i] * V[i, a]
+            end
+            q_tilde[a] = sq
+        end
+        for b in 1:K
+            lb = lam[b]; eb = exp_buf[b]; qb = q_tilde[b]
+            qb == 0.0 && continue
+            for a in 1:K
+                lt = l_tilde[a]
+                lt == 0.0 && continue
+                w = lt * qb * _dk_phi_real(lam[a], lb, sv, exp_buf[a], eb)
+                M_subs[a, b] += w
+                M_time[a, b] += w * time_scale
+            end
+        end
+    end
+    return nothing
+end
+
+function _dk_accum_branch_cx!(
+    M_subs::Matrix{ComplexF64},
+    M_time::Matrix{ComplexF64},
+    V::Matrix{ComplexF64},
+    Vinv::Matrix{ComplexF64},
+    lam::Vector{ComplexF64},
+    l_tilde::Vector{ComplexF64},
+    q_tilde::Vector{ComplexF64},
+    exp_buf::Vector{ComplexF64},
+    L_col::AbstractVector{Float64},
+    q_vec::Vector{Float64},
+    inv_Z::Float64,
+    sv::Float64,
+    time_scale::Float64
+)
+    K = length(lam)
+    @inbounds begin
+        for a in 1:K
+            exp_buf[a] = exp(lam[a] * sv)
+            sa = zero(ComplexF64)
+            for j in 1:K
+                sa += Vinv[a, j] * L_col[j]
+            end
+            l_tilde[a] = sa * inv_Z
+            sq = zero(ComplexF64)
+            for i in 1:K
+                sq += q_vec[i] * V[i, a]
+            end
+            q_tilde[a] = sq
+        end
+        for b in 1:K
+            lb = lam[b]; eb = exp_buf[b]; qb = q_tilde[b]
+            for a in 1:K
+                w = l_tilde[a] * qb * _dk_phi_cx(lam[a], lb, sv, exp_buf[a], eb)
+                M_subs[a, b] += w
+                M_time[a, b] += w * time_scale
+            end
+        end
+    end
+    return nothing
+end
+
 function expected_markov_jumps_and_rewards(
     tree::TimeTree,
     aln::SiteAlignment,
@@ -662,10 +930,10 @@ function expected_markov_jumps_and_rewards(
     r = root_node(tree)
 
     subs = branch_substitutions(clock, tree)
-    P_list = [Matrix{Float64}(undef, K, K) for _ in 1:ntot]
+    P_all = Array{Float64, 3}(undef, K, K, ntot)
     for u in 1:ntot
         u == r && continue
-        transition_matrix!(P_list[u], sub_model, subs[u])
+        transition_matrix!(view(P_all, :, :, u), sub_model, subs[u])
     end
 
     # Downward partials L and child messages M
@@ -681,7 +949,7 @@ function expected_markov_jumps_and_rewards(
         u <= nt && continue
         @inbounds for s in 1:K; L[s, u] = 1.0; end
         for v in tree.children[u]
-            mul!(view(M, :, v), P_list[v], view(L, :, v))
+            mul!(view(M, :, v), view(P_all, :, :, v), view(L, :, v))
             @inbounds for s in 1:K
                 L[s, u] *= M[s, v]
             end
@@ -702,82 +970,192 @@ function expected_markov_jumps_and_rewards(
     jumps_tot = zeros(Float64, K, K)
     rewards_subs = zeros(Float64, K)
     rewards_time = zeros(Float64, K)
-    B = zeros(Float64, 2K, 2K)
-    A_T = zeros(Float64, K, K)
 
-    for u in preorder_nodes(tree)
-        ch = tree.children[u]
-        isempty(ch) && continue
-        for v in ch
-            # Parent environment excluding branch v: q_tmp[a] = U[a, u] * prod_{w != v} M[a, w]
-            @inbounds for a in 1:K
-                qv = U[a, u]
-                for w in ch
-                    w == v && continue
-                    qv *= M[a, w]
-                end
-                q_tmp[a] = qv
-            end
-            Pv = P_list[v]
-            # Propagate upward partial to child v
-            mul!(view(U, :, v), transpose(Pv), q_tmp)
-            mmax = maximum(view(U, :, v))
-            if mmax > 0.0 && mmax < 1e-20
-                U[:, v] ./= mmax
-            end
-
-            sv = subs[v]
-            bl_v = tree.branch_length[v]
-            if sv <= 0.0 && bl_v <= 0.0
-                continue
-            end
-
-            # Normalizing constant Z_v = sum_{a, b} q_tmp[a] * Pv[a, b] * L[b, v]
-            Z_v = 0.0
-            @inbounds for b in 1:K
-                lb = L[b, v]
-                lb == 0.0 && continue
-                for a in 1:K
-                    Z_v += q_tmp[a] * Pv[a, b] * lb
-                end
-            end
-            Z_v > 0.0 || continue
-            inv_Z = 1.0 / Z_v
-
-            if sv == 0.0
-                # Zero substitution length but positive calendar time: stays in endpoint state
+    spec_kind, V_sp, Vinv_sp, lam_sp = _get_spectral_for_jumps(sub_model)
+    if spec_kind === :real
+        V = V_sp::Matrix{Float64}; Vinv = Vinv_sp::Matrix{Float64}; lam = lam_sp::Vector{Float64}
+        M_subs = zeros(Float64, K, K)
+        M_time = zeros(Float64, K, K)
+        l_tilde = Vector{Float64}(undef, K)
+        q_tilde = Vector{Float64}(undef, K)
+        exp_buf = Vector{Float64}(undef, K)
+        for u in preorder_nodes(tree)
+            ch = tree.children[u]
+            isempty(ch) && continue
+            for v in ch
                 @inbounds for a in 1:K
-                    rewards_time[a] += q_tmp[a] * L[a, v] * inv_Z * bl_v
+                    qv = U[a, u]
+                    for w in ch
+                        w == v && continue
+                        qv *= M[a, w]
+                    end
+                    q_tmp[a] = qv
                 end
-                continue
+                Pv = view(P_all, :, :, v)
+                mul!(view(U, :, v), transpose(Pv), q_tmp)
+                mmax = maximum(view(U, :, v))
+                if mmax > 0.0 && mmax < 1e-20
+                    U[:, v] ./= mmax
+                end
+                sv = subs[v]
+                bl_v = tree.branch_length[v]
+                (sv <= 0.0 && bl_v <= 0.0) && continue
+                Z_v = 0.0
+                @inbounds for b in 1:K
+                    lb = L[b, v]
+                    lb == 0.0 && continue
+                    for a in 1:K
+                        Z_v += q_tmp[a] * Pv[a, b] * lb
+                    end
+                end
+                Z_v > 0.0 || continue
+                inv_Z = 1.0 / Z_v
+                if sv == 0.0
+                    @inbounds for a in 1:K
+                        rewards_time[a] += q_tmp[a] * L[a, v] * inv_Z * bl_v
+                    end
+                    continue
+                end
+                _dk_accum_branch_real!(
+                    M_subs, M_time, V, Vinv, lam, l_tilde, q_tilde, exp_buf,
+                    view(L, :, v), q_tmp, inv_Z, sv, bl_v / sv
+                )
             end
-
-            # A_v[a, b] = W_v[a, b] / Pv[a, b] = q_tmp[a] * L[b, v] / Z_v (independent of dividing by Pv!)
-            # Note: A_T[b, a] = A_v[a, b] = q_tmp[a] * L[b, v] * inv_Z!
-            @inbounds for a in 1:K, b in 1:K
-                A_T[b, a] = q_tmp[a] * L[b, v] * inv_Z
+        end
+        # ONE final eigen-transform for the entire tree: G = V * M * Vinv
+        G_subs = V * M_subs * Vinv
+        G_time = V * M_time * Vinv
+        @inbounds for i in 1:K
+            rewards_subs[i] += max(0.0, G_subs[i, i])
+            rewards_time[i] += max(0.0, G_time[i, i])
+            for j in 1:K
+                if i != j && Q[i, j] > 0.0
+                    jumps_tot[i, j] += max(0.0, Q[i, j] * G_subs[j, i])
+                end
             end
-
-            # Build 2K x 2K Van Loan block matrix: s_v * [Q  A_T; 0  Q]
-            fill!(B, 0.0)
-            @inbounds for j in 1:K, i in 1:K
-                sQ = sv * Q[i, j]
-                B[i, j] = sQ
-                B[K + i, K + j] = sQ
-                B[i, K + j] = sv * A_T[i, j]
+        end
+    elseif spec_kind === :complex
+        V = V_sp::Matrix{ComplexF64}; Vinv = Vinv_sp::Matrix{ComplexF64}; lam = lam_sp::Vector{ComplexF64}
+        M_subs = zeros(ComplexF64, K, K)
+        M_time = zeros(ComplexF64, K, K)
+        l_tilde = Vector{ComplexF64}(undef, K)
+        q_tilde = Vector{ComplexF64}(undef, K)
+        exp_buf = Vector{ComplexF64}(undef, K)
+        for u in preorder_nodes(tree)
+            ch = tree.children[u]
+            isempty(ch) && continue
+            for v in ch
+                @inbounds for a in 1:K
+                    qv = U[a, u]
+                    for w in ch
+                        w == v && continue
+                        qv *= M[a, w]
+                    end
+                    q_tmp[a] = qv
+                end
+                Pv = view(P_all, :, :, v)
+                mul!(view(U, :, v), transpose(Pv), q_tmp)
+                mmax = maximum(view(U, :, v))
+                if mmax > 0.0 && mmax < 1e-20
+                    U[:, v] ./= mmax
+                end
+                sv = subs[v]
+                bl_v = tree.branch_length[v]
+                (sv <= 0.0 && bl_v <= 0.0) && continue
+                Z_v = 0.0
+                @inbounds for b in 1:K
+                    lb = L[b, v]
+                    lb == 0.0 && continue
+                    for a in 1:K
+                        Z_v += q_tmp[a] * Pv[a, b] * lb
+                    end
+                end
+                Z_v > 0.0 || continue
+                inv_Z = 1.0 / Z_v
+                if sv == 0.0
+                    @inbounds for a in 1:K
+                        rewards_time[a] += q_tmp[a] * L[a, v] * inv_Z * bl_v
+                    end
+                    continue
+                end
+                _dk_accum_branch_cx!(
+                    M_subs, M_time, V, Vinv, lam, l_tilde, q_tilde, exp_buf,
+                    view(L, :, v), q_tmp, inv_Z, sv, bl_v / sv
+                )
             end
-            E = exp(B)
-            # Upper-right block G_v = E[1:K, (K+1):2K]:
-            #   E[N_{i->j}(v) | data] = Q[i, j] * G_v[j, i]  (i != j)
-            #   E[R_i(v) | data]      = G_v[i, i]  (in substitutions; * (bl_v / sv) in time units)
-            time_scale = bl_v / sv
-            @inbounds for i in 1:K
-                gii = max(0.0, E[i, K + i])
-                rewards_subs[i] += gii
-                rewards_time[i] += gii * time_scale
-                for j in 1:K
-                    if i != j && Q[i, j] > 0.0
-                        jumps_tot[i, j] += max(0.0, Q[i, j] * E[j, K + i])
+        end
+        G_subs = V * M_subs * Vinv
+        G_time = V * M_time * Vinv
+        @inbounds for i in 1:K
+            rewards_subs[i] += max(0.0, real(G_subs[i, i]))
+            rewards_time[i] += max(0.0, real(G_time[i, i]))
+            for j in 1:K
+                if i != j && Q[i, j] > 0.0
+                    jumps_tot[i, j] += max(0.0, Q[i, j] * real(G_subs[j, i]))
+                end
+            end
+        end
+    else
+        # Exact Van Loan 2K × 2K fallback for defective / non-diagonalizable Q
+        B = zeros(Float64, 2K, 2K)
+        A_T = zeros(Float64, K, K)
+        for u in preorder_nodes(tree)
+            ch = tree.children[u]
+            isempty(ch) && continue
+            for v in ch
+                @inbounds for a in 1:K
+                    qv = U[a, u]
+                    for w in ch
+                        w == v && continue
+                        qv *= M[a, w]
+                    end
+                    q_tmp[a] = qv
+                end
+                Pv = view(P_all, :, :, v)
+                mul!(view(U, :, v), transpose(Pv), q_tmp)
+                mmax = maximum(view(U, :, v))
+                if mmax > 0.0 && mmax < 1e-20
+                    U[:, v] ./= mmax
+                end
+                sv = subs[v]
+                bl_v = tree.branch_length[v]
+                (sv <= 0.0 && bl_v <= 0.0) && continue
+                Z_v = 0.0
+                @inbounds for b in 1:K
+                    lb = L[b, v]
+                    lb == 0.0 && continue
+                    for a in 1:K
+                        Z_v += q_tmp[a] * Pv[a, b] * lb
+                    end
+                end
+                Z_v > 0.0 || continue
+                inv_Z = 1.0 / Z_v
+                if sv == 0.0
+                    @inbounds for a in 1:K
+                        rewards_time[a] += q_tmp[a] * L[a, v] * inv_Z * bl_v
+                    end
+                    continue
+                end
+                @inbounds for a in 1:K, b in 1:K
+                    A_T[b, a] = q_tmp[a] * L[b, v] * inv_Z
+                end
+                fill!(B, 0.0)
+                @inbounds for j in 1:K, i in 1:K
+                    sQ = sv * Q[i, j]
+                    B[i, j] = sQ
+                    B[K + i, K + j] = sQ
+                    B[i, K + j] = sv * A_T[i, j]
+                end
+                E = exp(B)
+                time_scale = bl_v / sv
+                @inbounds for i in 1:K
+                    gii = max(0.0, E[i, K + i])
+                    rewards_subs[i] += gii
+                    rewards_time[i] += gii * time_scale
+                    for j in 1:K
+                        if i != j && Q[i, j] > 0.0
+                            jumps_tot[i, j] += max(0.0, Q[i, j] * E[j, K + i])
+                        end
                     end
                 end
             end
@@ -908,18 +1286,17 @@ function GLMDiscreteTraitModel(
         length(indicators) == P || error("indicators length ($(length(indicators))) != number of predictors ($P)")
     end
 
-    beta_eff = Vector{Float64}(undef, P)
-    @inbounds for p in 1:P
-        beta_eff[p] = (indicators === nothing || indicators[p] > 0.5) ? Float64(coeffs[p]) : 0.0
-    end
     ic = Float64(intercept)
-    rates = Vector{Float64}(undef, n_edges)
-    @inbounds for e in 1:n_edges
-        eta = ic
-        for p in 1:P
-            eta += Float64(X[e, p]) * beta_eff[p]
+    rates = fill(ic, n_edges)
+    @inbounds for p in 1:P
+        bp = (indicators === nothing || indicators[p] > 0.5) ? Float64(coeffs[p]) : 0.0
+        bp == 0.0 && continue
+        for e in 1:n_edges
+            rates[e] += Float64(X[e, p]) * bp
         end
-        rates[e] = exp(clamp(eta, -50.0, 50.0))
+    end
+    @inbounds for e in 1:n_edges
+        rates[e] = exp(clamp(rates[e], -50.0, 50.0))
     end
     return DiscreteTraitModel(
         rates, freqs;
@@ -1000,10 +1377,10 @@ function markov_jump_skyline(
     r = root_node(tree)
 
     subs = branch_substitutions(clock, tree)
-    P_list = [Matrix{Float64}(undef, K, K) for _ in 1:ntot]
+    P_all = Array{Float64, 3}(undef, K, K, ntot)
     for u in 1:ntot
         u == r && continue
-        transition_matrix!(P_list[u], sub_model, subs[u])
+        transition_matrix!(view(P_all, :, :, u), sub_model, subs[u])
     end
 
     # Downward partials L and child messages M
@@ -1019,7 +1396,7 @@ function markov_jump_skyline(
         u <= nt && continue
         @inbounds for s in 1:K; L[s, u] = 1.0; end
         for v in tree.children[u]
-            mul!(view(M, :, v), P_list[v], view(L, :, v))
+            mul!(view(M, :, v), view(P_all, :, :, v), view(L, :, v))
             @inbounds for s in 1:K
                 L[s, u] *= M[s, v]
             end
@@ -1037,115 +1414,319 @@ function markov_jump_skyline(
         U[s, r] = pi_r[s]
     end
     q_tmp = zeros(Float64, K)
-    q_slice = zeros(Float64, K)
-    L_slice = zeros(Float64, K)
-    P_tmp = Matrix{Float64}(undef, K, K)
-    Bmat = zeros(Float64, 2K, 2K)
-    A_T = zeros(Float64, K, K)
-
     jumps_bins = zeros(Float64, K, K, B_nbins)
     rewards_bins = zeros(Float64, K, B_nbins)
     bl_bins = zeros(Float64, B_nbins)
 
-    for u in preorder_nodes(tree)
-        ch = tree.children[u]
-        isempty(ch) && continue
-        hu = tree.node_heights[u]
-        for v in ch
-            @inbounds for a in 1:K
-                qv = U[a, u]
-                for w in ch
-                    w == v && continue
-                    qv *= M[a, w]
-                end
-                q_tmp[a] = qv
-            end
-            Pv = P_list[v]
-            mul!(view(U, :, v), transpose(Pv), q_tmp)
-            mmax = maximum(view(U, :, v))
-            if mmax > 0.0 && mmax < 1e-20
-                U[:, v] ./= mmax
-            end
-
-            hv = tree.node_heights[v]
-            bl_v = hu - hv
-            sv = subs[v]
-            bl_v > 0.0 || continue
-
-            # Find overlapping bin range
-            b_lo = max(1, searchsortedlast(edges, hv))
-            b_lo > B_nbins && continue
-            if edges[b_lo + 1] <= hv
-                b_lo += 1
-            end
-            b_hi = min(B_nbins, searchsortedfirst(edges, hu) - 1)
-            b_lo <= b_hi || continue
-
-            Z_v = 0.0
-            @inbounds for b in 1:K
-                lb = L[b, v]
-                lb == 0.0 && continue
-                for a in 1:K
-                    Z_v += q_tmp[a] * Pv[a, b] * lb
-                end
-            end
-            Z_v > 0.0 || continue
-            inv_Z = 1.0 / Z_v
-            rate_v = sv / bl_v
-
-            for bi in b_lo:b_hi
-                a_h = max(hv, edges[bi])
-                c_h = min(hu, edges[bi + 1])
-                dt_slice = c_h - a_h
-                dt_slice > 0.0 || continue
-                bl_bins[bi] += dt_slice
-
-                if sv <= 0.0
-                    @inbounds for st in 1:K
-                        rewards_bins[st, bi] += q_tmp[st] * L[st, v] * inv_Z * dt_slice
+    spec_kind, V_sp, Vinv_sp, lam_sp = _get_spectral_for_jumps(sub_model)
+    if spec_kind === :real
+        V = V_sp::Matrix{Float64}; Vinv = Vinv_sp::Matrix{Float64}; lam = lam_sp::Vector{Float64}
+        M_subs_bins = zeros(Float64, K, K, B_nbins)
+        M_time_bins = zeros(Float64, K, K, B_nbins)
+        l_eig = Vector{Float64}(undef, K)
+        q_eig = Vector{Float64}(undef, K)
+        l_sl = Vector{Float64}(undef, K)
+        q_sl = Vector{Float64}(undef, K)
+        exp_buf = Vector{Float64}(undef, K)
+        for u in preorder_nodes(tree)
+            ch = tree.children[u]
+            isempty(ch) && continue
+            hu = tree.node_heights[u]
+            for v in ch
+                @inbounds for a in 1:K
+                    qv = U[a, u]
+                    for w in ch
+                        w == v && continue
+                        qv *= M[a, w]
                     end
-                    continue
+                    q_tmp[a] = qv
                 end
-
-                # Forward time along branch from parent hu down to child hv:
-                # slice is [t1, t2] = [hu - c_h, hu - a_h] inside [0, bl_v]
-                s1 = rate_v * (hu - c_h)
-                s_slice = rate_v * dt_slice
-                s_rem = rate_v * (a_h - hv)
-
-                if s1 > 0.0
-                    transition_matrix!(P_tmp, sub_model, s1)
-                    mul!(q_slice, transpose(P_tmp), q_tmp)
-                else
-                    copyto!(q_slice, q_tmp)
+                Pv = view(P_all, :, :, v)
+                mul!(view(U, :, v), transpose(Pv), q_tmp)
+                mmax = maximum(view(U, :, v))
+                if mmax > 0.0 && mmax < 1e-20
+                    U[:, v] ./= mmax
                 end
-                if s_rem > 0.0
-                    transition_matrix!(P_tmp, sub_model, s_rem)
-                    mul!(L_slice, P_tmp, view(L, :, v))
-                else
-                    @inbounds for st in 1:K
-                        L_slice[st] = L[st, v]
+                hv = tree.node_heights[v]
+                bl_v = hu - hv
+                sv = subs[v]
+                bl_v > 0.0 || continue
+                b_lo = max(1, searchsortedlast(edges, hv))
+                b_lo > B_nbins && continue
+                edges[b_lo + 1] <= hv && (b_lo += 1)
+                b_hi = min(B_nbins, searchsortedfirst(edges, hu) - 1)
+                b_lo <= b_hi || continue
+                Z_v = 0.0
+                @inbounds for b in 1:K
+                    lb = L[b, v]
+                    lb == 0.0 && continue
+                    for a in 1:K
+                        Z_v += q_tmp[a] * Pv[a, b] * lb
                     end
                 end
-
-                @inbounds for x in 1:K, y in 1:K
-                    A_T[y, x] = q_slice[x] * L_slice[y] * inv_Z
+                Z_v > 0.0 || continue
+                inv_Z = 1.0 / Z_v
+                rate_v = sv / bl_v
+                # Transform branch endpoints ONCE into eigenbasis:
+                # l_eig = Vinv * L[:, v] / Z_v, q_eig = V' * q_tmp
+                if sv > 0.0
+                    @inbounds for a in 1:K
+                        sa = 0.0; sq = 0.0
+                        for j in 1:K
+                            sa += Vinv[a, j] * L[j, v]
+                            sq += q_tmp[j] * V[j, a]
+                        end
+                        l_eig[a] = sa * inv_Z
+                        q_eig[a] = sq
+                    end
                 end
-                fill!(Bmat, 0.0)
-                @inbounds for j in 1:K, i in 1:K
-                    sQ = s_slice * Q[i, j]
-                    Bmat[i, j] = sQ
-                    Bmat[K + i, K + j] = sQ
-                    Bmat[i, K + j] = s_slice * A_T[i, j]
+                for bi in b_lo:b_hi
+                    a_h = max(hv, edges[bi])
+                    c_h = min(hu, edges[bi + 1])
+                    dt_slice = c_h - a_h
+                    dt_slice > 0.0 || continue
+                    bl_bins[bi] += dt_slice
+                    if sv <= 0.0
+                        @inbounds for st in 1:K
+                            rewards_bins[st, bi] += q_tmp[st] * L[st, v] * inv_Z * dt_slice
+                        end
+                        continue
+                    end
+                    s1 = rate_v * (hu - c_h)
+                    s_slice = rate_v * dt_slice
+                    s_rem = rate_v * (a_h - hv)
+                    t_scale = dt_slice / s_slice
+                    # Exact eigenbasis propagation along sub-intervals (ZERO transition_matrix! calls!)
+                    @inbounds for a in 1:K
+                        la = lam[a]
+                        exp_buf[a] = exp(la * s_slice)
+                        q_sl[a] = s1 > 0.0 ? (q_eig[a] * exp(la * s1)) : q_eig[a]
+                        l_sl[a] = s_rem > 0.0 ? (l_eig[a] * exp(la * s_rem)) : l_eig[a]
+                    end
+                    @inbounds for b in 1:K
+                        lb = lam[b]; eb = exp_buf[b]; qb = q_sl[b]
+                        qb == 0.0 && continue
+                        for a in 1:K
+                            lt = l_sl[a]
+                            lt == 0.0 && continue
+                            w = lt * qb * _dk_phi_real(lam[a], lb, s_slice, exp_buf[a], eb)
+                            M_subs_bins[a, b, bi] += w
+                            M_time_bins[a, b, bi] += w * t_scale
+                        end
+                    end
                 end
-                E = exp(Bmat)
-                t_scale = dt_slice / s_slice
-                @inbounds for i in 1:K
-                    gii = max(0.0, E[i, K + i])
-                    rewards_bins[i, bi] += gii * t_scale
-                    for j in 1:K
-                        if i != j && Q[i, j] > 0.0
-                            jumps_bins[i, j, bi] += max(0.0, Q[i, j] * E[j, K + i])
+            end
+        end
+        for bi in 1:B_nbins
+            Gs = V * view(M_subs_bins, :, :, bi) * Vinv
+            Gt = V * view(M_time_bins, :, :, bi) * Vinv
+            @inbounds for i in 1:K
+                rewards_bins[i, bi] += max(0.0, Gt[i, i])
+                for j in 1:K
+                    if i != j && Q[i, j] > 0.0
+                        jumps_bins[i, j, bi] += max(0.0, Q[i, j] * Gs[j, i])
+                    end
+                end
+            end
+        end
+    elseif spec_kind === :complex
+        V = V_sp::Matrix{ComplexF64}; Vinv = Vinv_sp::Matrix{ComplexF64}; lam = lam_sp::Vector{ComplexF64}
+        M_subs_bins = zeros(ComplexF64, K, K, B_nbins)
+        M_time_bins = zeros(ComplexF64, K, K, B_nbins)
+        l_eig = Vector{ComplexF64}(undef, K)
+        q_eig = Vector{ComplexF64}(undef, K)
+        l_sl = Vector{ComplexF64}(undef, K)
+        q_sl = Vector{ComplexF64}(undef, K)
+        exp_buf = Vector{ComplexF64}(undef, K)
+        for u in preorder_nodes(tree)
+            ch = tree.children[u]
+            isempty(ch) && continue
+            hu = tree.node_heights[u]
+            for v in ch
+                @inbounds for a in 1:K
+                    qv = U[a, u]
+                    for w in ch
+                        w == v && continue
+                        qv *= M[a, w]
+                    end
+                    q_tmp[a] = qv
+                end
+                Pv = view(P_all, :, :, v)
+                mul!(view(U, :, v), transpose(Pv), q_tmp)
+                mmax = maximum(view(U, :, v))
+                if mmax > 0.0 && mmax < 1e-20
+                    U[:, v] ./= mmax
+                end
+                hv = tree.node_heights[v]
+                bl_v = hu - hv
+                sv = subs[v]
+                bl_v > 0.0 || continue
+                b_lo = max(1, searchsortedlast(edges, hv))
+                b_lo > B_nbins && continue
+                edges[b_lo + 1] <= hv && (b_lo += 1)
+                b_hi = min(B_nbins, searchsortedfirst(edges, hu) - 1)
+                b_lo <= b_hi || continue
+                Z_v = 0.0
+                @inbounds for b in 1:K
+                    lb = L[b, v]
+                    lb == 0.0 && continue
+                    for a in 1:K
+                        Z_v += q_tmp[a] * Pv[a, b] * lb
+                    end
+                end
+                Z_v > 0.0 || continue
+                inv_Z = 1.0 / Z_v
+                rate_v = sv / bl_v
+                if sv > 0.0
+                    @inbounds for a in 1:K
+                        sa = zero(ComplexF64); sq = zero(ComplexF64)
+                        for j in 1:K
+                            sa += Vinv[a, j] * L[j, v]
+                            sq += q_tmp[j] * V[j, a]
+                        end
+                        l_eig[a] = sa * inv_Z
+                        q_eig[a] = sq
+                    end
+                end
+                for bi in b_lo:b_hi
+                    a_h = max(hv, edges[bi])
+                    c_h = min(hu, edges[bi + 1])
+                    dt_slice = c_h - a_h
+                    dt_slice > 0.0 || continue
+                    bl_bins[bi] += dt_slice
+                    if sv <= 0.0
+                        @inbounds for st in 1:K
+                            rewards_bins[st, bi] += q_tmp[st] * L[st, v] * inv_Z * dt_slice
+                        end
+                        continue
+                    end
+                    s1 = rate_v * (hu - c_h)
+                    s_slice = rate_v * dt_slice
+                    s_rem = rate_v * (a_h - hv)
+                    t_scale = dt_slice / s_slice
+                    @inbounds for a in 1:K
+                        la = lam[a]
+                        exp_buf[a] = exp(la * s_slice)
+                        q_sl[a] = s1 > 0.0 ? (q_eig[a] * exp(la * s1)) : q_eig[a]
+                        l_sl[a] = s_rem > 0.0 ? (l_eig[a] * exp(la * s_rem)) : l_eig[a]
+                    end
+                    @inbounds for b in 1:K
+                        lb = lam[b]; eb = exp_buf[b]; qb = q_sl[b]
+                        for a in 1:K
+                            w = l_sl[a] * qb * _dk_phi_cx(lam[a], lb, s_slice, exp_buf[a], eb)
+                            M_subs_bins[a, b, bi] += w
+                            M_time_bins[a, b, bi] += w * t_scale
+                        end
+                    end
+                end
+            end
+        end
+        for bi in 1:B_nbins
+            Gs = V * view(M_subs_bins, :, :, bi) * Vinv
+            Gt = V * view(M_time_bins, :, :, bi) * Vinv
+            @inbounds for i in 1:K
+                rewards_bins[i, bi] += max(0.0, real(Gt[i, i]))
+                for j in 1:K
+                    if i != j && Q[i, j] > 0.0
+                        jumps_bins[i, j, bi] += max(0.0, Q[i, j] * real(Gs[j, i]))
+                    end
+                end
+            end
+        end
+    else
+        # Exact Van Loan fallback for defective / non-diagonalizable Q
+        q_slice = zeros(Float64, K)
+        L_slice = zeros(Float64, K)
+        P_tmp = Matrix{Float64}(undef, K, K)
+        Bmat = zeros(Float64, 2K, 2K)
+        A_T = zeros(Float64, K, K)
+        for u in preorder_nodes(tree)
+            ch = tree.children[u]
+            isempty(ch) && continue
+            hu = tree.node_heights[u]
+            for v in ch
+                @inbounds for a in 1:K
+                    qv = U[a, u]
+                    for w in ch
+                        w == v && continue
+                        qv *= M[a, w]
+                    end
+                    q_tmp[a] = qv
+                end
+                Pv = view(P_all, :, :, v)
+                mul!(view(U, :, v), transpose(Pv), q_tmp)
+                mmax = maximum(view(U, :, v))
+                if mmax > 0.0 && mmax < 1e-20
+                    U[:, v] ./= mmax
+                end
+                hv = tree.node_heights[v]
+                bl_v = hu - hv
+                sv = subs[v]
+                bl_v > 0.0 || continue
+                b_lo = max(1, searchsortedlast(edges, hv))
+                b_lo > B_nbins && continue
+                edges[b_lo + 1] <= hv && (b_lo += 1)
+                b_hi = min(B_nbins, searchsortedfirst(edges, hu) - 1)
+                b_lo <= b_hi || continue
+                Z_v = 0.0
+                @inbounds for b in 1:K
+                    lb = L[b, v]
+                    lb == 0.0 && continue
+                    for a in 1:K
+                        Z_v += q_tmp[a] * Pv[a, b] * lb
+                    end
+                end
+                Z_v > 0.0 || continue
+                inv_Z = 1.0 / Z_v
+                rate_v = sv / bl_v
+                for bi in b_lo:b_hi
+                    a_h = max(hv, edges[bi])
+                    c_h = min(hu, edges[bi + 1])
+                    dt_slice = c_h - a_h
+                    dt_slice > 0.0 || continue
+                    bl_bins[bi] += dt_slice
+                    if sv <= 0.0
+                        @inbounds for st in 1:K
+                            rewards_bins[st, bi] += q_tmp[st] * L[st, v] * inv_Z * dt_slice
+                        end
+                        continue
+                    end
+                    s1 = rate_v * (hu - c_h)
+                    s_slice = rate_v * dt_slice
+                    s_rem = rate_v * (a_h - hv)
+                    if s1 > 0.0
+                        transition_matrix!(P_tmp, sub_model, s1)
+                        mul!(q_slice, transpose(P_tmp), q_tmp)
+                    else
+                        copyto!(q_slice, q_tmp)
+                    end
+                    if s_rem > 0.0
+                        transition_matrix!(P_tmp, sub_model, s_rem)
+                        mul!(L_slice, P_tmp, view(L, :, v))
+                    else
+                        @inbounds for st in 1:K
+                            L_slice[st] = L[st, v]
+                        end
+                    end
+                    @inbounds for x in 1:K, y in 1:K
+                        A_T[y, x] = q_slice[x] * L_slice[y] * inv_Z
+                    end
+                    fill!(Bmat, 0.0)
+                    @inbounds for j in 1:K, i in 1:K
+                        sQ = s_slice * Q[i, j]
+                        Bmat[i, j] = sQ
+                        Bmat[K + i, K + j] = sQ
+                        Bmat[i, K + j] = s_slice * A_T[i, j]
+                    end
+                    E = exp(Bmat)
+                    t_scale = dt_slice / s_slice
+                    @inbounds for i in 1:K
+                        gii = max(0.0, E[i, K + i])
+                        rewards_bins[i, bi] += gii * t_scale
+                        for j in 1:K
+                            if i != j && Q[i, j] > 0.0
+                                jumps_bins[i, j, bi] += max(0.0, Q[i, j] * E[j, K + i])
+                            end
                         end
                     end
                 end

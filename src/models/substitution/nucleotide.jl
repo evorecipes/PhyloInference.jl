@@ -8,6 +8,8 @@
 # JC69 (Jukes & Cantor, 1969)
 # ------------------------------------------------------------------------------
 
+const _EQ_DNA4 = Float64[0.25, 0.25, 0.25, 0.25]
+
 """
     JC69(alphabet = DNAAlphabet())
 
@@ -20,7 +22,7 @@ end
 JC69() = JC69(DNAAlphabet())
 
 alphabet(m::JC69) = m.alphabet
-frequencies(::JC69) = [0.25, 0.25, 0.25, 0.25]
+frequencies(::JC69) = copy(_EQ_DNA4)
 
 function rate_matrix(::JC69)
     Q = fill(1.0 / 3.0, 4, 4)
@@ -76,7 +78,7 @@ end
 K80(kappa::Real; alphabet::Union{DNAAlphabet, RNAAlphabet} = DNAAlphabet()) = K80(kappa, alphabet)
 
 alphabet(m::K80) = m.alphabet
-frequencies(::K80) = [0.25, 0.25, 0.25, 0.25]
+frequencies(::K80) = copy(_EQ_DNA4)
 
 function rate_matrix(m::K80)
     k = m.kappa

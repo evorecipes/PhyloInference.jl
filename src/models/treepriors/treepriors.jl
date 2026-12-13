@@ -263,6 +263,16 @@ end
     return (lam + mu + psi + c1 * (num / den)) / (2 * lam)
 end
 
+@inline function _bd_log_q_and_deriv(t::Float64, c1::Float64, op_c2_sq::Float64, two_1mc2sq::Float64, om_c2_sq::Float64)
+    e1 = exp(-c1 * t)
+    e2 = e1 * e1
+    val = op_c2_sq + two_1mc2sq * e1 + om_c2_sq * e2
+    val > 0.0 || return (-Inf, 0.0)
+    lq = c1 * t + log(val)
+    dlq = c1 * (op_c2_sq - om_c2_sq * e2) / val
+    return (lq, dlq)
+end
+
 function tree_logpdf(p::BirthDeathPrior{T}, heights::AbstractVector{S}, tree::TimeTree) where {T<:Real, S<:Real}
     R = promote_type(T, typeof(float(zero(S))))
     nt = ntips(tree)
@@ -289,30 +299,41 @@ function tree_logpdf(p::BirthDeathPrior{T}, heights::AbstractVector{S}, tree::Ti
     end
 
     c1, c2 = _bd_c1_c2(lam, mu, psi, rho)
+    op_c2_sq = (one(R) + c2)^2
+    two_1mc2sq = R(2) * (one(R) - c2 * c2)
+    om_c2_sq = (one(R) - c2)^2
+    log_4lam = log(R(4) * lam)
+    has_rho = ForwardDiff.value(rho) > 0.0
+    log_rho = has_rho ? log(rho) : R(-Inf)
+    has_psi = ForwardDiff.value(psi) > 0.0
+    log_psi_div4 = has_psi ? (log(psi) - R(log(4.0))) : R(-Inf)
+
     lp = zero(R)
-    for u in (nt + 1):ntot
+    @inbounds for u in (nt + 1):ntot
         hu = R(heights[u])
-        lq = _bd_log_q(hu, c1, c2)
-        isfinite(ForwardDiff.value(lq)) || return R(-Inf)
-        lp += log(4 * lam) - lq
+        e1 = exp(-c1 * hu)
+        val = op_c2_sq + two_1mc2sq * e1 + om_c2_sq * e1 * e1
+        ForwardDiff.value(val) > 0.0 || return R(-Inf)
+        lp += log_4lam - (c1 * hu + log(val))
     end
-    for i in 1:nt
+    @inbounds for i in 1:nt
         hi = R(heights[i])
         if ForwardDiff.value(hi) <= 1e-10
-            ForwardDiff.value(rho) > 0.0 || return R(-Inf)
-            lp += log(rho)
+            has_rho || return R(-Inf)
+            lp += log_rho
         else
-            ForwardDiff.value(psi) > 0.0 || return R(-Inf)
-            lq = _bd_log_q(hi, c1, c2)
-            isfinite(ForwardDiff.value(lq)) || return R(-Inf)
-            lp += log(psi) + lq - log(4.0)
+            has_psi || return R(-Inf)
+            e1 = exp(-c1 * hi)
+            val = op_c2_sq + two_1mc2sq * e1 + om_c2_sq * e1 * e1
+            ForwardDiff.value(val) > 0.0 || return R(-Inf)
+            lp += log_psi_div4 + (c1 * hi + log(val))
         end
     end
     if p.condition_on_root
         p0_r = _bd_p0(h_root, lam, mu, psi, c1, c2)
         surv = one(R) - p0_r
         ForwardDiff.value(surv) > 0.0 || return R(-Inf)
-        lp -= 2 * log(surv)
+        lp -= R(2) * log(surv)
     end
     return lp
 end
@@ -320,8 +341,78 @@ end
 tree_logpdf(p::BirthDeathPrior, tree::TimeTree) =
     is_valid_timetree(tree) ? tree_logpdf(p, tree.node_heights, tree) : typeof(p.birth_rate)(-Inf)
 
-tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::BirthDeathPrior, tree::TimeTree) =
-    _ad_tree_height_gradient!(grad_h, p, tree)
+# Exact O(N) zero-allocation analytical height gradient for BirthDeathPrior
+function tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::BirthDeathPrior, tree::TimeTree)::Float64
+    is_valid_timetree(tree) || return -Inf
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    r = root_node(tree)
+    lam = Float64(ForwardDiff.value(p.birth_rate))
+    mu = Float64(ForwardDiff.value(p.death_rate))
+    psi = Float64(ForwardDiff.value(p.sampling_rate))
+    rho = Float64(ForwardDiff.value(p.rho))
+    heights = tree.node_heights
+
+    if mu == 0.0 && psi == 0.0 && rho == 1.0
+        tl = 0.0
+        @inbounds for u in 1:ntot
+            u == r && continue
+            tl += heights[tree.parent[u]] - heights[u]
+        end
+        @inbounds for u in (nt + 1):ntot
+            deg_c = length(tree.children[u])
+            coeff = u == r ? deg_c : (deg_c - 1)
+            grad_h[u] -= lam * coeff
+        end
+        return (nt - 1) * log(lam) - lam * tl
+    end
+
+    c1, c2 = _bd_c1_c2(lam, mu, psi, rho)
+    op_c2 = 1.0 + c2
+    om_c2 = 1.0 - c2
+    op_c2_sq = op_c2 * op_c2
+    om_c2_sq = om_c2 * om_c2
+    one_m_c2sq = 1.0 - c2 * c2
+    two_1mc2sq = 2.0 * one_m_c2sq
+    log_4lam = log(4.0 * lam)
+    log_rho = rho > 0.0 ? log(rho) : -Inf
+    log_psi_div4 = psi > 0.0 ? (log(psi) - log(4.0)) : -Inf
+
+    lp = 0.0
+    @inbounds for u in (nt + 1):ntot
+        hu = heights[u]
+        lq, dlq = _bd_log_q_and_deriv(hu, c1, op_c2_sq, two_1mc2sq, om_c2_sq)
+        isfinite(lq) || return -Inf
+        lp += log_4lam - lq
+        grad_h[u] -= dlq
+    end
+    @inbounds for i in 1:nt
+        hi = heights[i]
+        if hi <= 1e-10
+            rho > 0.0 || return -Inf
+            lp += log_rho
+        else
+            psi > 0.0 || return -Inf
+            e1 = exp(-c1 * hi)
+            val = op_c2_sq + two_1mc2sq * e1 + om_c2_sq * e1 * e1
+            val > 0.0 || return -Inf
+            lp += log_psi_div4 + (c1 * hi + log(val))
+        end
+    end
+    if p.condition_on_root
+        hr = heights[r]
+        e1 = exp(-c1 * hr)
+        num = om_c2 * e1 - op_c2
+        den = om_c2 * e1 + op_c2
+        p0_r = (lam + mu + psi + c1 * (num / den)) / (2.0 * lam)
+        surv = 1.0 - p0_r
+        surv > 0.0 || return -Inf
+        lp -= 2.0 * log(surv)
+        # dp0/dt = -c1^2 * (1 - c2^2) * e1 / (lam * den^2); d(-2 log(1-p0))/dt = (2/surv) * dp0/dt
+        grad_h[r] -= (2.0 * c1 * c1 * one_m_c2sq * e1) / (lam * surv * den * den)
+    end
+    return lp
+end
 
 # ------------------------------------------------------------------------------
 # Birth-Death Skyline Prior (Stadler et al. 2013, PNAS)
@@ -343,6 +434,13 @@ struct BirthDeathSkylinePrior{T<:Real} <: AbstractTreePrior
     sampling_rates::Vector{T}
     change_times::Vector{Float64} # sorted positive times (length m - 1)
     rho::T
+    # Precomputed interval quantities (exact for both Float64 and ForwardDiff.Dual)
+    A::Vector{T}
+    B::Vector{T}
+    cum_log_q::Vector{T}
+    log_birth::Vector{T}
+    log_samp::Vector{T}
+    log_rho::T
     function BirthDeathSkylinePrior(
         birth_rates::AbstractVector{<:Real},
         death_rates::AbstractVector{<:Real},
@@ -366,8 +464,65 @@ struct BirthDeathSkylinePrior{T<:Real} <: AbstractTreePrior
             typeof(float(zero(eltype(sampling_rates)))),
             typeof(float(rho))
         )
-        return new{T}(Vector{T}(birth_rates), Vector{T}(death_rates), Vector{T}(sampling_rates), ct, T(rho))
+        br = Vector{T}(birth_rates)
+        dr = Vector{T}(death_rates)
+        sr = Vector{T}(sampling_rates)
+        rh = T(rho)
+
+        A = Vector{T}(undef, m)
+        B = Vector{T}(undef, m)
+        cum_log_q = Vector{T}(undef, m)
+        log_birth = Vector{T}(undef, m)
+        log_samp = Vector{T}(undef, m)
+        log_rho = ForwardDiff.value(rh) > 0.0 ? log(rh) : T(-Inf)
+
+        p_curr = one(T) - rh
+        log4 = T(log(4.0))
+        @inbounds for i in 1:m
+            lam = br[i]
+            mu = dr[i]
+            psi = sr[i]
+            log_birth[i] = log(lam)
+            log_samp[i] = ForwardDiff.value(psi) > 0.0 ? log(psi) : T(-Inf)
+            Ai = sqrt((lam - mu - psi)^2 + T(4) * lam * psi)
+            Bi = ((one(T) - T(2) * p_curr) * lam + mu + psi) / Ai
+            A[i] = Ai
+            B[i] = Bi
+            if i == 1
+                cum_log_q[1] = zero(T)
+            end
+            if i < m
+                t_prev = i == 1 ? 0.0 : ct[i - 1]
+                dt = T(ct[i] - t_prev)
+                e = exp(-Ai * dt)
+                num = e * (one(T) - Bi) - (one(T) + Bi)
+                den = e * (one(T) - Bi) + (one(T) + Bi)
+                p_curr = (lam + mu + psi + Ai * (num / den)) / (T(2) * lam)
+                val = (one(T) + Bi)^2 + T(2) * (one(T) - Bi * Bi) * e + (one(T) - Bi)^2 * e * e
+                lqr = ForwardDiff.value(val) > 0.0 ? (log4 - (Ai * dt + log(val))) : T(-Inf)
+                cum_log_q[i + 1] = cum_log_q[i] + lqr
+            end
+        end
+        return new{T}(br, dr, sr, ct, rh, A, B, cum_log_q, log_birth, log_samp, log_rho)
     end
+end
+
+@inline function _bdsky_find_interval(ct::Vector{Float64}, h_val::Float64, m::Int)::Int
+    if m <= 8
+        @inbounds for i in 1:(m - 1)
+            h_val < ct[i] && return i
+        end
+        return m
+    else
+        return searchsortedlast(ct, h_val) + 1
+    end
+end
+
+@inline function _bdsky_log_q_ratio(Ai::R, Bi::R, dt::R) where {R<:Real}
+    e = exp(-Ai * dt)
+    val = (one(R) + Bi)^2 + R(2) * (one(R) - Bi * Bi) * e + (one(R) - Bi)^2 * e * e
+    ForwardDiff.value(val) > 0.0 || return R(-Inf)
+    return R(log(4.0)) - (Ai * dt + log(val))
 end
 
 function tree_logpdf(p::BirthDeathSkylinePrior{T}, heights::AbstractVector{S}, tree::TimeTree) where {T<:Real, S<:Real}
@@ -389,74 +544,44 @@ function tree_logpdf(p::BirthDeathSkylinePrior{T}, heights::AbstractVector{S}, t
         )
     end
 
-    t_bounds = vcat(0.0, p.change_times, Inf)
-    A = Vector{R}(undef, m)
-    B = Vector{R}(undef, m)
-
-    p_curr = one(R) - R(p.rho)
-    for i in 1:m
-        lam = R(p.birth_rates[i])
-        mu = R(p.death_rates[i])
-        psi = R(p.sampling_rates[i])
-        Ai = sqrt((lam - mu - psi)^2 + 4 * lam * psi)
-        Bi = ((one(R) - 2 * p_curr) * lam + mu + psi) / Ai
-        A[i] = Ai
-        B[i] = Bi
-        if i < m
-            dt = t_bounds[i + 1] - t_bounds[i]
-            e = exp(-Ai * dt)
-            num = e * (one(R) - Bi) - (one(R) + Bi)
-            den = e * (one(R) - Bi) + (one(R) + Bi)
-            p_curr = (lam + mu + psi + Ai * (num / den)) / (2 * lam)
-        end
-    end
-
-    @inline function log_q_ratio(i::Int, dt)
-        Ai, Bi = A[i], B[i]
-        e = exp(-Ai * dt)
-        val = (one(R) + Bi)^2 + 2 * (one(R) - Bi^2) * e + (one(R) - Bi)^2 * e * e
-        ForwardDiff.value(val) > 0.0 || return R(-Inf)
-        return log(4.0) - (Ai * dt + log(val))
-    end
-
-    cum_log_q = zeros(R, m)
-    for i in 2:m
-        cum_log_q[i] = cum_log_q[i - 1] + log_q_ratio(i - 1, R(t_bounds[i] - t_bounds[i - 1]))
-    end
-
-    function find_interval(h_val::Float64)
-        for i in 1:(m - 1)
-            h_val < p.change_times[i] && return i
-        end
-        return m
-    end
+    ct = p.change_times
+    A = p.A
+    B = p.B
+    cum_log_q = p.cum_log_q
+    log_birth = p.log_birth
+    log_samp = p.log_samp
 
     lp = zero(R)
-    for u in (nt + 1):ntot
+    @inbounds for u in (nt + 1):ntot
         hu = R(heights[u])
-        idx = find_interval(ForwardDiff.value(hu))
-        lq = cum_log_q[idx] + log_q_ratio(idx, hu - t_bounds[idx])
+        idx = _bdsky_find_interval(ct, ForwardDiff.value(hu), m)
+        t_lo = idx == 1 ? 0.0 : ct[idx - 1]
+        lq = R(cum_log_q[idx]) + _bdsky_log_q_ratio(R(A[idx]), R(B[idx]), hu - R(t_lo))
         isfinite(ForwardDiff.value(lq)) || return R(-Inf)
-        lp += log(R(p.birth_rates[idx])) + lq
+        lp += R(log_birth[idx]) + lq
     end
-    for u in 1:nt
+    has_rho = ForwardDiff.value(p.rho) > 0.0
+    has_samp1 = ForwardDiff.value(p.sampling_rates[1]) > 0.0
+    @inbounds for u in 1:nt
         hu = R(heights[u])
-        if ForwardDiff.value(hu) <= 1e-10
-            if ForwardDiff.value(p.rho) > 0.0
-                lp += log(R(p.rho))
-            elseif ForwardDiff.value(p.sampling_rates[1]) > 0.0
+        huv = ForwardDiff.value(hu)
+        if huv <= 1e-10
+            if has_rho
+                lp += R(p.log_rho)
+            elseif has_samp1
                 # Purely serial BDSKY (`rho == 0`): latest tip has h == 0 by
                 # convention (`max_date - date`), contributing `log(psi_1)` since `q_1(0) = 1`.
-                lp += log(R(p.sampling_rates[1]))
+                lp += R(log_samp[1])
             else
                 return R(-Inf)
             end
         else
-            idx = find_interval(ForwardDiff.value(hu))
+            idx = _bdsky_find_interval(ct, huv, m)
             ForwardDiff.value(p.sampling_rates[idx]) > 0.0 || return R(-Inf)
-            lq = cum_log_q[idx] + log_q_ratio(idx, hu - t_bounds[idx])
+            t_lo = idx == 1 ? 0.0 : ct[idx - 1]
+            lq = R(cum_log_q[idx]) + _bdsky_log_q_ratio(R(A[idx]), R(B[idx]), hu - R(t_lo))
             isfinite(ForwardDiff.value(lq)) || return R(-Inf)
-            lp += log(R(p.sampling_rates[idx])) - lq
+            lp += R(log_samp[idx]) - lq
         end
     end
     return lp
@@ -465,8 +590,83 @@ end
 tree_logpdf(p::BirthDeathSkylinePrior, tree::TimeTree) =
     is_valid_timetree(tree) ? tree_logpdf(p, tree.node_heights, tree) : typeof(p.rho)(-Inf)
 
-tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::BirthDeathSkylinePrior, tree::TimeTree) =
-    _ad_tree_height_gradient!(grad_h, p, tree)
+# Exact O(N) zero-allocation analytical height gradient for BirthDeathSkylinePrior
+function tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::BirthDeathSkylinePrior, tree::TimeTree)::Float64
+    is_valid_timetree(tree) || return -Inf
+    m = length(p.birth_rates)
+    if m == 1
+        return tree_logpdf_and_height_gradient!(
+            grad_h,
+            BirthDeathPrior(
+                Float64(ForwardDiff.value(p.birth_rates[1])),
+                Float64(ForwardDiff.value(p.death_rates[1]));
+                rho = Float64(ForwardDiff.value(p.rho)),
+                sampling_rate = Float64(ForwardDiff.value(p.sampling_rates[1])),
+                condition_on_root = false
+            ),
+            tree
+        )
+    end
+
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    heights = tree.node_heights
+    ct = p.change_times
+    A = p.A
+    B = p.B
+    cum_log_q = p.cum_log_q
+    log_birth = p.log_birth
+    log_samp = p.log_samp
+    log4 = log(4.0)
+
+    lp = 0.0
+    @inbounds for u in (nt + 1):ntot
+        hu = heights[u]
+        idx = _bdsky_find_interval(ct, hu, m)
+        t_lo = idx == 1 ? 0.0 : ct[idx - 1]
+        Ai = Float64(ForwardDiff.value(A[idx]))
+        Bi = Float64(ForwardDiff.value(B[idx]))
+        dt = hu - t_lo
+        e1 = exp(-Ai * dt)
+        e2 = e1 * e1
+        op = (1.0 + Bi)^2
+        om = (1.0 - Bi)^2
+        val = op + 2.0 * (1.0 - Bi * Bi) * e1 + om * e2
+        val > 0.0 || return -Inf
+        lq = Float64(ForwardDiff.value(cum_log_q[idx])) + log4 - (Ai * dt + log(val))
+        isfinite(lq) || return -Inf
+        lp += Float64(ForwardDiff.value(log_birth[idx])) + lq
+        grad_h[u] -= Ai * (op - om * e2) / val
+    end
+    has_rho = Float64(ForwardDiff.value(p.rho)) > 0.0
+    has_samp1 = Float64(ForwardDiff.value(p.sampling_rates[1])) > 0.0
+    @inbounds for u in 1:nt
+        hu = heights[u]
+        if hu <= 1e-10
+            if has_rho
+                lp += Float64(ForwardDiff.value(p.log_rho))
+            elseif has_samp1
+                lp += Float64(ForwardDiff.value(log_samp[1]))
+            else
+                return -Inf
+            end
+        else
+            idx = _bdsky_find_interval(ct, hu, m)
+            Float64(ForwardDiff.value(p.sampling_rates[idx])) > 0.0 || return -Inf
+            t_lo = idx == 1 ? 0.0 : ct[idx - 1]
+            Ai = Float64(ForwardDiff.value(A[idx]))
+            Bi = Float64(ForwardDiff.value(B[idx]))
+            dt = hu - t_lo
+            e1 = exp(-Ai * dt)
+            val = (1.0 + Bi)^2 + 2.0 * (1.0 - Bi * Bi) * e1 + (1.0 - Bi)^2 * e1 * e1
+            val > 0.0 || return -Inf
+            lq = Float64(ForwardDiff.value(cum_log_q[idx])) + log4 - (Ai * dt + log(val))
+            isfinite(lq) || return -Inf
+            lp += Float64(ForwardDiff.value(log_samp[idx])) - lq
+        end
+    end
+    return lp
+end
 
 # ------------------------------------------------------------------------------
 # Coalescent Tree Priors (Homochronous & Heterochronous Event Sweep)
@@ -546,21 +746,54 @@ end
 struct _CoalScratch
     tip_h::Vector{Float64}
     int_h::Vector{Float64}
+    int_idx::Vector{Int}
+    inv_ne::Vector{Float64}
+    A_ep::Vector{Float64}
+    m_ep::Vector{Int}
+    k_at_node::Vector{Int}
+    ep_below::Vector{Int}
+    ep_above::Vector{Int}
 end
 
-const _COAL_SCRATCH = _CoalScratch[_CoalScratch(Float64[], Float64[]) for _ in 1:64]
+const _COAL_SCRATCH = _CoalScratch[
+    _CoalScratch(Float64[], Float64[], Int[], Float64[], Float64[], Int[], Int[], Int[], Int[])
+    for _ in 1:64
+]
 
-@inline function _get_coal_scratch(nt::Int, ni::Int)::_CoalScratch
+@inline function _get_coal_scratch(nt::Int, ni::Int, ne::Int = 0)::_CoalScratch
     tid = Threads.threadid()
-    if tid > length(_COAL_SCRATCH)
-        while length(_COAL_SCRATCH) < tid
-            push!(_COAL_SCRATCH, _CoalScratch(Float64[], Float64[]))
-        end
+    sc = if tid <= length(_COAL_SCRATCH)
+        @inbounds _COAL_SCRATCH[tid]
+    else
+        _CoalScratch(Float64[], Float64[], Int[], Float64[], Float64[], Int[], Int[], Int[], Int[])
     end
-    sc = @inbounds _COAL_SCRATCH[tid]
     length(sc.tip_h) == nt || resize!(sc.tip_h, nt)
     length(sc.int_h) == ni || resize!(sc.int_h, ni)
+    length(sc.int_idx) == ni || resize!(sc.int_idx, ni)
+    if ne > 0
+        length(sc.inv_ne) < ne && resize!(sc.inv_ne, ne)
+        length(sc.A_ep) < ne && resize!(sc.A_ep, ne)
+        length(sc.m_ep) < ne && resize!(sc.m_ep, ne)
+    end
     return sc
+end
+
+# Zero-allocation sort of tip heights and internal node indices by height
+@inline function _prepare_sorted_events!(sc::_CoalScratch, h::Vector{Float64}, nt::Int, ni::Int)::Bool
+    tip_h = sc.tip_h
+    int_idx = sc.int_idx
+    homo = true
+    @inbounds for i in 1:nt
+        hi = h[i]
+        tip_h[i] = hi
+        hi != 0.0 && (homo = false)
+    end
+    @inbounds for i in 1:ni
+        int_idx[i] = nt + i
+    end
+    sort!(int_idx; alg = QuickSort, lt = (a, b) -> @inbounds(h[a] < h[b]))
+    homo || sort!(tip_h; alg = QuickSort)
+    return homo
 end
 
 # Zero-allocation O(N log N) Kingman coalescent intensity A(T) = sum binom(k_j, 2) dt_j
@@ -666,39 +899,95 @@ end
 tree_logpdf(p::ConstantCoalescentPrior, tree::TimeTree) =
     is_valid_timetree(tree) ? tree_logpdf(p, tree.node_heights, tree) : typeof(p.Ne)(-Inf)
 
-# Exact O(N log N) analytical height gradient for Kingman ConstantCoalescentPrior:
-# Moving internal node u at height h_u up by +δ lengthens the k-lineage interval
-# below h_u and shortens the (k-1)-lineage interval above h_u:
-# ∂ log p / ∂ h_u = - [k(k-1)/2 - (k-1)(k-2)/2] / Ne = -(k - 1) / Ne !
+# Exact O(N log N) zero-allocation analytical height gradient for Kingman ConstantCoalescentPrior:
+# ∂ log p / ∂ h_u = -(k_u - 1) / Ne
 function tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::ConstantCoalescentPrior, tree::TimeTree)::Float64
     is_valid_timetree(tree) || return -Inf
     Ne = Float64(ForwardDiff.value(p.Ne))
     inv_Ne = 1.0 / Ne
-    log_inv_Ne = -log(Ne)
     nt = ntips(tree)
-    order = _coalescent_event_order(tree.node_heights, nt)
+    ntot = ntotal_nodes(tree)
+    ni = ntot - nt
+    heights = tree.node_heights
+    sc = _get_coal_scratch(nt, ni)
+    homo = _prepare_sorted_events!(sc, heights, nt, ni)
+    tip_h = sc.tip_h
+    int_idx = sc.int_idx
 
-    lp = 0.0
-    k = 0
-    prev_h = tree.node_heights[order[1]]
-    @inbounds for u in order
-        h = tree.node_heights[u]
-        dt = h - prev_h
-        if dt > 0.0 && k >= 2
-            lp -= (0.5 * k * (k - 1)) * dt * inv_Ne
-        end
-        if u > nt
-            lp += log_inv_Ne
+    A = 0.0
+    if homo
+        k = nt
+        prev_h = 0.0
+        @inbounds for j in 1:ni
+            u = int_idx[j]
+            h = heights[u]
+            dt = h - prev_h
+            if dt > 0.0 && k >= 2
+                A += (0.5 * k * (k - 1)) * dt
+            end
             if k >= 2
                 grad_h[u] -= (k - 1) * inv_Ne
             end
             k -= 1
-        else
-            k += 1
+            prev_h = h
         end
-        prev_h = h
+        return -ni * log(Ne) - A * inv_Ne
     end
-    return lp
+
+    k = 0
+    i = 1
+    j = 1
+    prev_h = @inbounds (tip_h[1] <= heights[int_idx[1]] ? tip_h[1] : heights[int_idx[1]])
+    @inbounds while i <= nt && j <= ni
+        ti = tip_h[i]
+        uj = int_idx[j]
+        hj = heights[uj]
+        if ti <= hj
+            dt = ti - prev_h
+            if dt > 0.0 && k >= 2
+                A += (0.5 * k * (k - 1)) * dt
+            end
+            k += 1
+            prev_h = ti
+            i += 1
+        else
+            dt = hj - prev_h
+            if dt > 0.0 && k >= 2
+                A += (0.5 * k * (k - 1)) * dt
+            end
+            if k >= 2
+                grad_h[uj] -= (k - 1) * inv_Ne
+            end
+            k -= 1
+            prev_h = hj
+            j += 1
+        end
+    end
+    @inbounds while i <= nt
+        ti = tip_h[i]
+        dt = ti - prev_h
+        if dt > 0.0 && k >= 2
+            A += (0.5 * k * (k - 1)) * dt
+        end
+        k += 1
+        prev_h = ti
+        i += 1
+    end
+    @inbounds while j <= ni
+        uj = int_idx[j]
+        hj = heights[uj]
+        dt = hj - prev_h
+        if dt > 0.0 && k >= 2
+            A += (0.5 * k * (k - 1)) * dt
+        end
+        if k >= 2
+            grad_h[uj] -= (k - 1) * inv_Ne
+        end
+        k -= 1
+        prev_h = hj
+        j += 1
+    end
+    return -ni * log(Ne) - A * inv_Ne
 end
 
 """
@@ -762,11 +1051,145 @@ function tree_logpdf(p::SkylineCoalescentPrior{T}, heights::AbstractVector{S}, t
     return lp
 end
 
+function _skyline_eval_fast!(
+    grad_h::Union{Nothing, AbstractVector{Float64}},
+    p::SkylineCoalescentPrior,
+    tree::TimeTree
+)::Float64
+    is_valid_timetree(tree) || return -Inf
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    ni = ntot - nt
+    sum(p.group_sizes) == nt - 1 || error("sum(group_sizes) ($(sum(p.group_sizes))) != ntips - 1 ($(nt - 1))")
+    heights = tree.node_heights
+    ng = length(p.Ne_values)
+    sc = _get_coal_scratch(nt, ni, ng)
+    homo = _prepare_sorted_events!(sc, heights, nt, ni)
+    tip_h = sc.tip_h
+    int_idx = sc.int_idx
+    inv_ne = sc.inv_ne
+    gsizes = p.group_sizes
+    ne_vals = p.Ne_values
+    @inbounds for g in 1:ng
+        inv_ne[g] = 1.0 / Float64(ForwardDiff.value(ne_vals[g]))
+    end
+
+    lp = 0.0
+    group_idx = 1
+    coals_in_group = 0
+    inv_ne_cur = @inbounds inv_ne[1]
+    log_ne_cur = @inbounds log(Float64(ForwardDiff.value(ne_vals[1])))
+
+    if homo
+        k = nt
+        prev_h = 0.0
+        @inbounds for j in 1:ni
+            u = int_idx[j]
+            h = heights[u]
+            dt = h - prev_h
+            if dt > 0.0 && k >= 2
+                lp -= (0.5 * k * (k - 1)) * dt * inv_ne_cur
+            end
+            inv_below = inv_ne_cur
+            lp -= log_ne_cur
+            coals_in_group += 1
+            if coals_in_group >= gsizes[group_idx] && group_idx < ng
+                group_idx += 1
+                coals_in_group = 0
+                inv_ne_cur = inv_ne[group_idx]
+                log_ne_cur = log(Float64(ForwardDiff.value(ne_vals[group_idx])))
+            end
+            if grad_h !== nothing && k >= 2
+                grad_h[u] -= (0.5 * k * (k - 1)) * inv_below - (0.5 * (k - 1) * (k - 2)) * inv_ne_cur
+            end
+            k -= 1
+            prev_h = h
+        end
+        return lp
+    end
+
+    k = 0
+    i = 1
+    j = 1
+    prev_h = @inbounds (tip_h[1] <= heights[int_idx[1]] ? tip_h[1] : heights[int_idx[1]])
+    @inbounds while i <= nt && j <= ni
+        ti = tip_h[i]
+        uj = int_idx[j]
+        hj = heights[uj]
+        if ti <= hj
+            dt = ti - prev_h
+            if dt > 0.0 && k >= 2
+                lp -= (0.5 * k * (k - 1)) * dt * inv_ne_cur
+            end
+            k += 1
+            prev_h = ti
+            i += 1
+        else
+            dt = hj - prev_h
+            if dt > 0.0 && k >= 2
+                lp -= (0.5 * k * (k - 1)) * dt * inv_ne_cur
+            end
+            inv_below = inv_ne_cur
+            lp -= log_ne_cur
+            coals_in_group += 1
+            if coals_in_group >= gsizes[group_idx] && group_idx < ng
+                group_idx += 1
+                coals_in_group = 0
+                inv_ne_cur = inv_ne[group_idx]
+                log_ne_cur = log(Float64(ForwardDiff.value(ne_vals[group_idx])))
+            end
+            if grad_h !== nothing && k >= 2
+                grad_h[uj] -= (0.5 * k * (k - 1)) * inv_below - (0.5 * (k - 1) * (k - 2)) * inv_ne_cur
+            end
+            k -= 1
+            prev_h = hj
+            j += 1
+        end
+    end
+    @inbounds while i <= nt
+        ti = tip_h[i]
+        dt = ti - prev_h
+        if dt > 0.0 && k >= 2
+            lp -= (0.5 * k * (k - 1)) * dt * inv_ne_cur
+        end
+        k += 1
+        prev_h = ti
+        i += 1
+    end
+    @inbounds while j <= ni
+        uj = int_idx[j]
+        hj = heights[uj]
+        dt = hj - prev_h
+        if dt > 0.0 && k >= 2
+            lp -= (0.5 * k * (k - 1)) * dt * inv_ne_cur
+        end
+        inv_below = inv_ne_cur
+        lp -= log_ne_cur
+        coals_in_group += 1
+        if coals_in_group >= gsizes[group_idx] && group_idx < ng
+            group_idx += 1
+            coals_in_group = 0
+            inv_ne_cur = inv_ne[group_idx]
+            log_ne_cur = log(Float64(ForwardDiff.value(ne_vals[group_idx])))
+        end
+        if grad_h !== nothing && k >= 2
+            grad_h[uj] -= (0.5 * k * (k - 1)) * inv_below - (0.5 * (k - 1) * (k - 2)) * inv_ne_cur
+        end
+        k -= 1
+        prev_h = hj
+        j += 1
+    end
+    return lp
+end
+
+tree_logpdf(p::SkylineCoalescentPrior{Float64}, tree::TimeTree)::Float64 =
+    _skyline_eval_fast!(nothing, p, tree)
+
 tree_logpdf(p::SkylineCoalescentPrior{T}, tree::TimeTree) where {T} =
     is_valid_timetree(tree) ? tree_logpdf(p, tree.node_heights, tree) : T(-Inf)
 
-tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::SkylineCoalescentPrior, tree::TimeTree) =
-    _ad_tree_height_gradient!(grad_h, p, tree)
+tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::SkylineCoalescentPrior, tree::TimeTree)::Float64 =
+    _skyline_eval_fast!(grad_h, p, tree)
 
 """
     SkygridCoalescentPrior(log_Ne::AbstractVector{<:Real}, grid_times::AbstractVector{<:Real};
@@ -864,8 +1287,149 @@ function tree_logpdf(p::SkygridCoalescentPrior{T}, heights::AbstractVector{S}, t
     return lp
 end
 
+@inline function _sg_advance_interval(
+    ep::Int, prev_h::Float64, h::Float64, k::Int,
+    gt::Vector{Float64}, inv_ne::Vector{Float64}, M::Int
+)::Tuple{Float64, Int}
+    @inbounds while ep < M && gt[ep] <= prev_h
+        ep += 1
+    end
+    dlp = 0.0
+    if h > prev_h && k >= 2
+        rate_k = 0.5 * k * (k - 1)
+        t_cur = prev_h
+        @inbounds while t_cur < h
+            t_next = (ep < M && gt[ep] < h) ? gt[ep] : h
+            dt = t_next - t_cur
+            if dt > 0.0
+                dlp -= rate_k * dt * inv_ne[ep]
+            end
+            t_cur = t_next
+            if t_cur < h && ep < M
+                ep += 1
+            end
+        end
+    end
+    return (dlp, ep)
+end
+
+@inline function _sg_coalescent_step!(
+    grad_h::Union{Nothing, AbstractVector{Float64}},
+    u::Int, ep::Int, prev_h::Float64, h::Float64, k::Int,
+    gt::Vector{Float64}, inv_ne::Vector{Float64}, log_Ne::AbstractVector, M::Int
+)::Tuple{Float64, Int}
+    dlp, ep_b = _sg_advance_interval(ep, prev_h, h, k, gt, inv_ne, M)
+    ep_a = ep_b
+    @inbounds while ep_a < M && gt[ep_a] <= h
+        ep_a += 1
+    end
+    @inbounds dlp -= Float64(ForwardDiff.value(log_Ne[ep_a]))
+    if grad_h !== nothing && k >= 2
+        @inbounds if ep_b == ep_a
+            grad_h[u] -= (k - 1) * inv_ne[ep_a]
+        else
+            grad_h[u] -= (0.5 * k * (k - 1)) * inv_ne[ep_b] - (0.5 * (k - 1) * (k - 2)) * inv_ne[ep_a]
+        end
+    end
+    return (dlp, ep_a)
+end
+
+# Zero-allocation O(N log N + M) evaluator & exact analytical height gradient for SkygridCoalescentPrior
+function _skygrid_eval_fast!(
+    grad_h::Union{Nothing, AbstractVector{Float64}},
+    p::SkygridCoalescentPrior,
+    tree::TimeTree
+)::Float64
+    is_valid_timetree(tree) || return -Inf
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    ni = ntot - nt
+    M = length(p.log_Ne)
+    gt = p.grid_times
+    log_Ne = p.log_Ne
+    heights = tree.node_heights
+
+    sc = _get_coal_scratch(nt, ni, M)
+    homo = _prepare_sorted_events!(sc, heights, nt, ni)
+    tip_h = sc.tip_h
+    int_idx = sc.int_idx
+    inv_ne = sc.inv_ne
+    @inbounds for m in 1:M
+        inv_ne[m] = exp(-Float64(ForwardDiff.value(log_Ne[m])))
+    end
+
+    lp = 0.0
+    ep = 1
+    if homo
+        k = nt
+        prev_h = 0.0
+        @inbounds for j in 1:ni
+            u = int_idx[j]
+            h = heights[u]
+            dlp, ep = _sg_coalescent_step!(grad_h, u, ep, prev_h, h, k, gt, inv_ne, log_Ne, M)
+            lp += dlp
+            k -= 1
+            prev_h = h
+        end
+    else
+        k = 0
+        i = 1
+        j = 1
+        prev_h = @inbounds (tip_h[1] <= heights[int_idx[1]] ? tip_h[1] : heights[int_idx[1]])
+        @inbounds while i <= nt && j <= ni
+            ti = tip_h[i]
+            uj = int_idx[j]
+            hj = heights[uj]
+            if ti <= hj
+                dlp, ep = _sg_advance_interval(ep, prev_h, ti, k, gt, inv_ne, M)
+                lp += dlp
+                k += 1
+                prev_h = ti
+                i += 1
+            else
+                dlp, ep = _sg_coalescent_step!(grad_h, uj, ep, prev_h, hj, k, gt, inv_ne, log_Ne, M)
+                lp += dlp
+                k -= 1
+                prev_h = hj
+                j += 1
+            end
+        end
+        @inbounds while i <= nt
+            ti = tip_h[i]
+            dlp, ep = _sg_advance_interval(ep, prev_h, ti, k, gt, inv_ne, M)
+            lp += dlp
+            k += 1
+            prev_h = ti
+            i += 1
+        end
+        @inbounds while j <= ni
+            uj = int_idx[j]
+            hj = heights[uj]
+            dlp, ep = _sg_coalescent_step!(grad_h, uj, ep, prev_h, hj, k, gt, inv_ne, log_Ne, M)
+            lp += dlp
+            k -= 1
+            prev_h = hj
+            j += 1
+        end
+    end
+
+    if p.include_gmrf_prior && M > 1
+        tau = Float64(ForwardDiff.value(p.precision))
+        quad = 0.0
+        @inbounds for m in 1:(M - 1)
+            d = Float64(ForwardDiff.value(log_Ne[m + 1])) - Float64(ForwardDiff.value(log_Ne[m]))
+            quad += d * d
+        end
+        lp += 0.5 * (M - 1) * log(tau / (2.0 * pi)) - 0.5 * tau * quad
+    end
+    return lp
+end
+
+tree_logpdf(p::SkygridCoalescentPrior{Float64}, tree::TimeTree)::Float64 =
+    _skygrid_eval_fast!(nothing, p, tree)
+
 tree_logpdf(p::SkygridCoalescentPrior{T}, tree::TimeTree) where {T} =
     is_valid_timetree(tree) ? tree_logpdf(p, tree.node_heights, tree) : T(-Inf)
 
-tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::SkygridCoalescentPrior, tree::TimeTree) =
-    _ad_tree_height_gradient!(grad_h, p, tree)
+tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::SkygridCoalescentPrior, tree::TimeTree)::Float64 =
+    _skygrid_eval_fast!(grad_h, p, tree)

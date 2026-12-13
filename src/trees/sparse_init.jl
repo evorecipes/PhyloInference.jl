@@ -269,6 +269,8 @@ mutable struct _MutableUnrootedTree
     bfs_par::Vector{Int}
     bfs_dist::Vector{Float64}
     bfs_order::Vector{Int}
+    leaf_stack::Vector{Tuple{Int, Int, Float64}}
+    mark_stack::Vector{Int}
 end
 
 function _MutableUnrootedTree(n_total_taxa::Int)
@@ -278,7 +280,8 @@ function _MutableUnrootedTree(n_total_taxa::Int)
         [Tuple{Int, Float64}[] for _ in 1:cap],
         Int[],
         zeros(Int, cap), 0,
-        zeros(Int, cap), zeros(Int, cap), zeros(Float64, cap), Int[]
+        zeros(Int, cap), zeros(Int, cap), zeros(Float64, cap), Int[],
+        Tuple{Int, Int, Float64}[], Int[]
     )
 end
 
@@ -314,13 +317,16 @@ end
 
 """Find closest leaf (and optional 2nd closest leaf) to `start_node` inside component avoiding `blocked_node`."""
 function _closest_leaves_in_branch(mt::_MutableUnrootedTree, start_node::Int, blocked_node::Int, w_first::Float64)
-    # Dijkstra/BFS (tree has unique paths -> simple DFS/BFS gives exact patristic distance!)
+    # Exact branch-and-bound DFS (positive edge lengths => any subtree with du >= best2_d cannot improve top-2!)
     best1_tip = 0; best1_d = Inf
     best2_tip = 0; best2_d = Inf
-    stack = Tuple{Int, Int, Float64}[(start_node, blocked_node, w_first)]
+    stack = mt.leaf_stack
+    empty!(stack)
+    push!(stack, (start_node, blocked_node, w_first))
     nt_max = mt.ntips_max
     @inbounds while !isempty(stack)
         u, par, du = pop!(stack)
+        du >= best2_d && continue
         if u <= nt_max
             if du < best1_d
                 best2_tip, best2_d = best1_tip, best1_d
@@ -331,7 +337,8 @@ function _closest_leaves_in_branch(mt::_MutableUnrootedTree, start_node::Int, bl
         else
             for (v, w) in mt.adj[u]
                 v == par && continue
-                push!(stack, (v, u, du + w))
+                dv = du + w
+                dv < best2_d && push!(stack, (v, u, dv))
             end
         end
     end
@@ -392,7 +399,9 @@ end
 """Mark all nodes reachable from `start_node` inside `old_epoch` without crossing `blocked` with `new_epoch`."""
 function _mark_subcomponent!(mt::_MutableUnrootedTree, start_node::Int, blocked::Int, old_epoch::Int, new_epoch::Int)
     mark = mt.comp_mark
-    stack = Int[start_node]
+    stack = mt.mark_stack
+    empty!(stack)
+    push!(stack, start_node)
     mark[start_node] = new_epoch
     cnt = 0
     @inbounds while !isempty(stack)
@@ -450,35 +459,60 @@ function _place_taxon_centroid!(mt::_MutableUnrootedTree, oracle::SparseDistance
         nbrs = mt.adj[c]
         length(nbrs) == 3 || break
 
-        # Closest leaf representative (and 2nd backup leaf) in each of the 3 full-tree branches
-        r_vals = (0.0, 0.0, 0.0)
-        se_vals = (0.0, 0.0, 0.0)
-        reps = Vector{NTuple{4, Any}}(undef, 3)
-        rs = zeros(Float64, 3)
-        ses = zeros(Float64, 3)
-        for k in 1:3
-            vk, wk = nbrs[k]
-            t1, d1, t2, d2 = _closest_leaves_in_branch(mt, vk, c, wk)
-            reps[k] = (t1, d1, t2, d2)
-            est = query_distance!(oracle, z, t1)
-            rs[k] = est.value - d1
-            ses[k] = sqrt(max(est.variance, 0.0))
+        # Closest leaf representative (and 2nd backup leaf) in each of the 3 full-tree branches (zero-alloc)
+        @inbounds begin
+            v1, w1 = nbrs[1]; t1_1, d1_1, t2_1, d2_1 = _closest_leaves_in_branch(mt, v1, c, w1)
+            e1 = query_distance!(oracle, z, t1_1)
+            r1 = e1.value - d1_1; se1 = sqrt(max(e1.variance, 0.0))
+
+            v2, w2 = nbrs[2]; t1_2, d1_2, t2_2, d2_2 = _closest_leaves_in_branch(mt, v2, c, w2)
+            e2 = query_distance!(oracle, z, t1_2)
+            r2 = e2.value - d1_2; se2 = sqrt(max(e2.variance, 0.0))
+
+            v3, w3 = nbrs[3]; t1_3, d1_3, t2_3, d2_3 = _closest_leaves_in_branch(mt, v3, c, w3)
+            e3 = query_distance!(oracle, z, t1_3)
+            r3 = e3.value - d1_3; se3 = sqrt(max(e3.variance, 0.0))
         end
 
+        # Find smallest (k1) and second smallest (k2) among (r1, r2, r3) without sortperm allocation
+        k1, k2 = if r1 <= r2
+            if r3 < r1
+                (3, 1)
+            elseif r3 < r2
+                (1, 3)
+            else
+                (1, 2)
+            end
+        else
+            if r3 < r2
+                (3, 2)
+            elseif r3 < r1
+                (2, 3)
+            else
+                (2, 1)
+            end
+        end
+        rk1 = k1 == 1 ? r1 : (k1 == 2 ? r2 : r3)
+        rk2 = k2 == 1 ? r1 : (k2 == 2 ? r2 : r3)
+        sek1 = k1 == 1 ? se1 : (k1 == 2 ? se2 : se3)
+        sek2 = k2 == 1 ? se1 : (k2 == 2 ? se2 : se3)
+
         # Ambiguity check (Spec §3.2 #6): if top-2 branches are within 1.5*SE, query 2nd representative!
-        perm = sortperm(rs)
-        k1, k2 = perm[1], perm[2]
-        margin = rs[k2] - rs[k1]
-        se_comb = ses[k1] + ses[k2]
-        if se_comb > 0.0 && margin < 1.5 * se_comb
+        se_comb = sek1 + sek2
+        if se_comb > 0.0 && (rk2 - rk1) < 1.5 * se_comb
             for k in (k1, k2)
-                t1, d1, t2, d2 = reps[k]
-                if t2 != 0
-                    est2 = query_distance!(oracle, z, t2)
-                    rs[k] = 0.5 * (rs[k] + (est2.value - d2))
+                if k == 1 && t2_1 != 0
+                    est2 = query_distance!(oracle, z, t2_1)
+                    r1 = 0.5 * (r1 + (est2.value - d2_1))
+                elseif k == 2 && t2_2 != 0
+                    est2 = query_distance!(oracle, z, t2_2)
+                    r2 = 0.5 * (r2 + (est2.value - d2_2))
+                elseif k == 3 && t2_3 != 0
+                    est2 = query_distance!(oracle, z, t2_3)
+                    r3 = 0.5 * (r3 + (est2.value - d2_3))
                 end
             end
-            k1 = argmin(rs)
+            k1 = (r1 <= r2) ? (r1 <= r3 ? 1 : 3) : (r2 <= r3 ? 2 : 3)
         end
 
         vk, wk = nbrs[k1]

@@ -45,9 +45,17 @@ using Statistics
             g_b = zeros(ntotal_nodes(tr_u))
             cache_u = TreeLikelihoodCache(aln, tr_u, mod, rm)
             ll_g = loglikelihood_and_branch_gradient!(g_b, cache_u, tr_u, mod, rm, NoClock())
-            @test cache_u.adjoint_ready
-            @test all(x -> !isempty(x), cache_u.msg_bufs)
-            @test all(x -> !isempty(x), cache_u.up_partials)
+            if nstates(mod) == 4
+                # DNA4 L2-tiled gradient engine keeps msg_bufs & full up_partials empty and uses thread-private L2 tiles!
+                @test all(isempty, cache_u.msg_bufs)
+                @test all(isempty, cache_u.up_partials)
+                @test !isempty(cache_u.tile_cp_thr)
+                @test all(x -> !isempty(x), cache_u.dP_bufs)
+            else
+                @test cache_u.adjoint_ready
+                @test all(x -> !isempty(x), cache_u.msg_bufs)
+                @test all(x -> !isempty(x), cache_u.up_partials)
+            end
             for u in (1, 9)
                 tr_p = copy(tr_u); tr_p.branch_length[u] += 1e-6
                 tr_m = copy(tr_u); tr_m.branch_length[u] -= 1e-6
@@ -313,5 +321,64 @@ using Statistics
         @test res_nt.loglikelihood >= ll0 - 1e-6
         res_t = fit_ml(dag_aa; optimize_topology=true, use_directional=true, max_rounds=4)
         @test res_t.loglikelihood >= res_nt.loglikelihood - 1e-3
+    end
+
+    @testset "Polytomy-Aware ML Search (Scale-Aware NNI, Polytomy Collapse, Parsimony Multi-Start)" begin
+        rng = MersenneTwister(202606)
+        # 1. parsimony_stepwise_tree across DNA, AA, Codon, and all-constant alignment
+        tr12 = read_newick("((((T1:0.002,T2:0.002):0.003,(T3:0.002,T4:0.002):0.003):0.002,((T5:0.002,T6:0.002):0.003,(T7:0.002,T8:0.002):0.003):0.002):0.002,((T9:0.002,T10:0.002):0.003,(T11:0.002,T12:0.002):0.003):0.002);"; rooted=false)
+        Q_dna = GTR([1.0, 4.0, 1.0, 1.0, 4.5, 1.0], [0.28, 0.22, 0.22, 0.28])
+        aln_dna = simulate_alignment(tr12, Q_dna, 3000; rate_model=DiscreteGamma(0.6, 4), clock=NoClock(), rng=rng)
+        pt_dna = parsimony_stepwise_tree(aln_dna; rng=rng)
+        @test pt_dna isa UnrootedTree
+        @test ntips(pt_dna) == 12
+        @test length(bipartitions(pt_dna)) == 9
+        @test isfinite(tree_loglikelihood(aln_dna, pt_dna, Q_dna, DiscreteGamma(0.6, 4)))
+        # All-constant DNA alignment edge case
+        aln_const = SiteAlignment(["A", "B", "C", "D", "E"], fill("ACGTACGT", 5), DNAAlphabet())
+        pt_const = parsimony_stepwise_tree(aln_const; rng=rng)
+        @test ntips(pt_const) == 5 && length(bipartitions(pt_const)) == 2
+        # AA & Codon parsimony_stepwise_tree
+        aln_aa6 = simulate_alignment(read_newick("((T1:0.2,T2:0.2):0.2,(T3:0.2,T4:0.2):0.2,(T5:0.2,T6:0.2):0.2);"; rooted=false), LG(), 100; clock=NoClock(), rng=rng)
+        pt_aa = parsimony_stepwise_tree(aln_aa6; rng=rng)
+        @test ntips(pt_aa) == 6 && length(bipartitions(pt_aa)) == 3
+        aln_cod6 = simulate_alignment(read_newick("((T1:0.2,T2:0.2):0.2,(T3:0.2,T4:0.2):0.2,(T5:0.2,T6:0.2):0.2);"; rooted=false), GY94(0.3, 3.0), 80; clock=NoClock(), rng=rng)
+        pt_cod = parsimony_stepwise_tree(aln_cod6; rng=rng)
+        @test ntips(pt_cod) == 6 && length(bipartitions(pt_cod)) == 3
+
+        # 2. Scale-aware directional NNI & resolve_polytomies_ml! on a low-divergence scrambled polytomy tree
+        # Deliberately scramble taxa across a zero-length internal backbone (branch lengths ~1e-6!)
+        tr_bad = read_newick("((((T1:0.002,T5:0.002):0.000001,(T9:0.002,T2:0.002):0.000001):0.000001,((T6:0.002,T10:0.002):0.000001,(T3:0.002,T7:0.002):0.000001):0.000001):0.000001,((T11:0.002,T4:0.002):0.000001,(T8:0.002,T12:0.002):0.000001):0.000001);"; rooted=false)
+        dag_p = @phylomodel begin
+            pi ~ Dirichlet(ones(4)); er ~ Dirichlet(ones(6)); alpha ~ Exponential(1.0)
+            Q := GTR(er, pi); rm := DiscreteGamma(alpha, 4)
+            tree ~ UniformTreePrior() => copy(tr_bad)
+            seq ~ PhyloCTMC(tree, Q; rate_model=rm)
+        end
+        set_value!(dag_p, :pi, empirical_frequencies(aln_dna))
+        set_value!(dag_p, :er, [1.0, 4.0, 1.0, 1.0, 4.5, 1.0] ./ 12.5)
+        set_value!(dag_p, :alpha, 0.6)
+        clamp!(dag_p, :seq, aln_dna)
+        ll_bad = loglikelihood(dag_p)
+        changed = resolve_polytomies_ml!(dag_p, :tree; include_prior=false)
+        @test changed
+        @test loglikelihood(dag_p) > ll_bad + 10.0
+        @test length(bipartitions(dag_p[:tree])) == 9
+
+        # 3. End-to-end fit_ml with use_directional=true recovers true topology & matches true logL
+        dag_ml = @phylomodel begin
+            pi ~ Dirichlet(ones(4)); er ~ Dirichlet(ones(6)); alpha ~ Exponential(1.0)
+            Q := GTR(er, pi); rm := DiscreteGamma(alpha, 4)
+            tree ~ UniformTreePrior() => copy(tr_bad)
+            seq ~ PhyloCTMC(tree, Q; rate_model=rm)
+        end
+        set_value!(dag_ml, :pi, empirical_frequencies(aln_dna))
+        set_value!(dag_ml, :er, fill(1.0 / 6.0, 6))
+        set_value!(dag_ml, :alpha, 0.5)
+        clamp!(dag_ml, :seq, aln_dna)
+        res_ml = fit_ml(dag_ml; use_directional=true, use_spr=true, n_starts=3, rng=MersenneTwister(7))
+        ll_true = tree_loglikelihood(aln_dna, tr12, Q_dna, DiscreteGamma(0.6, 4))
+        @test res_ml.loglikelihood >= ll_true - 2.0
+        @test rf_distance(res_ml.trees[:tree], tr12) == 0
     end
 end

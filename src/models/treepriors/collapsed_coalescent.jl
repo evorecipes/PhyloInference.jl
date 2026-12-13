@@ -106,34 +106,90 @@ function tree_logpdf_and_height_gradient!(
     a = Float64(ForwardDiff.value(p.alpha))
     b = Float64(ForwardDiff.value(p.beta))
     nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    ni = ntot - nt
     m = nt - 1
-    order = _coalescent_event_order(tree.node_heights, nt)
+    heights = tree.node_heights
+    sc = _get_coal_scratch(nt, ni)
+    length(sc.k_at_node) < ni && resize!(sc.k_at_node, ni)
+    homo = _prepare_sorted_events!(sc, heights, nt, ni)
+    tip_h = sc.tip_h
+    int_idx = sc.int_idx
+    k_int = sc.k_at_node
 
     A = 0.0
-    k = 0
-    prev_h = tree.node_heights[order[1]]
-    k_at_node = zeros(Int, ntotal_nodes(tree))
-    @inbounds for u in order
-        h = tree.node_heights[u]
-        dt = h - prev_h
-        if dt > 0.0 && k >= 2
-            A += (0.5 * k * (k - 1)) * dt
-        end
-        if u > nt
-            k_at_node[u] = k
+    if homo
+        k = nt
+        prev_h = 0.0
+        @inbounds for j in 1:ni
+            u = int_idx[j]
+            h = heights[u]
+            dt = h - prev_h
+            if dt > 0.0 && k >= 2
+                A += (0.5 * k * (k - 1)) * dt
+            end
+            k_int[j] = k
             k -= 1
-        else
-            k += 1
+            prev_h = h
         end
-        prev_h = h
+    else
+        k = 0
+        i = 1
+        j = 1
+        prev_h = @inbounds (tip_h[1] <= heights[int_idx[1]] ? tip_h[1] : heights[int_idx[1]])
+        @inbounds while i <= nt && j <= ni
+            ti = tip_h[i]
+            uj = int_idx[j]
+            hj = heights[uj]
+            if ti <= hj
+                dt = ti - prev_h
+                if dt > 0.0 && k >= 2
+                    A += (0.5 * k * (k - 1)) * dt
+                end
+                k += 1
+                prev_h = ti
+                i += 1
+            else
+                dt = hj - prev_h
+                if dt > 0.0 && k >= 2
+                    A += (0.5 * k * (k - 1)) * dt
+                end
+                k_int[j] = k
+                k -= 1
+                prev_h = hj
+                j += 1
+            end
+        end
+        @inbounds while i <= nt
+            ti = tip_h[i]
+            dt = ti - prev_h
+            if dt > 0.0 && k >= 2
+                A += (0.5 * k * (k - 1)) * dt
+            end
+            k += 1
+            prev_h = ti
+            i += 1
+        end
+        @inbounds while j <= ni
+            uj = int_idx[j]
+            hj = heights[uj]
+            dt = hj - prev_h
+            if dt > 0.0 && k >= 2
+                A += (0.5 * k * (k - 1)) * dt
+            end
+            k_int[j] = k
+            k -= 1
+            prev_h = hj
+            j += 1
+        end
     end
 
     # ∂ log p / ∂ h_u = -((a + m) / (b + A)) * (k_u - 1)
     post_inv_Ne = (a + m) / (b + A)
-    @inbounds for u in (nt + 1):ntotal_nodes(tree)
-        ku = k_at_node[u]
+    @inbounds for j in 1:ni
+        ku = k_int[j]
         if ku >= 2
-            grad_h[u] -= post_inv_Ne * (ku - 1)
+            grad_h[int_idx[j]] -= post_inv_Ne * (ku - 1)
         end
     end
     return a * log(b) + loggamma(a + m) - loggamma(a) - (a + m) * log(b + A)
@@ -268,8 +324,164 @@ function tree_logpdf(p::CollapsedPiecewiseCoalescentPrior{T}, heights::AbstractV
     return lp
 end
 
+@inline function _cpw_advance_ep!(
+    ep::Int, prev_h::Float64, h::Float64, k::Int,
+    ct::Vector{Float64}, A_ep::Vector{Float64}, ne::Int
+)::Int
+    @inbounds while ep < ne && ct[ep] <= prev_h
+        ep += 1
+    end
+    if h > prev_h && k >= 2
+        rate_k = 0.5 * k * (k - 1)
+        t_cur = prev_h
+        @inbounds while t_cur < h
+            t_next = (ep < ne && ct[ep] < h) ? ct[ep] : h
+            dt = t_next - t_cur
+            if dt > 0.0
+                A_ep[ep] += rate_k * dt
+            end
+            t_cur = t_next
+            if t_cur < h && ep < ne
+                ep += 1
+            end
+        end
+    end
+    return ep
+end
+
+@inline function _cpw_coal_ep!(
+    sc::_CoalScratch, do_grad::Bool, j::Int, ep::Int, prev_h::Float64, h::Float64, k::Int,
+    ct::Vector{Float64}, A_ep::Vector{Float64}, m_ep::Vector{Int}, ne::Int
+)::Int
+    ep_b = _cpw_advance_ep!(ep, prev_h, h, k, ct, A_ep, ne)
+    ep_m = ep_b
+    @inbounds while ep_m < ne && ct[ep_m] < h
+        ep_m += 1
+    end
+    @inbounds m_ep[ep_m] += 1
+    ep_a = ep_b
+    @inbounds while ep_a < ne && ct[ep_a] <= h
+        ep_a += 1
+    end
+    if do_grad
+        @inbounds begin
+            sc.k_at_node[j] = k
+            sc.ep_below[j] = ep_b
+            sc.ep_above[j] = ep_a
+        end
+    end
+    return ep_a
+end
+
+function _collapsed_piecewise_eval_fast!(
+    grad_h::Union{Nothing, AbstractVector{Float64}},
+    p::CollapsedPiecewiseCoalescentPrior,
+    tree::TimeTree
+)::Float64
+    is_valid_timetree(tree) || return -Inf
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    ni = ntot - nt
+    ne = length(p.alpha)
+    ct = p.change_times
+    heights = tree.node_heights
+    do_grad = (grad_h !== nothing)
+
+    sc = _get_coal_scratch(nt, ni, ne)
+    if do_grad
+        length(sc.k_at_node) < ni && resize!(sc.k_at_node, ni)
+        length(sc.ep_below) < ni && resize!(sc.ep_below, ni)
+        length(sc.ep_above) < ni && resize!(sc.ep_above, ni)
+    end
+    homo = _prepare_sorted_events!(sc, heights, nt, ni)
+    tip_h = sc.tip_h
+    int_idx = sc.int_idx
+    A_ep = sc.A_ep
+    m_ep = sc.m_ep
+    @inbounds for e in 1:ne
+        A_ep[e] = 0.0
+        m_ep[e] = 0
+    end
+
+    ep = 1
+    if homo
+        k = nt
+        prev_h = 0.0
+        @inbounds for j in 1:ni
+            h = heights[int_idx[j]]
+            ep = _cpw_coal_ep!(sc, do_grad, j, ep, prev_h, h, k, ct, A_ep, m_ep, ne)
+            k -= 1
+            prev_h = h
+        end
+    else
+        k = 0
+        i = 1
+        j = 1
+        prev_h = @inbounds (tip_h[1] <= heights[int_idx[1]] ? tip_h[1] : heights[int_idx[1]])
+        @inbounds while i <= nt && j <= ni
+            ti = tip_h[i]
+            hj = heights[int_idx[j]]
+            if ti <= hj
+                ep = _cpw_advance_ep!(ep, prev_h, ti, k, ct, A_ep, ne)
+                k += 1
+                prev_h = ti
+                i += 1
+            else
+                ep = _cpw_coal_ep!(sc, do_grad, j, ep, prev_h, hj, k, ct, A_ep, m_ep, ne)
+                k -= 1
+                prev_h = hj
+                j += 1
+            end
+        end
+        @inbounds while i <= nt
+            ti = tip_h[i]
+            ep = _cpw_advance_ep!(ep, prev_h, ti, k, ct, A_ep, ne)
+            k += 1
+            prev_h = ti
+            i += 1
+        end
+        @inbounds while j <= ni
+            hj = heights[int_idx[j]]
+            ep = _cpw_coal_ep!(sc, do_grad, j, ep, prev_h, hj, k, ct, A_ep, m_ep, ne)
+            k -= 1
+            prev_h = hj
+            j += 1
+        end
+    end
+
+    lp = 0.0
+    w_ep = sc.inv_ne
+    @inbounds for e in 1:ne
+        a = Float64(ForwardDiff.value(p.alpha[e]))
+        b = Float64(ForwardDiff.value(p.beta[e]))
+        me = m_ep[e]
+        lp += a * log(b) + loggamma(a + me) - loggamma(a) - (a + me) * log(b + A_ep[e])
+        if do_grad
+            w_ep[e] = (a + me) / (b + A_ep[e])
+        end
+    end
+    if grad_h !== nothing
+        @inbounds for j in 1:ni
+            ku = sc.k_at_node[j]
+            if ku >= 2
+                eb = sc.ep_below[j]
+                ea = sc.ep_above[j]
+                if eb == ea
+                    grad_h[int_idx[j]] -= (ku - 1) * w_ep[eb]
+                else
+                    grad_h[int_idx[j]] -= (0.5 * ku * (ku - 1)) * w_ep[eb] - (0.5 * (ku - 1) * (ku - 2)) * w_ep[ea]
+                end
+            end
+        end
+    end
+    return lp
+end
+
+tree_logpdf(p::CollapsedPiecewiseCoalescentPrior{Float64}, tree::TimeTree)::Float64 =
+    _collapsed_piecewise_eval_fast!(nothing, p, tree)
+
 tree_logpdf(p::CollapsedPiecewiseCoalescentPrior, tree::TimeTree) =
     is_valid_timetree(tree) ? tree_logpdf(p, tree.node_heights, tree) : typeof(first(p.alpha))(-Inf)
 
-tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::CollapsedPiecewiseCoalescentPrior, tree::TimeTree) =
-    _ad_tree_height_gradient!(grad_h, p, tree)
+tree_logpdf_and_height_gradient!(grad_h::AbstractVector{Float64}, p::CollapsedPiecewiseCoalescentPrior, tree::TimeTree)::Float64 =
+    _collapsed_piecewise_eval_fast!(grad_h, p, tree)

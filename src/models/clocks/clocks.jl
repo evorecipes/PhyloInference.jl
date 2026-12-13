@@ -164,10 +164,29 @@ function effective_branch_rates(c::LocalClock, tree::AbstractPhyloTree)
 end
 
 function branch_substitutions!(subs::AbstractVector{Float64}, c::LocalClock, tree::AbstractPhyloTree)
-    rates = effective_branch_rates(c, tree)
     r = root_node(tree)
-    @inbounds for u in 1:ntotal_nodes(tree)
-        subs[u] = (u == r) ? 0.0 : rates[u] * tree.branch_length[u]
+    ntot = ntotal_nodes(tree)
+    if isempty(c.clade_multipliers)
+        br = c.base_rate
+        @inbounds for u in 1:ntot
+            subs[u] = (u == r) ? 0.0 : br * tree.branch_length[u]
+        end
+        return subs
+    end
+    # Zero-Dict-when-absent iterative preorder propagation into subs (storing effective rate temporarily)
+    # Using a tiny local stack of size <= ntot; wait: avoid allocations by storing rates directly in subs then scaling by branch_length!
+    stack = Int[r]
+    @inbounds subs[r] = c.base_rate * get(c.clade_multipliers, r, 1.0)
+    @inbounds while !isempty(stack)
+        u = pop!(stack)
+        ru = subs[u]
+        for ch in tree.children[u]
+            subs[ch] = ru * get(c.clade_multipliers, ch, 1.0)
+            push!(stack, ch)
+        end
+    end
+    @inbounds for u in 1:ntot
+        subs[u] = (u == r) ? 0.0 : subs[u] * tree.branch_length[u]
     end
     return subs
 end

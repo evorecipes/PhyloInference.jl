@@ -281,6 +281,8 @@ mutable struct BeagleTreeLikelihoodCache <: AbstractLikelihoodCache
     native_grad_cache::Union{Nothing, TreeLikelihoodCache}
     last_loglik::Float64
     saved_loglik::Float64
+    partials_valid::Bool
+    saved_partials_valid::Bool
     finalized::Bool
 end
 
@@ -464,7 +466,7 @@ function BeagleTreeLikelihoodCache(
         Vector{Float64}(undef, nc),
         UInt64(0), UInt64(0),
         aln, nothing,
-        -Inf, -Inf, false
+        -Inf, -Inf, true, true, false
     )
 
     finalizer(cache) do c
@@ -481,6 +483,7 @@ function checkpoint_cache!(cache::BeagleTreeLikelihoodCache)
     copyto!(cache.saved_slot, cache.active_slot)
     cache.saved_cum_slot = cache.active_cum_slot
     cache.saved_loglik = cache.last_loglik
+    cache.saved_partials_valid = cache.partials_valid
     return cache
 end
 
@@ -488,6 +491,12 @@ function rollback_cache!(cache::BeagleTreeLikelihoodCache)
     copyto!(cache.active_slot, cache.saved_slot)
     cache.active_cum_slot = cache.saved_cum_slot
     cache.last_loglik = cache.saved_loglik
+    cache.partials_valid = cache.saved_partials_valid
+    return cache
+end
+
+@inline function _invalidate_cache_partials!(cache::BeagleTreeLikelihoodCache)
+    cache.partials_valid = false
     return cache
 end
 
@@ -499,10 +508,12 @@ function _beagle_sync_model!(
 )
     ns = cache.nstates
     nc = cache.ncats
+    changed = false
     Q = rate_matrix(sub_model)
     pi_v = frequencies(sub_model)
     qh = hash(Q, hash(pi_v))
     if qh != cache.last_Q_hash
+        changed = true
         ec = eigen_cache(sub_model)
         # Convert Julia column-major U, Uinv to BEAGLE C row-major layout!
         @inbounds for i in 1:ns, j in 1:ns
@@ -526,6 +537,7 @@ function _beagle_sync_model!(
     weights = category_weights(rate_model)
     rh = hash(rates, hash(weights))
     if rh != cache.last_rates_hash
+        changed = true
         copyto!(cache.rate_buf, rates)
         copyto!(cache.weight_buf, weights)
         rc3 = ccall(cache.lib.fn_set_cat_rates, Cint, (Cint, Ptr{Cdouble}), cache.instance, cache.rate_buf)
@@ -534,7 +546,7 @@ function _beagle_sync_model!(
         _beagle_check(rc4, "beagleSetCategoryWeights")
         cache.last_rates_hash = rh
     end
-    return nothing
+    return changed
 end
 
 function tree_loglikelihood!(
@@ -546,7 +558,9 @@ function tree_loglikelihood!(
     force_full::Bool = false,
     populate_msgs::Bool = false
 )::Float64
-    _beagle_sync_model!(cache, sub_model, rate_model)
+    if _beagle_sync_model!(cache, sub_model, rate_model) || !cache.partials_valid
+        force_full = true
+    end
     branch_substitutions!(cache.subs_buf, clock, tree)
 
     nt = cache.ntips
@@ -698,6 +712,7 @@ function tree_loglikelihood!(
         return -Inf
     end
     clear_dirty!(tree)
+    cache.partials_valid = true
     cache.last_loglik = ll
     return ll
 end
@@ -724,7 +739,10 @@ function loglikelihood_and_branch_gradient!(
     clock::AbstractClockModel = NoClock()
 )
     nc = _ensure_native_grad_cache!(cache, tree, sub_model, rate_model)
-    return loglikelihood_and_branch_gradient!(grad_subs, nc, tree, sub_model, rate_model, clock)
+    ll = loglikelihood_and_branch_gradient!(grad_subs, nc, tree, sub_model, rate_model, clock)
+    cache.partials_valid = false
+    cache.last_loglik = ll
+    return ll
 end
 
 function loglikelihood_and_full_adjoint(
@@ -735,7 +753,10 @@ function loglikelihood_and_full_adjoint(
     clock::AbstractClockModel = NoClock()
 )
     nc = _ensure_native_grad_cache!(cache, tree, sub_model, rate_model)
-    return loglikelihood_and_full_adjoint(nc, tree, sub_model, rate_model, clock)
+    adj = loglikelihood_and_full_adjoint(nc, tree, sub_model, rate_model, clock)
+    cache.partials_valid = false
+    cache.last_loglik = adj.loglik
+    return adj
 end
 
 # Factory helper constructing the right cache for any AbstractLikelihoodBackend

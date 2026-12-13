@@ -80,7 +80,7 @@ end
 function _set_dag_threaded!(dag::ModelDAG, threaded::Bool)
     for name in dag.order
         nd = dag.nodes[name]
-        if nd isa StochasticNode && (nd.cache isa TreeLikelihoodCache || nd.cache isa SiteRepeatLikelihoodCache)
+        if nd isa StochasticNode && (nd.cache isa TreeLikelihoodCache || nd.cache isa SiteRepeatLikelihoodCache || nd.cache isa Float32TreeLikelihoodCache)
             nd.cache.threaded = threaded
         end
     end

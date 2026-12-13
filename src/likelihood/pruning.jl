@@ -100,13 +100,18 @@ mutable struct TreeLikelihoodCache <: AbstractLikelihoodCache
     # M1: Per-thread L1/L2-resident scratch matrices for ns != 4 hot-loop DGEMM
     msg1_thr::Vector{Matrix{Float64}}
     msg2_thr::Vector{Matrix{Float64}}
+    W_thr::Vector{Matrix{Float64}}
     adjoint_ready::Bool
     # Upward (root-side) partial likelihoods for O(N) gradient pass (lazily allocated)
     up_partials::Vector{Array{Float64, 3}}
     up_scales::Vector{Matrix{Float64}}
+    # Cached eigendecomposition for closed-form models (JC69/K80/F81/HKY85/TN93/PoissonAA)
+    last_ecache::Union{Nothing, ReversibleEigenCache}
+    last_ecache_hash::UInt64
     # Scratch vectors & matrices (zero per-call allocation!)
     subs_buf::Vector{Float64}
     post_buf::Vector{Int}
+    pre_buf::Vector{Int}
     stack_buf::Vector{Int}
     visited_buf::Vector{Bool}
     dirty_postorder::Vector{Int}
@@ -117,9 +122,29 @@ mutable struct TreeLikelihoodCache <: AbstractLikelihoodCache
     pattern_ll::Vector{Float64}   # np
     grad_scratch::Matrix{Float64} # ns × np
     q_buf::Array{Float64, 3}      # ns × np × nc
+    # Lazy per-thread gradient/adjoint scratch buffers (allocated in _ensure_adjoint_buffers!)
+    grad_subs_thr::Vector{Vector{Float64}}
+    grad_cat_thr::Vector{Vector{Float64}}
+    M_acc_thr::Vector{Matrix{Float64}}
+    H_vc_thr::Vector{Matrix{Float64}}
+    f_tmp1_thr::Vector{Matrix{Float64}}
+    f_tmp2_thr::Vector{Matrix{Float64}}
+    f_exp_thr::Vector{Vector{Float64}}
+    H_acc_thr::Vector{Array{Float64, 4}}
+    grad_pi_thr::Vector{Vector{Float64}}
+    grad_cw_thr::Vector{Vector{Float64}}
+    # Thread-private L2-resident tile buffers for DNA4 O(N) gradient/adjoint (4 x BLK x nc x nint)
+    tile_cp_thr::Vector{Array{Float64, 4}}
+    tile_msg_thr::Vector{Array{Float64, 4}}
+    tile_up_thr::Vector{Array{Float64, 4}}
+    tile_sc_thr::Vector{Array{Float64, 3}}
+    grad_subs_tmp::Vector{Float64}
     # Underflow-scaling state (double-buffered for O(1) rollback)
     any_scaled::Bool
     saved_any_scaled::Bool
+    # Full-alignment partials coherence flag (set false by L2-tiled adjoint, restored on next full prune)
+    partials_valid::Bool
+    saved_partials_valid::Bool
     # Threading enable flag
     threaded::Bool
     # Last cached log-likelihood (and saved for rollback)
@@ -218,6 +243,7 @@ function TreeLikelihoodCache(
     msg_np = ns == 4 ? 0 : np
     msg1_thr = [Matrix{Float64}(undef, msg_ns, msg_np) for _ in 1:n_thr]
     msg2_thr = [Matrix{Float64}(undef, msg_ns, msg_np) for _ in 1:n_thr]
+    W_thr = [Matrix{Float64}(undef, msg_ns, msg_ns) for _ in 1:n_thr]
 
     return TreeLikelihoodCache(
         ns, np, nc, nt, ntot, copy(pats.weights),
@@ -225,10 +251,12 @@ function TreeLikelihoodCache(
         partials, cum_scales,
         ones(Int, ntot), ones(Int, ntot),
         P_bufs, dP_bufs, fill(-1.0, ntot), UInt64(0),
-        msg_bufs, msg1_thr, msg2_thr, false,
+        msg_bufs, msg1_thr, msg2_thr, W_thr, false,
         up_partials, up_scales,
+        nothing, UInt64(0),
         zeros(Float64, ntot),
         sizehint!(Int[], ntot - nt),
+        sizehint!(Int[], ntot),
         sizehint!(Int[], ntot),
         falses(ntot),
         sizehint!(Int[], ntot - nt),
@@ -239,19 +267,57 @@ function TreeLikelihoodCache(
         Vector{Float64}(undef, np),
         Matrix{Float64}(undef, 0, 0),
         Array{Float64, 3}(undef, 0, 0, 0),
+        Vector{Float64}[],
+        Vector{Float64}[],
+        Matrix{Float64}[],
+        Matrix{Float64}[],
+        Matrix{Float64}[],
+        Matrix{Float64}[],
+        Vector{Float64}[],
+        Array{Float64, 4}[],
+        Vector{Float64}[],
+        Vector{Float64}[],
+        Array{Float64, 4}[],
+        Array{Float64, 4}[],
+        Array{Float64, 4}[],
+        Array{Float64, 3}[],
+        Float64[],
         false, false,
+        true, true,
         threaded,
         -Inf, -Inf
     )
+end
+
+# Lightweight buffer allocator for L2-tiled DNA4 single-barrier gradient/adjoint kernels:
+# allocates ONLY dP_bufs and compact thread-private L2 tile buffers (ZERO msg_bufs, ZERO full up_partials, ZERO tip partials!).
+function _ensure_dna4_tile_buffers!(cache::TreeLikelihoodCache, nw::Int, blk::Int)
+    ns = cache.nstates; nc = cache.ncats
+    nt = cache.ntips; ntot = cache.ntotal
+    nint = ntot - nt
+    ncols_dP = ns == 4 ? 5 : ns
+    @inbounds for u in 1:ntot
+        if isempty(cache.dP_bufs[u]) || size(cache.dP_bufs[u], 2) != ncols_dP
+            cache.dP_bufs[u] = zeros(Float64, ns, ncols_dP, nc)
+        end
+    end
+    while length(cache.tile_cp_thr) < nw
+        push!(cache.tile_cp_thr, Array{Float64, 4}(undef, 4, blk, nc, nint))
+        push!(cache.tile_msg_thr, Array{Float64, 4}(undef, 4, blk, nc, nint))
+        push!(cache.tile_up_thr, Array{Float64, 4}(undef, 4, blk, nc, nint))
+        push!(cache.tile_sc_thr, Array{Float64, 3}(undef, blk, nc, nint))
+    end
+    return nothing
 end
 
 function _ensure_adjoint_buffers!(cache::TreeLikelihoodCache)
     cache.adjoint_ready && return nothing
     ns = cache.nstates; np = cache.npatterns; nc = cache.ncats
     nt = cache.ntips; ntot = cache.ntotal
+    ncols_dP = ns == 4 ? 5 : ns
     for u in 1:ntot
-        if isempty(cache.dP_bufs[u])
-            cache.dP_bufs[u] = Array{Float64, 3}(undef, ns, ns, nc)
+        if isempty(cache.dP_bufs[u]) || size(cache.dP_bufs[u], 2) != ncols_dP
+            cache.dP_bufs[u] = zeros(Float64, ns, ncols_dP, nc)
         end
         if isempty(cache.msg_bufs[u])
             cache.msg_bufs[u] = Array{Float64, 3}(undef, ns, np, nc)
@@ -290,14 +356,44 @@ function _ensure_adjoint_buffers!(cache::TreeLikelihoodCache)
     if isempty(cache.q_buf)
         cache.q_buf = Array{Float64, 3}(undef, ns, np, nc)
     end
+    n_thr = max(Threads.nthreads(), 1)
+    if isempty(cache.grad_subs_thr)
+        cache.grad_subs_thr = [zeros(Float64, ntot) for _ in 1:n_thr]
+        cache.grad_cat_thr = [zeros(Float64, nc) for _ in 1:n_thr]
+        cache.M_acc_thr = [zeros(Float64, ns, ns) for _ in 1:n_thr]
+        cache.H_vc_thr = [Matrix{Float64}(undef, ns, ns) for _ in 1:n_thr]
+        cache.f_tmp1_thr = [Matrix{Float64}(undef, ns, ns) for _ in 1:n_thr]
+        cache.f_tmp2_thr = [Matrix{Float64}(undef, ns, ns) for _ in 1:n_thr]
+        cache.f_exp_thr = [Vector{Float64}(undef, ns) for _ in 1:n_thr]
+        cache.grad_subs_tmp = zeros(Float64, ntot)
+    end
     cache.adjoint_ready = true
     return nothing
+end
+
+"""Return cached `ReversibleEigenCache` for `sub_model` without repeated LAPACK `eigen()`."""
+@inline function _get_cached_eigen_cache(cache::TreeLikelihoodCache, sub_model::M) where {M<:AbstractSubstitutionModel}
+    if hasfield(M, :cache)
+        c = getfield(sub_model, :cache)
+        if c isa ReversibleEigenCache
+            return c
+        end
+    end
+    mh = cache.last_model_hash
+    if cache.last_ecache !== nothing && cache.last_ecache_hash == mh && mh != UInt64(0)
+        return cache.last_ecache::ReversibleEigenCache
+    end
+    ec = eigen_cache(sub_model)
+    cache.last_ecache = ec
+    cache.last_ecache_hash = mh
+    return ec
 end
 
 """Save active double-buffer slot indices before an MCMC proposal for O(1) rollback."""
 function checkpoint_cache!(cache::TreeLikelihoodCache)
     copyto!(cache.saved_slot, cache.active_slot)
     cache.saved_any_scaled = cache.any_scaled
+    cache.saved_partials_valid = cache.partials_valid
     cache.saved_loglik = cache.last_loglik
     return cache
 end
@@ -313,7 +409,14 @@ function rollback_cache!(cache::TreeLikelihoodCache)
         end
     end
     cache.any_scaled = cache.saved_any_scaled
+    cache.partials_valid = cache.saved_partials_valid
     cache.last_loglik = cache.saved_loglik
+    return cache
+end
+
+@inline _invalidate_cache_partials!(::AbstractLikelihoodCache) = nothing
+@inline function _invalidate_cache_partials!(cache::TreeLikelihoodCache)
+    cache.partials_valid = false
     return cache
 end
 
@@ -357,7 +460,7 @@ end
 # Lightweight fingerprint of (sub_model, rate_model) to skip redundant P_bufs recomputation
 @inline function _model_fingerprint(sub_model::HKY85, rates::Vector{Float64})::UInt64
     pv = frequencies(sub_model)
-    h = hash(sub_model.kappa, hash(pv[1], hash(pv[2], hash(pv[3]))))
+    h = hash(sub_model.kappa, hash(pv[1], hash(pv[2], hash(pv[3], hash(pv[4], objectid(HKY85))))))
     @inbounds for r in rates
         h = hash(r, h)
     end
@@ -379,16 +482,76 @@ end
     return h
 end
 
-@inline function _model_fingerprint(sub_model::AbstractSubstitutionModel, rates::Vector{Float64})::UInt64
-    h = objectid(typeof(sub_model))
+@inline function _model_fingerprint(::JC69, rates::Vector{Float64})::UInt64
+    h = objectid(JC69)
+    @inbounds for r in rates; h = hash(r, h); end
+    return h
+end
+
+@inline function _model_fingerprint(m::K80, rates::Vector{Float64})::UInt64
+    h = hash(m.kappa, objectid(K80))
+    @inbounds for r in rates; h = hash(r, h); end
+    return h
+end
+
+@inline function _model_fingerprint(m::F81, rates::Vector{Float64})::UInt64
+    h = objectid(F81)
+    @inbounds for v in m.pi; h = hash(v, h); end
+    @inbounds for r in rates; h = hash(r, h); end
+    return h
+end
+
+@inline function _model_fingerprint(m::TN93, rates::Vector{Float64})::UInt64
+    h = hash(m.kappa1, hash(m.kappa2, objectid(TN93)))
+    @inbounds for v in m.pi; h = hash(v, h); end
+    @inbounds for r in rates; h = hash(r, h); end
+    return h
+end
+
+@inline function _model_fingerprint(m::PoissonAA, rates::Vector{Float64})::UInt64
+    h = objectid(PoissonAA)
+    @inbounds for v in m.pi; h = hash(v, h); end
+    @inbounds for r in rates; h = hash(r, h); end
+    return h
+end
+
+@inline function _model_fingerprint(sub_model::M, rates::Vector{Float64})::UInt64 where {M<:AbstractSubstitutionModel}
+    h = objectid(M)
     if sub_model isa MixtureSubstitutionModel
         h = hash(sub_model.weights, hash(sub_model.rates, h))
         for comp in sub_model.components
-            h = hash(rate_matrix(comp), h)
+            h = hash(_model_fingerprint(comp, _UNIFORM_ONE), h)
+        end
+    elseif hasfield(M, :cache)
+        c = getfield(sub_model, :cache)
+        if c isa ReversibleEigenCache
+            Q = c.Q
+            pi_v = c.pi
+            @inbounds for x in Q
+                h = hash(x, h)
+            end
+            @inbounds for v in pi_v
+                h = hash(v, h)
+            end
+        else
+            Q = rate_matrix(sub_model)
+            pi_v = frequencies(sub_model)
+            @inbounds for x in Q
+                h = hash(x, h)
+            end
+            @inbounds for v in pi_v
+                h = hash(v, h)
+            end
         end
     else
         Q = rate_matrix(sub_model)
-        h = hash(Q[1, 2], hash(Q[2, 1], hash(Q[end, end], hash(frequencies(sub_model), h))))
+        pi_v = frequencies(sub_model)
+        @inbounds for x in Q
+            h = hash(x, h)
+        end
+        @inbounds for v in pi_v
+            h = hash(v, h)
+        end
     end
     @inbounds for r in rates
         h = hash(r, h)
@@ -476,6 +639,27 @@ end
         transition_matrix!(view(P_buf, :, 1:ns, c), sub_model, rates[c] * s_v)
     end
     return P_buf
+end
+
+@inline function _compute_branch_P_single!(
+    P_buf::Array{Float64, 3},
+    W::Matrix{Float64},
+    sub_model::M,
+    rates::Vector{Float64},
+    s_v::Float64,
+    nc::Int
+) where {M<:AbstractSubstitutionModel}
+    ns = size(P_buf, 1)
+    if ns > 4 && hasfield(M, :cache)
+        c_eig = getfield(sub_model, :cache)
+        if c_eig isa ReversibleEigenCache
+            @inbounds for c in 1:nc
+                transition_matrix!(view(P_buf, :, 1:ns, c), W, c_eig, rates[c] * s_v)
+            end
+            return P_buf
+        end
+    end
+    return _compute_branch_P_single!(P_buf, sub_model, rates, s_v, nc)
 end
 
 @inline function _compute_branch_P!(
@@ -705,6 +889,157 @@ end
     return false
 end
 
+# Fused 4-state DNA binary kernels that ALSO populate msg1 & msg2 in a single pass
+# (eliminates 3x DRAM round-trip & unconditional rescaling in populate_msgs=true / gradients!)
+@inline function _fuse_bin4_tip_tip_msgs!(
+    dst::Array{Float64, 3},
+    dst_sc::Matrix{Float64},
+    msg1::Array{Float64, 3},
+    msg2::Array{Float64, 3},
+    P1::Array{Float64, 3},
+    st1::Vector{Int32},
+    P2::Array{Float64, 3},
+    st2::Vector{Int32},
+    p_lo::Int,
+    p_hi::Int,
+    nc::Int,
+    track_scale::Bool
+)::Bool
+    min_m = Inf
+    @inbounds for c in 1:nc
+        @simd for p in p_lo:p_hi
+            s1 = st1[p]
+            s2 = st2[p]
+            a1 = P1[1, s1, c]; a2 = P1[2, s1, c]; a3 = P1[3, s1, c]; a4 = P1[4, s1, c]
+            b1 = P2[1, s2, c]; b2 = P2[2, s2, c]; b3 = P2[3, s2, c]; b4 = P2[4, s2, c]
+            msg1[1, p, c] = a1; msg1[2, p, c] = a2; msg1[3, p, c] = a3; msg1[4, p, c] = a4
+            msg2[1, p, c] = b1; msg2[2, p, c] = b2; msg2[3, p, c] = b3; msg2[4, p, c] = b4
+            v1 = a1 * b1; v2 = a2 * b2; v3 = a3 * b3; v4 = a4 * b4
+            dst[1, p, c] = v1; dst[2, p, c] = v2; dst[3, p, c] = v3; dst[4, p, c] = v4
+            mmax = max(max(v1, v2), max(v3, v4))
+            min_m = ifelse(mmax > 0.0, min(min_m, mmax), min_m)
+        end
+    end
+    if min_m < _SCALE_THRESHOLD
+        return _rescale_4_slice!(dst, dst_sc, p_lo, p_hi, nc, true)
+    elseif track_scale
+        @inbounds for c in 1:nc
+            @simd for p in p_lo:p_hi
+                dst_sc[p, c] = 0.0
+            end
+        end
+    end
+    return false
+end
+
+@inline function _fuse_bin4_tip_int_msgs!(
+    dst::Array{Float64, 3},
+    dst_sc::Matrix{Float64},
+    msg1::Array{Float64, 3},
+    msg2::Array{Float64, 3},
+    P1::Array{Float64, 3},
+    st1::Vector{Int32},
+    P2::Array{Float64, 3},
+    ch2::Array{Float64, 3},
+    sc2::Matrix{Float64},
+    p_lo::Int,
+    p_hi::Int,
+    nc::Int,
+    track_scale::Bool
+)::Bool
+    min_m = Inf
+    @inbounds for c in 1:nc
+        q11 = P2[1, 1, c]; q12 = P2[1, 2, c]; q13 = P2[1, 3, c]; q14 = P2[1, 4, c]
+        q21 = P2[2, 1, c]; q22 = P2[2, 2, c]; q23 = P2[2, 3, c]; q24 = P2[2, 4, c]
+        q31 = P2[3, 1, c]; q32 = P2[3, 2, c]; q33 = P2[3, 3, c]; q34 = P2[3, 4, c]
+        q41 = P2[4, 1, c]; q42 = P2[4, 2, c]; q43 = P2[4, 3, c]; q44 = P2[4, 4, c]
+        @simd for p in p_lo:p_hi
+            s1 = st1[p]
+            a1 = P1[1, s1, c]; a2 = P1[2, s1, c]; a3 = P1[3, s1, c]; a4 = P1[4, s1, c]
+            u1 = ch2[1, p, c]; u2 = ch2[2, p, c]; u3 = ch2[3, p, c]; u4 = ch2[4, p, c]
+            b1 = muladd(q11, u1, muladd(q12, u2, muladd(q13, u3, q14 * u4)))
+            b2 = muladd(q21, u1, muladd(q22, u2, muladd(q23, u3, q24 * u4)))
+            b3 = muladd(q31, u1, muladd(q32, u2, muladd(q33, u3, q34 * u4)))
+            b4 = muladd(q41, u1, muladd(q42, u2, muladd(q43, u3, q44 * u4)))
+            msg1[1, p, c] = a1; msg1[2, p, c] = a2; msg1[3, p, c] = a3; msg1[4, p, c] = a4
+            msg2[1, p, c] = b1; msg2[2, p, c] = b2; msg2[3, p, c] = b3; msg2[4, p, c] = b4
+            v1 = a1 * b1; v2 = a2 * b2; v3 = a3 * b3; v4 = a4 * b4
+            dst[1, p, c] = v1; dst[2, p, c] = v2; dst[3, p, c] = v3; dst[4, p, c] = v4
+            mmax = max(max(v1, v2), max(v3, v4))
+            min_m = ifelse(mmax > 0.0, min(min_m, mmax), min_m)
+        end
+    end
+    if track_scale
+        @inbounds for c in 1:nc
+            @simd for p in p_lo:p_hi
+                dst_sc[p, c] = sc2[p, c]
+            end
+        end
+    end
+    if min_m < _SCALE_THRESHOLD
+        return _rescale_4_slice!(dst, dst_sc, p_lo, p_hi, nc, !track_scale)
+    end
+    return false
+end
+
+@inline function _fuse_bin4_int_int_msgs!(
+    dst::Array{Float64, 3},
+    dst_sc::Matrix{Float64},
+    msg1::Array{Float64, 3},
+    msg2::Array{Float64, 3},
+    P1::Array{Float64, 3},
+    ch1::Array{Float64, 3},
+    sc1::Matrix{Float64},
+    P2::Array{Float64, 3},
+    ch2::Array{Float64, 3},
+    sc2::Matrix{Float64},
+    p_lo::Int,
+    p_hi::Int,
+    nc::Int,
+    track_scale::Bool
+)::Bool
+    min_m = Inf
+    @inbounds for c in 1:nc
+        p11 = P1[1, 1, c]; p12 = P1[1, 2, c]; p13 = P1[1, 3, c]; p14 = P1[1, 4, c]
+        p21 = P1[2, 1, c]; p22 = P1[2, 2, c]; p23 = P1[2, 3, c]; p24 = P1[2, 4, c]
+        p31 = P1[3, 1, c]; p32 = P1[3, 2, c]; p33 = P1[3, 3, c]; p34 = P1[3, 4, c]
+        p41 = P1[4, 1, c]; p42 = P1[4, 2, c]; p43 = P1[4, 3, c]; p44 = P1[4, 4, c]
+        q11 = P2[1, 1, c]; q12 = P2[1, 2, c]; q13 = P2[1, 3, c]; q14 = P2[1, 4, c]
+        q21 = P2[2, 1, c]; q22 = P2[2, 2, c]; q23 = P2[2, 3, c]; q24 = P2[2, 4, c]
+        q31 = P2[3, 1, c]; q32 = P2[3, 2, c]; q33 = P2[3, 3, c]; q34 = P2[3, 4, c]
+        q41 = P2[4, 1, c]; q42 = P2[4, 2, c]; q43 = P2[4, 3, c]; q44 = P2[4, 4, c]
+        @simd for p in p_lo:p_hi
+            a1 = ch1[1, p, c]; a2 = ch1[2, p, c]; a3 = ch1[3, p, c]; a4 = ch1[4, p, c]
+            b1 = ch2[1, p, c]; b2 = ch2[2, p, c]; b3 = ch2[3, p, c]; b4 = ch2[4, p, c]
+            m1_1 = muladd(p11, a1, muladd(p12, a2, muladd(p13, a3, p14 * a4)))
+            m1_2 = muladd(p21, a1, muladd(p22, a2, muladd(p23, a3, p24 * a4)))
+            m1_3 = muladd(p31, a1, muladd(p32, a2, muladd(p33, a3, p34 * a4)))
+            m1_4 = muladd(p41, a1, muladd(p42, a2, muladd(p43, a3, p44 * a4)))
+            m2_1 = muladd(q11, b1, muladd(q12, b2, muladd(q13, b3, q14 * b4)))
+            m2_2 = muladd(q21, b1, muladd(q22, b2, muladd(q23, b3, q24 * b4)))
+            m2_3 = muladd(q31, b1, muladd(q32, b2, muladd(q33, b3, q34 * b4)))
+            m2_4 = muladd(q41, b1, muladd(q42, b2, muladd(q43, b3, q44 * b4)))
+            msg1[1, p, c] = m1_1; msg1[2, p, c] = m1_2; msg1[3, p, c] = m1_3; msg1[4, p, c] = m1_4
+            msg2[1, p, c] = m2_1; msg2[2, p, c] = m2_2; msg2[3, p, c] = m2_3; msg2[4, p, c] = m2_4
+            v1 = m1_1 * m2_1; v2 = m1_2 * m2_2; v3 = m1_3 * m2_3; v4 = m1_4 * m2_4
+            dst[1, p, c] = v1; dst[2, p, c] = v2; dst[3, p, c] = v3; dst[4, p, c] = v4
+            mmax = max(max(v1, v2), max(v3, v4))
+            min_m = ifelse(mmax > 0.0, min(min_m, mmax), min_m)
+        end
+    end
+    if track_scale
+        @inbounds for c in 1:nc
+            @simd for p in p_lo:p_hi
+                dst_sc[p, c] = sc1[p, c] + sc2[p, c]
+            end
+        end
+    end
+    if min_m < _SCALE_THRESHOLD
+        return _rescale_4_slice!(dst, dst_sc, p_lo, p_hi, nc, !track_scale)
+    end
+    return false
+end
+
 # ------------------------------------------------------------------------------
 # General-State (ns = 20 AA, ns = 61 Codon) Tip-Aware & Range-Sliced Kernels
 # ------------------------------------------------------------------------------
@@ -762,20 +1097,26 @@ end
     track_scale::Bool
 )::Bool
     min_m = Inf
-    p_len = p_hi - p_lo + 1
-    msg2_v = view(msg2, :, 1:p_len)
+    blk = 256
     @inbounds for c in 1:nc
-        mul!(msg2_v, view(P2, :, 1:ns, c), view(ch2, :, p_lo:p_hi, c))
-        for q in 1:p_len
-            p = p_lo + q - 1
-            s1 = st1[p]
-            mmax = 0.0
-            @simd for s in 1:ns
-                v = P1[s, s1, c] * msg2[s, q]
-                dst[s, p, c] = v
-                mmax = max(mmax, v)
+        P2c = view(P2, :, 1:ns, c)
+        b_lo = p_lo
+        while b_lo <= p_hi
+            b_hi = min(b_lo + blk - 1, p_hi)
+            b_len = b_hi - b_lo + 1
+            mul!(view(msg2, :, 1:b_len), P2c, view(ch2, :, b_lo:b_hi, c))
+            for q in 1:b_len
+                p = b_lo + q - 1
+                s1 = st1[p]
+                mmax = 0.0
+                @simd for s in 1:ns
+                    v = P1[s, s1, c] * msg2[s, q]
+                    dst[s, p, c] = v
+                    mmax = max(mmax, v)
+                end
+                min_m = ifelse(mmax > 0.0, min(min_m, mmax), min_m)
             end
-            min_m = ifelse(mmax > 0.0, min(min_m, mmax), min_m)
+            b_lo = b_hi + 1
         end
     end
     if track_scale
@@ -809,21 +1150,27 @@ end
     track_scale::Bool
 )::Bool
     min_m = Inf
-    p_len = p_hi - p_lo + 1
-    msg1_v = view(msg1, :, 1:p_len)
-    msg2_v = view(msg2, :, 1:p_len)
+    blk = 256
     @inbounds for c in 1:nc
-        mul!(msg1_v, view(P1, :, 1:ns, c), view(ch1, :, p_lo:p_hi, c))
-        mul!(msg2_v, view(P2, :, 1:ns, c), view(ch2, :, p_lo:p_hi, c))
-        for q in 1:p_len
-            p = p_lo + q - 1
-            mmax = 0.0
-            @simd for s in 1:ns
-                v = msg1[s, q] * msg2[s, q]
-                dst[s, p, c] = v
-                mmax = max(mmax, v)
+        P1c = view(P1, :, 1:ns, c)
+        P2c = view(P2, :, 1:ns, c)
+        b_lo = p_lo
+        while b_lo <= p_hi
+            b_hi = min(b_lo + blk - 1, p_hi)
+            b_len = b_hi - b_lo + 1
+            mul!(view(msg1, :, 1:b_len), P1c, view(ch1, :, b_lo:b_hi, c))
+            mul!(view(msg2, :, 1:b_len), P2c, view(ch2, :, b_lo:b_hi, c))
+            for q in 1:b_len
+                p = b_lo + q - 1
+                mmax = 0.0
+                @simd for s in 1:ns
+                    v = msg1[s, q] * msg2[s, q]
+                    dst[s, p, c] = v
+                    mmax = max(mmax, v)
+                end
+                min_m = ifelse(mmax > 0.0, min(min_m, mmax), min_m)
             end
-            min_m = ifelse(mmax > 0.0, min(min_m, mmax), min_m)
+            b_lo = b_hi + 1
         end
     end
     if track_scale
@@ -1023,7 +1370,17 @@ end
                 end
             end
         end
-        return _rescale_4_slice!(dst_p, dst_sc, p_lo, p_hi, nc, !track_scale)
+        min_m = Inf
+        @inbounds for c in 1:nc
+            @simd for p in p_lo:p_hi
+                mmax = max(max(dst_p[1, p, c], dst_p[2, p, c]), max(dst_p[3, p, c], dst_p[4, p, c]))
+                min_m = ifelse(mmax > 0.0, min(min_m, mmax), min_m)
+            end
+        end
+        if min_m < _SCALE_THRESHOLD
+            return _rescale_4_slice!(dst_p, dst_sc, p_lo, p_hi, nc, !track_scale)
+        end
+        return false
     end
 
     p_len = p_hi - p_lo + 1
@@ -1066,7 +1423,19 @@ end
             end
         end
     end
-    return _rescale_gen_slice!(dst_p, dst_sc, p_lo, p_hi, ns, nc, !track_scale)
+    min_m = Inf
+    @inbounds for c in 1:nc, p in p_lo:p_hi
+        mmax = 0.0
+        for s in 1:ns
+            v = dst_p[s, p, c]
+            if v > mmax; mmax = v; end
+        end
+        min_m = ifelse(mmax > 0.0, min(min_m, mmax), min_m)
+    end
+    if min_m < _SCALE_THRESHOLD
+        return _rescale_gen_slice!(dst_p, dst_sc, p_lo, p_hi, ns, nc, !track_scale)
+    end
+    return false
 end
 
 function _prune_and_root_range!(
@@ -1136,6 +1505,28 @@ function _prune_and_root_range!(
             end
         elseif !populate_msgs
             if _fuse_multi_fp64_range!(dst_p, dst_sc, ch, cache, p_lo, p_hi, local_scaled, msg1)
+                local_scaled = true
+            end
+        elseif nch == 2 && ns == 4
+            c1 = ch[1]
+            c2 = ch[2]
+            t1 = (c1 <= nt) && cache.tip_is_compact[c1]
+            t2 = (c2 <= nt) && cache.tip_is_compact[c2]
+            P1 = cache.P_bufs[c1]; P2 = cache.P_bufs[c2]
+            m1 = cache.msg_bufs[c1]; m2 = cache.msg_bufs[c2]
+            did_sc = if t1 && t2
+                _fuse_bin4_tip_tip_msgs!(dst_p, dst_sc, m1, m2, P1, cache.tip_states[c1], P2, cache.tip_states[c2], p_lo, p_hi, nc, local_scaled)
+            elseif t1
+                s2 = cache.active_slot[c2]
+                _fuse_bin4_tip_int_msgs!(dst_p, dst_sc, m1, m2, P1, cache.tip_states[c1], P2, cache.partials[c2][s2], cache.cum_scales[c2][s2], p_lo, p_hi, nc, local_scaled)
+            elseif t2
+                s1 = cache.active_slot[c1]
+                _fuse_bin4_tip_int_msgs!(dst_p, dst_sc, m2, m1, P2, cache.tip_states[c2], P1, cache.partials[c1][s1], cache.cum_scales[c1][s1], p_lo, p_hi, nc, local_scaled)
+            else
+                s1 = cache.active_slot[c1]; s2 = cache.active_slot[c2]
+                _fuse_bin4_int_int_msgs!(dst_p, dst_sc, m1, m2, P1, cache.partials[c1][s1], cache.cum_scales[c1][s1], P2, cache.partials[c2][s2], cache.cum_scales[c2][s2], p_lo, p_hi, nc, local_scaled)
+            end
+            if did_sc
                 local_scaled = true
             end
         else
@@ -1216,8 +1607,103 @@ function _prune_and_root_range!(
         end
     end
 
-    # Full log-scaled root contraction (and cat_post population for O(N) gradients!)
+    # Fast 1-log scaled root contraction when !populate_msgs (no cat_ll/cat_post/pat_ll writes!)
     root_sc = cache.cum_scales[r][cache.active_slot[r]]
+    if !populate_msgs && !is_mix
+        partial_ll = 0.0
+        pi_v = pi_single::Vector{Float64}
+        if ns == 4 && nc == 4
+            pi1 = pi_v[1]; pi2 = pi_v[2]; pi3 = pi_v[3]; pi4 = pi_v[4]
+            w1 = weights[1]; w2 = weights[2]; w3 = weights[3]; w4 = weights[4]
+            @inbounds for p in p_lo:p_hi
+                s1 = muladd(pi1, root_p[1, p, 1], muladd(pi2, root_p[2, p, 1], muladd(pi3, root_p[3, p, 1], pi4 * root_p[4, p, 1])))
+                s2 = muladd(pi1, root_p[1, p, 2], muladd(pi2, root_p[2, p, 2], muladd(pi3, root_p[3, p, 2], pi4 * root_p[4, p, 2])))
+                s3 = muladd(pi1, root_p[1, p, 3], muladd(pi2, root_p[2, p, 3], muladd(pi3, root_p[3, p, 3], pi4 * root_p[4, p, 3])))
+                s4 = muladd(pi1, root_p[1, p, 4], muladd(pi2, root_p[2, p, 4], muladd(pi3, root_p[3, p, 4], pi4 * root_p[4, p, 4])))
+                sc1 = root_sc[p, 1]; sc2 = root_sc[p, 2]; sc3 = root_sc[p, 3]; sc4 = root_sc[p, 4]
+                if sc1 == sc2 && sc1 == sc3 && sc1 == sc4
+                    tot = muladd(w1, s1, muladd(w2, s2, muladd(w3, s3, w4 * s4)))
+                    tot > 0.0 || return (-Inf, local_scaled)
+                    partial_ll += pat_w[p] * (sc1 + log(tot))
+                else
+                    sc_max = max(max(sc1, sc2), max(sc3, sc4))
+                    tot = (s1 > 0.0 ? w1 * s1 * (sc1 == sc_max ? 1.0 : exp(sc1 - sc_max)) : 0.0) +
+                          (s2 > 0.0 ? w2 * s2 * (sc2 == sc_max ? 1.0 : exp(sc2 - sc_max)) : 0.0) +
+                          (s3 > 0.0 ? w3 * s3 * (sc3 == sc_max ? 1.0 : exp(sc3 - sc_max)) : 0.0) +
+                          (s4 > 0.0 ? w4 * s4 * (sc4 == sc_max ? 1.0 : exp(sc4 - sc_max)) : 0.0)
+                    if tot > 0.0
+                        partial_ll += pat_w[p] * (sc_max + log(tot))
+                    else
+                        # Extreme underflow safeguard: exact per-category log-sum-exp
+                        l1 = s1 > 0.0 ? log(w1) + log(s1) + sc1 : -Inf
+                        l2 = s2 > 0.0 ? log(w2) + log(s2) + sc2 : -Inf
+                        l3 = s3 > 0.0 ? log(w3) + log(s3) + sc3 : -Inf
+                        l4 = s4 > 0.0 ? log(w4) + log(s4) + sc4 : -Inf
+                        lm = max(max(l1, l2), max(l3, l4))
+                        isfinite(lm) || return (-Inf, local_scaled)
+                        partial_ll += pat_w[p] * (lm + log(exp(l1 - lm) + exp(l2 - lm) + exp(l3 - lm) + exp(l4 - lm)))
+                    end
+                end
+            end
+            return (partial_ll, local_scaled)
+        elseif nc == 1
+            @inbounds for p in p_lo:p_hi
+                s = 0.0
+                @simd for i in 1:ns
+                    s += pi_v[i] * root_p[i, p, 1]
+                end
+                s > 0.0 || return (-Inf, local_scaled)
+                partial_ll += pat_w[p] * (log(s) + root_sc[p, 1])
+            end
+            return (partial_ll, local_scaled)
+        else
+            @inbounds for p in p_lo:p_hi
+                sc0 = root_sc[p, 1]
+                sc_max = sc0
+                same_sc = true
+                for c in 2:nc
+                    scc = root_sc[p, c]
+                    if scc != sc0; same_sc = false; end
+                    if scc > sc_max; sc_max = scc; end
+                end
+                tot = 0.0
+                for c in 1:nc
+                    s = 0.0
+                    @simd for i in 1:ns
+                        s += pi_v[i] * root_p[i, p, c]
+                    end
+                    if s > 0.0
+                        scc = root_sc[p, c]
+                        tot += weights[c] * s * (same_sc || scc == sc_max ? 1.0 : exp(scc - sc_max))
+                    end
+                end
+                if tot > 0.0
+                    partial_ll += pat_w[p] * (sc_max + log(tot))
+                else
+                    lm = -Inf
+                    for c in 1:nc
+                        s = 0.0
+                        @simd for i in 1:ns; s += pi_v[i] * root_p[i, p, c]; end
+                        lc = s > 0.0 ? (log(weights[c]) + log(s) + root_sc[p, c]) : -Inf
+                        if lc > lm; lm = lc; end
+                    end
+                    isfinite(lm) || return (-Inf, local_scaled)
+                    se = 0.0
+                    for c in 1:nc
+                        s = 0.0
+                        @simd for i in 1:ns; s += pi_v[i] * root_p[i, p, c]; end
+                        if s > 0.0
+                            se += exp(log(weights[c]) + log(s) + root_sc[p, c] - lm)
+                        end
+                    end
+                    partial_ll += pat_w[p] * (lm + log(se))
+                end
+            end
+            return (partial_ll, local_scaled)
+        end
+    end
+
+    # Full log-scaled root contraction (and cat_post population for O(N) gradients!)
     cat_ll = cache.cat_loglik
     cat_post = cache.cat_post
     pat_ll = cache.pattern_ll
@@ -1301,12 +1787,12 @@ function tree_loglikelihood!(
     populate_msgs::Bool = false
 ) where {M<:AbstractSubstitutionModel}
     is_mix = sub_model isa MixtureSubstitutionModel
-    models = is_mix ? first(_expand_rate_components(sub_model, rate_model)) : nothing
-    rates, weights = if is_mix
-        _, r_m, w_m = _expand_rate_components(sub_model, rate_model)
-        r_m, w_m
+    models = nothing
+    if is_mix
+        models, rates, weights = _expand_rate_components(sub_model, rate_model)
     else
-        category_rates(rate_model), category_weights(rate_model)
+        rates = category_rates(rate_model)
+        weights = category_weights(rate_model)
     end
     nc = cache.ncats
     length(rates) == nc || error("Cache ncats ($nc) != model effective ncats ($(length(rates)))")
@@ -1328,12 +1814,14 @@ function tree_loglikelihood!(
     end
 
     # 1. Zero-allocation dirty postorder traversal + cached transition probability matrices!
-    dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, force_full)
+    need_full_post = model_changed || !cache.partials_valid
+    dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, need_full_post)
     last_P = cache.last_P_subs
     nt_avail = cache.threaded ? Threads.nthreads() : 1
     n_dirty = length(dirty_nodes)
-    work_est = n_dirty * np * nc * ns
-    do_thr_prune = (nt_avail > 1 && np >= 128 && work_est >= 40_000)
+    work_est = ns > 4 ? (n_dirty * np * nc * ns * (ns ÷ 4)) : (n_dirty * np * nc * ns)
+    min_np_thr = ns > 4 ? 32 : 128
+    do_thr_prune = (nt_avail > 1 && np >= min_np_thr && work_est >= 40_000)
     do_thr_P = (nt_avail > 1 && ns >= 20 && n_dirty >= 6)
 
     # Single BLAS.set_num_threads(1) guard covering BOTH threaded P_bufs AND threaded pruning!
@@ -1363,20 +1851,28 @@ function tree_loglikelihood!(
                 end
             end
             if n_db >= 6
-                Threads.@threads :static for idx in 1:n_db
-                    @inbounds begin
-                        v = dirty_br[idx]
-                        sv = cache.subs_buf[v]
-                        P_v = cache.P_bufs[v]
+                n_wP = min(nt_avail, n_db)
+                while length(cache.W_thr) < n_wP
+                    push!(cache.W_thr, Matrix{Float64}(undef, ns == 4 ? 0 : ns, ns == 4 ? 0 : ns))
+                end
+                Threads.@threads :static for tid in 1:n_wP
+                    local idx_lo = ((tid - 1) * n_db) ÷ n_wP + 1
+                    local idx_hi = (tid * n_db) ÷ n_wP
+                    local W_tid = cache.W_thr[tid]
+                    @inbounds for idx in idx_lo:idx_hi
+                        local v_t = dirty_br[idx]
+                        local sv_t = cache.subs_buf[v_t]
+                        local P_vt = cache.P_bufs[v_t]
                         if is_mix
-                            _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
+                            _compute_branch_P!(P_vt, models::Vector{AbstractSubstitutionModel}, rates, sv_t, nc)
                         else
-                            _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+                            _compute_branch_P_single!(P_vt, W_tid, sub_model, rates, sv_t, nc)
                         end
-                        last_P[v] = sv
+                        last_P[v_t] = sv_t
                     end
                 end
             else
+                W_seq = cache.W_thr[1]
                 @inbounds for idx in 1:n_db
                     v = dirty_br[idx]
                     sv = cache.subs_buf[v]
@@ -1384,12 +1880,13 @@ function tree_loglikelihood!(
                     if is_mix
                         _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
                     else
-                        _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+                        _compute_branch_P_single!(P_v, W_seq, sub_model, rates, sv, nc)
                     end
                     last_P[v] = sv
                 end
             end
         else
+            W_seq2 = cache.W_thr[1]
             @inbounds for u in dirty_nodes
                 cache.active_slot[u] = 3 - cache.active_slot[u]
                 for v in tree.children[u]
@@ -1403,7 +1900,7 @@ function tree_loglikelihood!(
                         if is_mix
                             _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)
                         else
-                            _compute_branch_P_single!(P_v, sub_model, rates, sv, nc)
+                            _compute_branch_P_single!(P_v, W_seq2, sub_model, rates, sv, nc)
                         end
                         last_P[v] = sv
                     end
@@ -1415,7 +1912,8 @@ function tree_loglikelihood!(
         start_scaled = cache.any_scaled
 
         if do_thr_prune
-            n_workers = min(nt_avail, max(1, np ÷ 64))
+            min_blk = ns > 4 ? 16 : 64
+            n_workers = min(nt_avail, max(1, np ÷ min_blk))
             if length(cache.local_ll) < n_workers
                 resize!(cache.local_ll, n_workers)
                 resize!(cache.worker_scaled, n_workers)
@@ -1468,6 +1966,7 @@ function tree_loglikelihood!(
     end
 
     clear_dirty!(tree)
+    cache.partials_valid = true
     cache.last_loglik = total_ll
     return total_ll
 end
@@ -1478,9 +1977,10 @@ function tree_loglikelihood(
     tree::AbstractPhyloTree,
     sub_model::AbstractSubstitutionModel,
     rate_model::AbstractRateModel = UniformRates(),
-    clock::AbstractClockModel = NoClock()
+    clock::AbstractClockModel = NoClock();
+    threaded::Bool = true
 )
-    cache = TreeLikelihoodCache(aln, tree, sub_model, rate_model)
+    cache = TreeLikelihoodCache(aln, tree, sub_model, rate_model; threaded=threaded)
     return tree_loglikelihood!(cache, tree, sub_model, rate_model, clock; force_full=true)
 end
 
@@ -1510,7 +2010,7 @@ function partitioned_loglikelihood(
             tr_k = trees isa AbstractPhyloTree ? copy(trees) : trees[k]
             ck_k = clocks isa AbstractClockModel ? clocks : clocks[k]
             rm_k = mults[k] == 1.0 ? rate_models[k] : _scale_rate_model(rate_models[k], mults[k])
-            lls[k] = tree_loglikelihood(pa.partitions[k], tr_k, sub_models[k], rm_k, ck_k)
+            lls[k] = tree_loglikelihood(pa.partitions[k], tr_k, sub_models[k], rm_k, ck_k; threaded=false)
         end
     else
         for k in 1:K

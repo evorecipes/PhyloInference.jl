@@ -1129,6 +1129,100 @@ function _evaluate_tree_and_rates_incremental!(dag::ModelDAG, tree_name::Symbol,
     return dag
 end
 
+# Concrete function barriers eliminating dynamic dispatch on AbstractFitchAttachCache
+function _fitch_score_full_barrier!(
+    cand_logw::Vector{Float64},
+    fc::AbstractFitchAttachCache,
+    u::Int,
+    cand_nodes::Vector{Int},
+    cand_is_root::Vector{Bool},
+    ncand::Int,
+    orig_idx::Int,
+    gamma::Float64
+)::Float64
+    max_lw = -Inf
+    @inbounds for j in 1:ncand
+        df = _bitplane_fitch_attach_delta(fc, u, cand_nodes[j], cand_is_root[j])
+        lw = cand_logw[j] - gamma * df
+        cand_logw[j] = lw
+        (j != orig_idx && lw > max_lw) && (max_lw = lw)
+    end
+    return max_lw
+end
+
+function _fitch_score_topk_barrier!(
+    top_logw::Vector{Float64},
+    fc::AbstractFitchAttachCache,
+    u::Int,
+    top_idx::Vector{Int},
+    cand_nodes::Vector{Int},
+    cand_is_root::Vector{Bool},
+    cand_dist::Vector{Float64},
+    K_top::Int,
+    pos_orig::Int,
+    beta::Float64,
+    gamma::Float64
+)::Float64
+    max_lw = -Inf
+    @inbounds for m in 1:K_top
+        j = top_idx[m]
+        df = _bitplane_fitch_attach_delta(fc, u, cand_nodes[j], cand_is_root[j])
+        lw = -beta * cand_dist[j] - gamma * df
+        top_logw[m] = lw
+        (m != pos_orig && lw > max_lw) && (max_lw = lw)
+    end
+    return max_lw
+end
+
+# Zero-alloc O(ncand + K_top^2 log ncand) exact deterministic top-K selection by (cand_dist[j], cand_nodes[j])
+function _select_top_k_indices!(
+    top_idx::Vector{Int},
+    cand_dist::Vector{Float64},
+    cand_nodes::Vector{Int},
+    ncand::Int,
+    K_top::Int
+)
+    resize!(top_idx, K_top)
+    len = 0
+    @inbounds for j in 1:ncand
+        dj = cand_dist[j]
+        nj = cand_nodes[j]
+        if len < K_top
+            len += 1
+            pos = len
+            while pos > 1
+                prev = top_idx[pos - 1]
+                dp = cand_dist[prev]
+                if dj < dp || (dj == dp && nj < cand_nodes[prev])
+                    top_idx[pos] = prev
+                    pos -= 1
+                else
+                    break
+                end
+            end
+            top_idx[pos] = j
+        else
+            worst = top_idx[K_top]
+            dw = cand_dist[worst]
+            if dj < dw || (dj == dw && nj < cand_nodes[worst])
+                pos = K_top
+                while pos > 1
+                    prev = top_idx[pos - 1]
+                    dp = cand_dist[prev]
+                    if dj < dp || (dj == dp && nj < cand_nodes[prev])
+                        top_idx[pos] = prev
+                        pos -= 1
+                    else
+                        break
+                    end
+                end
+                top_idx[pos] = j
+            end
+        end
+    end
+    return top_idx
+end
+
 function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
     tr = dag[op.tree_name]::TimeTree
@@ -1200,13 +1294,7 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
     if op.full_fitch && op.fitch_bp !== nothing
         fc = op.fitch_bp::AbstractFitchAttachCache
         _fitch_prepare_pruned!(fc, tr, u, p, s, r_pruned)
-        max_lw = -Inf
-        @inbounds for j in 1:ncand
-            df = _bitplane_fitch_attach_delta(fc, u, op.cand_nodes[j], op.cand_is_root[j])
-            lw = op.cand_logw[j] - op.zanella_gamma * df
-            op.cand_logw[j] = lw
-            (j != orig_idx && lw > max_lw) && (max_lw = lw)
-        end
+        max_lw = _fitch_score_full_barrier!(op.cand_logw, fc, u, op.cand_nodes, op.cand_is_root, ncand, orig_idx, op.zanella_gamma)
         eps = op.eps_uniform
         if eps > 0.0 && rand(rng) < eps
             k_u = rand(rng, 1:(ncand - 1))
@@ -1235,10 +1323,7 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
         log_q_edge_fwd = log(q_fwd); log_q_edge_rev = log(q_rev)
     elseif op.zanella_k >= 2 && op.fitch_bp !== nothing && rand(rng) < op.zanella_prob
         K_top = min(op.zanella_k, ncand)
-        empty!(op.top_idx)
-        for j in 1:ncand; push!(op.top_idx, j); end
-        sort!(op.top_idx; by = j -> (op.cand_dist[j], op.cand_nodes[j]))
-        resize!(op.top_idx, K_top)
+        _select_top_k_indices!(op.top_idx, op.cand_dist, op.cand_nodes, ncand, K_top)
 
         pos_orig = 0
         @inbounds for m in 1:K_top
@@ -1250,14 +1335,7 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
         _fitch_prepare_pruned!(fc, tr, u, p, s, r_pruned)
 
         resize!(op.top_logw, K_top)
-        max_lw = -Inf
-        @inbounds for m in 1:K_top
-            j = op.top_idx[m]
-            df = _bitplane_fitch_attach_delta(fc, u, op.cand_nodes[j], op.cand_is_root[j])
-            lw = -op.beta * op.cand_dist[j] - op.zanella_gamma * df
-            op.top_logw[m] = lw
-            (m != pos_orig && lw > max_lw) && (max_lw = lw)
-        end
+        max_lw = _fitch_score_topk_barrier!(op.top_logw, fc, u, op.top_idx, op.cand_nodes, op.cand_is_root, op.cand_dist, K_top, pos_orig, op.beta, op.zanella_gamma)
 
         sum_fwd = 0.0
         @inbounds for m in 1:K_top
@@ -1424,7 +1502,13 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
         if g == 0
             _swap_node_ids!(tr, s, r); sync_branch_lengths!(tr); mark_all_dirty!(tr)
         else
-            sync_branch_lengths!(tr); mark_dirty_to_root!(tr, p); mark_dirty_to_root!(tr, g)
+            @inbounds begin
+                tr.branch_length[s] = tr.node_heights[g] - tr.node_heights[s]
+                tr.branch_length[p] = tr.node_heights[pv_new] - h_new
+                tr.branch_length[v_new] = h_new - tr.node_heights[v_new]
+                tr.branch_length[u] = h_new - h_u
+            end
+            mark_dirty_to_root!(tr, p); mark_dirty_to_root!(tr, g)
         end
     end
 

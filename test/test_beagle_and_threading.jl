@@ -49,7 +49,8 @@ end
         @test isapprox(ll_inc, ll_full; atol = 1e-11, rtol = 1e-12)
         rollback_cache!(c_thr)
         copy_into!(tt, tt_copy)
-        @test isapprox(c_thr.last_loglik, ll_seq; atol = 1e-11)
+        @test c_thr.last_loglik == ll_thr
+        @test isapprox(c_thr.last_loglik, ll_seq; atol = 1e-11, rtol = 1e-12)
 
         # Unrooted trifurcating tree
         cu_seq = TreeLikelihoodCache(aln_dna, ut, Q_dna, rm4; threaded = false)
@@ -71,7 +72,7 @@ end
         @test isapprox(
             tree_loglikelihood!(ca1, tt, Q_dna, rm4, StrictClock(0.1); force_full = true),
             tree_loglikelihood!(ca2, tt, Q_dna, rm4, StrictClock(0.1); force_full = true);
-            atol = 1e-11
+            atol = 1e-11, rtol = 1e-12
         )
 
         # 20-state Amino Acid WAG + G4

@@ -157,7 +157,7 @@ end
 function _avmvn_read_z!(z::Vector{Float64}, op::AVMVNOperator, dag::ModelDAG)::Bool
     np = length(op.param_names)
     @inbounds for k in 1:np
-        x = Float64(dag[op.param_names[k]])
+        x = Float64(dag[op.param_names[k]])::Float64
         t = op.transforms[k]
         if t == _AVMVN_LOG
             (x > 0.0 && isfinite(x)) || return false
@@ -578,7 +578,7 @@ function _scblock_read_z!(z::Vector{Float64}, op::StructuredCoalescentBlockOpera
             end
         else
             k = off
-            x = Float64(dag[nm])
+            x = Float64(dag[nm])::Float64
             t = op.transforms[k]
             if t == _AVMVN_LOG
                 (x > 0.0 && isfinite(x)) || return false
@@ -652,21 +652,42 @@ function step_operator!(op::StructuredCoalescentBlockOperator, dag::ModelDAG, rn
 
     _scblock_read_z!(z_curr, op, dag) || return false
 
-    # Local subgraph log-density (exact invariant complement: all other nodes untouched!)
-    lp_curr = 0.0
-    @inbounds for sym in op.stoch_eval_syms
-        lp_curr += (dag.nodes[sym]::StochasticNode).logp
-    end
-
     n_p = length(op.param_names)
     n_det = length(op.det_eval_syms)
     n_st = length(op.stoch_eval_syms)
+    n_ev = length(op.eval_order)
+
+    # Hoist DAG node lookups outside the 1:op.n_inner loop (zero Dict lookups per inner step!)
+    p_nodes = Vector{StochasticNode}(undef, n_p)
+    @inbounds for i in 1:n_p
+        p_nodes[i] = dag.nodes[op.param_names[i]]::StochasticNode
+    end
+    det_nodes = Vector{DeterministicNode}(undef, n_det)
+    @inbounds for i in 1:n_det
+        det_nodes[i] = dag.nodes[op.det_eval_syms[i]]::DeterministicNode
+    end
+    st_nodes = Vector{StochasticNode}(undef, n_st)
+    lp_curr = 0.0
+    @inbounds for i in 1:n_st
+        snd = dag.nodes[op.stoch_eval_syms[i]]::StochasticNode
+        st_nodes[i] = snd
+        lp_curr += snd.logp
+    end
+    eval_nodes = Vector{AbstractDAGNode}(undef, n_ev)
+    @inbounds for i in 1:n_ev
+        eval_nodes[i] = dag.nodes[op.eval_order[i]]
+    end
 
     # Local O(1) rollback slots (no TimeTree copy, no TreeLikelihoodCache checkpoint!)
     saved_pvals = Vector{Any}(undef, n_p)
     saved_dvals = Vector{Any}(undef, n_det)
     saved_lps = Vector{Float64}(undef, n_st)
     saved_dists = Vector{Any}(undef, n_st)
+    # Reusable proposal vector buffers (allocated once, refreshed only on accept -> alias-safe!)
+    prop_vecs = Vector{Union{Nothing, Vector{Float64}}}(undef, n_p)
+    @inbounds for p_i in 1:n_p
+        prop_vecs[p_i] = op.is_vector[p_i] ? Vector{Float64}(undef, op.lengths[p_i]) : nothing
+    end
 
     any_acc = false
     for _ in 1:op.n_inner
@@ -717,25 +738,24 @@ function step_operator!(op::StructuredCoalescentBlockOperator, dag::ModelDAG, rn
 
         # Save local subgraph state
         @inbounds for i in 1:n_p
-            saved_pvals[i] = dag.nodes[op.param_names[i]].value
+            saved_pvals[i] = p_nodes[i].value
         end
         @inbounds for i in 1:n_det
-            saved_dvals[i] = dag.nodes[op.det_eval_syms[i]].value
+            saved_dvals[i] = det_nodes[i].value
         end
         @inbounds for i in 1:n_st
-            snd = dag.nodes[op.stoch_eval_syms[i]]::StochasticNode
+            snd = st_nodes[i]
             saved_lps[i] = snd.logp
             saved_dists[i] = snd.last_dist
         end
 
         # Write proposed parameter values
         @inbounds for p_i in 1:n_p
-            nm = op.param_names[p_i]
             off = op.offsets[p_i]
             len = op.lengths[p_i]
-            nd = dag.nodes[nm]::StochasticNode
+            nd = p_nodes[p_i]
             if op.is_vector[p_i]
-                v_new = Vector{Float64}(undef, len)
+                v_new = prop_vecs[p_i]::Vector{Float64}
                 for j in 1:len
                     k = off + j - 1
                     t = op.transforms[k]
@@ -766,8 +786,8 @@ function step_operator!(op::StructuredCoalescentBlockOperator, dag::ModelDAG, rn
         # Evaluate ONLY local demographic/structured-coalescent subgraph (ZERO pruning!)
         lp_prop = 0.0
         ok_eval = true
-        for sym in op.eval_order
-            nd = dag.nodes[sym]
+        @inbounds for i in 1:n_ev
+            nd = eval_nodes[i]
             if nd isa DeterministicNode
                 nd.value = nd.fn(dag)
                 nd.dirty = false
@@ -788,21 +808,27 @@ function step_operator!(op::StructuredCoalescentBlockOperator, dag::ModelDAG, rn
             any_acc = true
             lp_curr = lp_prop
             copyto!(z_curr, z_prop)
+            # Allocate fresh proposal vector only on accept so accepted value is never aliased
+            @inbounds for p_i in 1:n_p
+                if op.is_vector[p_i]
+                    prop_vecs[p_i] = Vector{Float64}(undef, op.lengths[p_i])
+                end
+            end
             op.adapt && _scblock_welford_update!(op, z_curr)
         else
             # Local O(1) rollback
             @inbounds for i in 1:n_p
-                pnd = dag.nodes[op.param_names[i]]::StochasticNode
+                pnd = p_nodes[i]
                 pnd.value = saved_pvals[i]
                 pnd.dirty = false
             end
             @inbounds for i in 1:n_det
-                dnd = dag.nodes[op.det_eval_syms[i]]::DeterministicNode
+                dnd = det_nodes[i]
                 dnd.value = saved_dvals[i]
                 dnd.dirty = false
             end
             @inbounds for i in 1:n_st
-                snd = dag.nodes[op.stoch_eval_syms[i]]::StochasticNode
+                snd = st_nodes[i]
                 snd.logp = saved_lps[i]
                 snd.last_dist = saved_dists[i]
                 snd.dirty = false

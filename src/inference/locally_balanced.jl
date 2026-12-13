@@ -149,14 +149,21 @@ end
     return (0, cnt)
 end
 
-@inline function _apply_narrow_swap!(tr::TimeTree, p::Int, g::Int, c::Int, aunt::Int)
+@inline function _apply_narrow_swap!(tr::TimeTree, p::Int, g::Int, c::Int, aunt::Int; update_bl::Bool = true, mark_dirty::Bool = true)
     _replace_child!(tr.children, p, c, aunt)
     _replace_child!(tr.children, g, aunt, c)
-    tr.parent[aunt] = p
-    tr.parent[c] = g
-    sync_branch_lengths!(tr)
-    mark_dirty_to_root!(tr, p)
-    mark_dirty_to_root!(tr, g)
+    @inbounds begin
+        tr.parent[aunt] = p
+        tr.parent[c] = g
+        if update_bl
+            tr.branch_length[aunt] = tr.node_heights[p] - tr.node_heights[aunt]
+            tr.branch_length[c] = tr.node_heights[g] - tr.node_heights[c]
+        end
+    end
+    if mark_dirty
+        mark_dirty_to_root!(tr, p)
+        mark_dirty_to_root!(tr, g)
+    end
     return tr
 end
 
@@ -229,20 +236,19 @@ function step_operator!(op::InformedNarrowExchangeOperator, dag::ModelDAG, rng::
         # If no alignment (e.g., prior-only model), fall back to uniform scores (s = 0)
         sx = fc === nothing ? 0.0 : -fitch_parsimony_score!(fc, tr)
 
-        # Evaluate y1 (swap c1 <-> aunt)
-        _apply_narrow_swap!(tr, p, g, c1, aunt)
+        # Evaluate y1 (swap c1 <-> aunt; Fitch ignores branch lengths and dirty flags)
+        _apply_narrow_swap!(tr, p, g, c1, aunt; update_bl=false, mark_dirty=false)
         s1 = fc === nothing ? 0.0 : -fitch_parsimony_score!(fc, tr)
         E_1 = _count_eligible_narrow(tr)
         # Undo y1 -> x
-        _apply_narrow_swap!(tr, p, g, aunt, c1)
+        _apply_narrow_swap!(tr, p, g, aunt, c1; update_bl=false, mark_dirty=false)
 
         # Evaluate y2 (swap c2 <-> aunt)
-        _apply_narrow_swap!(tr, p, g, c2, aunt)
+        _apply_narrow_swap!(tr, p, g, c2, aunt; update_bl=false, mark_dirty=false)
         s2 = fc === nothing ? 0.0 : -fitch_parsimony_score!(fc, tr)
         E_2 = _count_eligible_narrow(tr)
-        # Undo y2 -> x (and clear dirty flags since we haven't checkpointed yet)
-        _apply_narrow_swap!(tr, p, g, aunt, c2)
-        clear_dirty!(tr)
+        # Undo y2 -> x
+        _apply_narrow_swap!(tr, p, g, aunt, c2; update_bl=false, mark_dirty=false)
 
         # Forward probabilities q_p(y1|x), q_p(y2|x) using g(t) = sqrt(t)
         lw1_x = _lb_log_weight(s1, sx, op.beta)
@@ -357,13 +363,17 @@ function InformedUnrootedNNIOperator(
     return InformedUnrootedNNIOperator(tree_name, surrogate, Float64(beta), Float64(weight), OperatorStats(), nothing)
 end
 
-@inline function _apply_unrooted_nni!(tr::UnrootedTree, u::Int, p::Int, c::Int, sib::Int)
+@inline function _apply_unrooted_nni!(tr::UnrootedTree, u::Int, p::Int, c::Int, sib::Int; mark_dirty::Bool = true)
     _replace_child!(tr.children, u, c, sib)
     _replace_child!(tr.children, p, sib, c)
-    tr.parent[sib] = u
-    tr.parent[c] = p
-    mark_dirty_to_root!(tr, u)
-    mark_dirty_to_root!(tr, p)
+    @inbounds begin
+        tr.parent[sib] = u
+        tr.parent[c] = p
+    end
+    if mark_dirty
+        mark_dirty_to_root!(tr, u)
+        mark_dirty_to_root!(tr, p)
+    end
     return tr
 end
 
@@ -378,11 +388,25 @@ function step_operator!(op::InformedUnrootedNNIOperator, dag::ModelDAG, rng::Abs
     p = tr.parent[u]
     length(tr.children[u]) == 2 || return false
     c1, c2 = tr.children[u][1], tr.children[u][2]
-    # Pick a canonical other child `sib` of `p` (uniformly if trifurcating root, deterministic if binary)
-    other_ch = Int[x for x in tr.children[p] if x != u]
-    isempty(other_ch) && return false
-    # Fix one `sib` uniformly from `other_ch` (same count on both sides of the move!)
-    sib = other_ch[rand(rng, 1:length(other_ch))]
+    # Pick a canonical other child `sib` of `p` (zero-alloc)
+    ch_p = tr.children[p]
+    n_other = 0
+    @inbounds for x in ch_p
+        x != u && (n_other += 1)
+    end
+    n_other == 0 && return false
+    k_pick = n_other == 1 ? 1 : rand(rng, 1:n_other)
+    sib = 0
+    seen_o = 0
+    @inbounds for x in ch_p
+        if x != u
+            seen_o += 1
+            if seen_o == k_pick
+                sib = x
+                break
+            end
+        end
+    end
 
     lj_x = logjoint(dag)
 
@@ -396,14 +420,13 @@ function step_operator!(op::InformedUnrootedNNIOperator, dag::ModelDAG, rng::Abs
         fc = op.fitch_cache
         sx = fc === nothing ? 0.0 : -fitch_parsimony_score!(fc, tr)
 
-        _apply_unrooted_nni!(tr, u, p, c1, sib)
+        _apply_unrooted_nni!(tr, u, p, c1, sib; mark_dirty=false)
         s1 = fc === nothing ? 0.0 : -fitch_parsimony_score!(fc, tr)
-        _apply_unrooted_nni!(tr, u, p, sib, c1)
+        _apply_unrooted_nni!(tr, u, p, sib, c1; mark_dirty=false)
 
-        _apply_unrooted_nni!(tr, u, p, c2, sib)
+        _apply_unrooted_nni!(tr, u, p, c2, sib; mark_dirty=false)
         s2 = fc === nothing ? 0.0 : -fitch_parsimony_score!(fc, tr)
-        _apply_unrooted_nni!(tr, u, p, sib, c2)
-        clear_dirty!(tr)
+        _apply_unrooted_nni!(tr, u, p, sib, c2; mark_dirty=false)
 
         lw1_x = _lb_log_weight(s1, sx, op.beta)
         lw2_x = _lb_log_weight(s2, sx, op.beta)

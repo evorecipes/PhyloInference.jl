@@ -24,6 +24,16 @@ function _adapt_scale(val::Float64, acc_rate::Float64; target::Float64 = 0.30, l
     return clamp(val * factor, lo, hi)
 end
 
+@inline _snapshot_tree_dirty(tr::AbstractPhyloTree) = any(tr.dirty) ? copy(tr.dirty) : nothing
+@inline function _restore_tree_dirty!(tr::AbstractPhyloTree, saved::Union{Nothing, BitVector})
+    if saved === nothing
+        clear_dirty!(tr)
+    else
+        copyto!(tr.dirty, saved)
+    end
+    return tr
+end
+
 # Helper: swap node slot indices `a` and `b` in a tree so root stays at `ntips + 1`
 function _swap_internal_slots!(tree::TimeTree, a::Int, b::Int)
     a == b && return tree
@@ -130,6 +140,16 @@ function _mh_accept_general!(dag::ModelDAG, lj_old::Float64, log_hr::Float64, rn
         return true
     else
         rollback!(dag)
+        return false
+    end
+end
+
+function _mh_accept_node!(dag::ModelDAG, sym::Symbol, lj_old::Float64, log_hr::Float64, rng::AbstractRNG)::Bool
+    lj_new = logjoint(dag)
+    if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + log_hr)
+        return true
+    else
+        _rollback_node!(dag, sym)
         return false
     end
 end
@@ -314,7 +334,7 @@ UpDownOperator(tree_name::Symbol, rate_name::Symbol; delta::Float64 = 0.15, weig
 function step_operator!(op::UpDownOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
     tr = dag[op.tree_name]::TimeTree
-    rate_old = Float64(dag[op.rate_name])
+    rate_old = Float64(dag[op.rate_name])::Float64
     nt = ntips(tr)
     ni = ninternal(tr)
 
@@ -447,13 +467,50 @@ function step_operator!(op::WideExchangeOperator, dag::ModelDAG, rng::AbstractRN
     (tr.node_heights[u] < tr.node_heights[pv] && tr.node_heights[v] < tr.node_heights[pu]) || return false
 
     lj_old = logjoint(dag)
-    checkpoint!(dag)
+    if _can_fast_tree_local(dag, op.tree_name)
+        _checkpoint_tree_local!(dag, op.tree_name)
+        saved_pre_dirty = _snapshot_tree_dirty(tr)
+        @inbounds begin
+            bl_u_old = tr.branch_length[u]
+            bl_v_old = tr.branch_length[v]
+            _replace_child!(tr.children, pu, u, v)
+            _replace_child!(tr.children, pv, v, u)
+            tr.parent[v] = pu
+            tr.parent[u] = pv
+            tr.branch_length[v] = tr.node_heights[pu] - tr.node_heights[v]
+            tr.branch_length[u] = tr.node_heights[pv] - tr.node_heights[u]
+        end
+        mark_dirty_to_root!(tr, pu)
+        mark_dirty_to_root!(tr, pv)
+        evaluate_tree_move!(dag, op.tree_name)
+        lj_new = logjoint(dag)
+        if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old)
+            op.stats.accepted += 1
+            return true
+        else
+            @inbounds begin
+                _replace_child!(tr.children, pu, v, u)
+                _replace_child!(tr.children, pv, u, v)
+                tr.parent[u] = pu
+                tr.parent[v] = pv
+                tr.branch_length[u] = bl_u_old
+                tr.branch_length[v] = bl_v_old
+            end
+            _restore_tree_dirty!(tr, saved_pre_dirty)
+            _rollback_tree_local!(dag, op.tree_name)
+            return false
+        end
+    end
 
+    checkpoint!(dag)
     _replace_child!(tr.children, pu, u, v)
     _replace_child!(tr.children, pv, v, u)
     tr.parent[v] = pu
     tr.parent[u] = pv
-    sync_branch_lengths!(tr)
+    @inbounds begin
+        tr.branch_length[v] = tr.node_heights[pu] - tr.node_heights[v]
+        tr.branch_length[u] = tr.node_heights[pv] - tr.node_heights[u]
+    end
     mark_dirty_to_root!(tr, pu)
     mark_dirty_to_root!(tr, pv)
     mark_node_dirty!(dag, op.tree_name)
@@ -630,15 +687,51 @@ function step_operator!(op::UnrootedNNIOperator, dag::ModelDAG, rng::AbstractRNG
 
     u = rand(rng, (nt + 2):ntot)
     p = tr.parent[u]
-    # Pick random child c of u, and random other child sib of p (not u)
-    c = tr.children[u][rand(rng, 1:length(tr.children[u]))]
-    other_ch = [x for x in tr.children[p] if x != u]
-    isempty(other_ch) && return false
-    sib = other_ch[rand(rng, 1:length(other_ch))]
+    # Pick random child c of u, and random other child sib of p (not u) — zero allocation!
+    ch_u = tr.children[u]
+    c = ch_u[rand(rng, 1:length(ch_u))]
+    ch_p = tr.children[p]
+    n_other = length(ch_p) - 1
+    n_other >= 1 || return false
+    k_pick = rand(rng, 1:n_other)
+    sib = 0
+    @inbounds for x in ch_p
+        x == u && continue
+        k_pick -= 1
+        if k_pick == 0
+            sib = x
+            break
+        end
+    end
+    sib == 0 && return false
 
     lj_old = logjoint(dag)
-    checkpoint!(dag)
+    if _can_fast_tree_local(dag, op.tree_name)
+        _checkpoint_tree_local!(dag, op.tree_name)
+        saved_pre_dirty = _snapshot_tree_dirty(tr)
+        _replace_child!(tr.children, u, c, sib)
+        _replace_child!(tr.children, p, sib, c)
+        tr.parent[sib] = u
+        tr.parent[c] = p
+        mark_dirty_to_root!(tr, u)
+        mark_dirty_to_root!(tr, p)
+        evaluate_tree_move!(dag, op.tree_name)
+        lj_new = logjoint(dag)
+        if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old)
+            op.stats.accepted += 1
+            return true
+        else
+            _replace_child!(tr.children, u, sib, c)
+            _replace_child!(tr.children, p, c, sib)
+            tr.parent[c] = u
+            tr.parent[sib] = p
+            _restore_tree_dirty!(tr, saved_pre_dirty)
+            _rollback_tree_local!(dag, op.tree_name)
+            return false
+        end
+    end
 
+    checkpoint!(dag)
     _replace_child!(tr.children, u, c, sib)
     _replace_child!(tr.children, p, sib, c)
     tr.parent[sib] = u
@@ -671,9 +764,31 @@ function step_operator!(op::BranchLengthScaleOperator, dag::ModelDAG, rng::Abstr
     v >= r && (v += 1)
 
     lj_old = logjoint(dag)
-    checkpoint!(dag)
     u = (2.0 * rand(rng) - 1.0) * op.delta
-    tr.branch_length[v] *= exp(u)
+    bl_old = tr.branch_length[v]
+    bl_new = bl_old * exp(u)
+    (isfinite(bl_new) && bl_new > 0.0) || return false
+
+    if _can_fast_tree_local(dag, op.tree_name)
+        _checkpoint_tree_local!(dag, op.tree_name)
+        saved_pre_dirty = _snapshot_tree_dirty(tr)
+        tr.branch_length[v] = bl_new
+        mark_dirty_to_root!(tr, tr.parent[v])
+        evaluate_tree_move!(dag, op.tree_name)
+        lj_new = logjoint(dag)
+        if isfinite(lj_new) && log(rand(rng)) < (lj_new - lj_old + u)
+            op.stats.accepted += 1
+            return true
+        else
+            tr.branch_length[v] = bl_old
+            _restore_tree_dirty!(tr, saved_pre_dirty)
+            _rollback_tree_local!(dag, op.tree_name)
+            return false
+        end
+    end
+
+    checkpoint!(dag)
+    tr.branch_length[v] = bl_new
     mark_dirty_to_root!(tr, tr.parent[v])
     mark_node_dirty!(dag, op.tree_name)
 
@@ -731,12 +846,14 @@ ScaleOperator(name::Symbol; delta::Float64 = 0.3, weight::Float64 = 5.0) =
 
 function step_operator!(op::ScaleOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
-    x_old = Float64(dag[op.name])
-    lj_old = logjoint(dag)
-    checkpoint!(dag)
+    x_old = Float64(dag[op.name])::Float64
     u = (2.0 * rand(rng) - 1.0) * op.delta
-    set_value!(dag, op.name, x_old * exp(u))
-    acc = _mh_accept_general!(dag, lj_old, u, rng)
+    x_new = x_old * exp(u)
+    (isfinite(x_new) && x_new > 0.0) || return false
+    lj_old = logjoint(dag)
+    _checkpoint_node!(dag, op.name)
+    set_value!(dag, op.name, x_new)
+    acc = _mh_accept_node!(dag, op.name, lj_old, u, rng)
     acc && (op.stats.accepted += 1)
     return acc
 end
@@ -753,7 +870,7 @@ SlideOperator(name::Symbol; width::Float64 = 0.15, weight::Float64 = 5.0) =
 
 function step_operator!(op::SlideOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
-    x_old = Float64(dag[op.name])
+    x_old = Float64(dag[op.name])::Float64
     x_new = x_old + (2.0 * rand(rng) - 1.0) * op.width
     isfinite(x_new) || return false
     nd = dag.nodes[op.name]
@@ -762,9 +879,9 @@ function step_operator!(op::SlideOperator, dag::ModelDAG, rng::AbstractRNG)::Boo
         (x_new > minimum(dist) && x_new < maximum(dist)) || return false
     end
     lj_old = logjoint(dag)
-    checkpoint!(dag)
+    _checkpoint_node!(dag, op.name)
     set_value!(dag, op.name, x_new)
-    acc = _mh_accept_general!(dag, lj_old, 0.0, rng)
+    acc = _mh_accept_node!(dag, op.name, lj_old, 0.0, rng)
     acc && (op.stats.accepted += 1)
     return acc
 end
@@ -781,7 +898,8 @@ SimplexDirichletOperator(name::Symbol; concentration::Float64 = 60.0, weight::Fl
 
 function step_operator!(op::SimplexDirichletOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     op.stats.proposed += 1
-    x_old = copy(Float64.(dag[op.name]))
+    raw_old = dag[op.name]
+    x_old = raw_old isa Vector{Float64} ? raw_old : Float64.(raw_old)
     a_fwd = max.(op.concentration .* x_old, 1e-3)
     d_fwd = Dirichlet(a_fwd)
     x_new = rand(rng, d_fwd)
@@ -791,9 +909,9 @@ function step_operator!(op::SimplexDirichletOperator, dag::ModelDAG, rng::Abstra
     log_hr = logpdf(d_rev, x_old) - logpdf(d_fwd, x_new)
 
     lj_old = logjoint(dag)
-    checkpoint!(dag)
+    _checkpoint_node!(dag, op.name)
     set_value!(dag, op.name, x_new)
-    acc = _mh_accept_general!(dag, lj_old, log_hr, rng)
+    acc = _mh_accept_node!(dag, op.name, lj_old, log_hr, rng)
     acc && (op.stats.accepted += 1)
     return acc
 end

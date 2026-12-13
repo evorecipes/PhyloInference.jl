@@ -108,30 +108,36 @@ end
 function postorder_nodes(t::AbstractPhyloTree)
     ntot = ntotal_nodes(t)
     order = Vector{Int}(undef, ntot)
-    pos = Ref(0)
-    function visit(u::Int)
+    stack = Int[root_node(t)]
+    sizehint!(stack, ntot)
+    pos = ntot
+    @inbounds while !isempty(stack)
+        u = pop!(stack)
+        order[pos] = u
+        pos -= 1
         for c in t.children[u]
-            visit(c)
+            push!(stack, c)
         end
-        pos[] += 1
-        order[pos[]] = u
     end
-    visit(root_node(t))
     return order
 end
 
 """Return all internal node indices in postorder (root last)."""
 function postorder_internal_nodes(t::AbstractPhyloTree)
     nt = t.ntips
-    order = Int[]
-    sizehint!(order, t.ninternal)
-    function visit(u::Int)
+    ni = t.ninternal
+    order = Vector{Int}(undef, ni)
+    stack = Int[root_node(t)]
+    sizehint!(stack, ni)
+    pos = ni
+    @inbounds while !isempty(stack)
+        u = pop!(stack)
+        order[pos] = u
+        pos -= 1
         for c in t.children[u]
-            c > nt && visit(c)
+            c > nt && push!(stack, c)
         end
-        push!(order, u)
     end
-    visit(root_node(t))
     return order
 end
 
@@ -139,15 +145,18 @@ end
 function preorder_nodes(t::AbstractPhyloTree)
     ntot = ntotal_nodes(t)
     order = Vector{Int}(undef, ntot)
-    pos = Ref(0)
-    function visit(u::Int)
-        pos[] += 1
-        order[pos[]] = u
-        for c in t.children[u]
-            visit(c)
+    stack = Int[root_node(t)]
+    sizehint!(stack, ntot)
+    pos = 0
+    @inbounds while !isempty(stack)
+        u = pop!(stack)
+        pos += 1
+        order[pos] = u
+        ch = t.children[u]
+        for idx in length(ch):-1:1
+            push!(stack, ch[idx])
         end
     end
-    visit(root_node(t))
     return order
 end
 

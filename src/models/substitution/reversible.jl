@@ -153,10 +153,11 @@ function transition_matrix!(P::AbstractMatrix{Float64}, c::ReversibleEigenCache,
     end
 
     # General S-state path (20 AA / 61 Codon): compute P = (U * diag(exp(λ t))) * Uinv
-    # Column-major j-outermost keeps P[:, j] hot in L1/registers with zero allocations and full thread safety!
+    # Hoist exp(lam[1] * tf) outside j loop; zero-alloc fallback when no scratch W is passed.
     @inbounds begin
+        e1_val = exp(lam[1] * tf)
         for j in 1:ns
-            e1 = exp(lam[1] * tf) * Uinv[1, j]
+            e1 = e1_val * Uinv[1, j]
             @simd for i in 1:ns
                 P[i, j] = U[i, 1] * e1
             end
@@ -179,6 +180,41 @@ function transition_matrix!(P::AbstractMatrix{Float64}, c::ReversibleEigenCache,
     return P
 end
 
+"""BLAS-accelerated `transition_matrix!` using preallocated `ns × ns` scratch `W`."""
+function transition_matrix!(
+    P::AbstractMatrix{Float64},
+    W::Matrix{Float64},
+    c::ReversibleEigenCache,
+    t::Real
+)
+    ns = c.ns
+    ns == 4 && return transition_matrix!(P, c, t)
+    tf = Float64(t)
+    if tf <= 0.0
+        fill!(P, 0.0)
+        @inbounds for i in 1:ns
+            P[i, i] = 1.0
+        end
+        return P
+    end
+    U = c.U
+    Uinv = c.Uinv
+    lam = c.lambda
+    @inbounds for k in 1:ns
+        ek = exp(lam[k] * tf)
+        @simd for i in 1:ns
+            W[i, k] = U[i, k] * ek
+        end
+    end
+    mul!(P, W, Uinv)
+    @inbounds for idx in eachindex(P)
+        if P[idx] < 0.0
+            P[idx] = 0.0
+        end
+    end
+    return P
+end
+
 function transition_and_derivative!(P::AbstractMatrix{Float64}, dP::AbstractMatrix{Float64}, c::ReversibleEigenCache, t::Real)
     ns = c.ns
     tf = Float64(t)
@@ -195,22 +231,100 @@ function transition_and_derivative!(P::AbstractMatrix{Float64}, dP::AbstractMatr
         return P, dP
     end
 
-    fill!(P, 0.0)
-    fill!(dP, 0.0)
-    @inbounds for k in 1:ns
-        lk = lam[k]
-        ek = exp(lk * tf)
-        dek = lk * ek
+    if ns == 4
+        @inbounds begin
+            l1 = lam[1]; l2 = lam[2]; l3 = lam[3]; l4 = lam[4]
+            e1 = exp(l1 * tf); e2 = exp(l2 * tf); e3 = exp(l3 * tf); e4 = exp(l4 * tf)
+            de1 = l1 * e1; de2 = l2 * e2; de3 = l3 * e3; de4 = l4 * e4
+            for j in 1:4
+                v1 = Uinv[1, j]; v2 = Uinv[2, j]; v3 = Uinv[3, j]; v4 = Uinv[4, j]
+                ev1 = e1 * v1; ev2 = e2 * v2; ev3 = e3 * v3; ev4 = e4 * v4
+                dv1 = de1 * v1; dv2 = de2 * v2; dv3 = de3 * v3; dv4 = de4 * v4
+                for i in 1:4
+                    u1 = U[i, 1]; u2 = U[i, 2]; u3 = U[i, 3]; u4 = U[i, 4]
+                    pv = muladd(u1, ev1, muladd(u2, ev2, muladd(u3, ev3, u4 * ev4)))
+                    P[i, j] = pv > 0.0 ? pv : 0.0
+                    dP[i, j] = muladd(u1, dv1, muladd(u2, dv2, muladd(u3, dv3, u4 * dv4)))
+                end
+            end
+        end
+        return P, dP
+    end
+
+    @inbounds begin
+        l1 = lam[1]
+        e1_val = exp(l1 * tf)
+        de1_val = l1 * e1_val
         for j in 1:ns
-            ukj = ek * Uinv[k, j]
-            dukj = dek * Uinv[k, j]
+            v1 = Uinv[1, j]
+            ev1 = e1_val * v1
+            dv1 = de1_val * v1
             @simd for i in 1:ns
-                uik = U[i, k]
-                P[i, j] += uik * ukj
-                dP[i, j] += uik * dukj
+                u1 = U[i, 1]
+                P[i, j] = u1 * ev1
+                dP[i, j] = u1 * dv1
+            end
+        end
+        for k in 2:ns
+            lk = lam[k]
+            ek = exp(lk * tf)
+            dek = lk * ek
+            for j in 1:ns
+                vkj = Uinv[k, j]
+                ukj = ek * vkj
+                dukj = dek * vkj
+                @simd for i in 1:ns
+                    uik = U[i, k]
+                    P[i, j] = muladd(uik, ukj, P[i, j])
+                    dP[i, j] = muladd(uik, dukj, dP[i, j])
+                end
+            end
+        end
+        for idx in eachindex(P)
+            if P[idx] < 0.0
+                P[idx] = 0.0
             end
         end
     end
+    return P, dP
+end
+
+"""BLAS-accelerated `transition_and_derivative!` using preallocated `ns × ns` scratch `W`."""
+function transition_and_derivative!(
+    P::AbstractMatrix{Float64},
+    dP::AbstractMatrix{Float64},
+    W::Matrix{Float64},
+    c::ReversibleEigenCache,
+    t::Real
+)
+    ns = c.ns
+    ns == 4 && return transition_and_derivative!(P, dP, c, t)
+    tf = Float64(t)
+    if tf <= 0.0
+        fill!(P, 0.0)
+        @inbounds for i in 1:ns
+            P[i, i] = 1.0
+        end
+        copyto!(dP, c.Q)
+        return P, dP
+    end
+    U = c.U
+    Uinv = c.Uinv
+    lam = c.lambda
+    @inbounds for k in 1:ns
+        ek = exp(lam[k] * tf)
+        @simd for i in 1:ns
+            W[i, k] = U[i, k] * ek
+        end
+    end
+    mul!(P, W, Uinv)
+    @inbounds for k in 1:ns
+        lk = lam[k]
+        @simd for i in 1:ns
+            W[i, k] *= lk
+        end
+    end
+    mul!(dP, W, Uinv)
     @inbounds for idx in eachindex(P)
         if P[idx] < 0.0
             P[idx] = 0.0
@@ -265,6 +379,37 @@ function accumulate_frechet_adjoint!(
     t <= 0.0 && return M_acc
     ns = cache.ns
     lam = cache.lambda
+    if ns == 4
+        U = cache.U
+        Uinv = cache.Uinv
+        @inbounds begin
+            e1 = exp(lam[1] * t); e2 = exp(lam[2] * t)
+            e3 = exp(lam[3] * t); e4 = exp(lam[4] * t)
+            exp_buf[1] = e1; exp_buf[2] = e2; exp_buf[3] = e3; exp_buf[4] = e4
+            # tmp1 = Uᵀ * H (4x4, zero BLAS call overhead)
+            for j in 1:4
+                h1 = H[1, j]; h2 = H[2, j]; h3 = H[3, j]; h4 = H[4, j]
+                for a in 1:4
+                    tmp1[a, j] = muladd(U[1, a], h1, muladd(U[2, a], h2, muladd(U[3, a], h3, U[4, a] * h4)))
+                end
+            end
+            # M_acc[a, b] += (tmp1 * Uinvᵀ)[a, b] * E[a, b](t)
+            for b in 1:4
+                lb = lam[b]
+                eb = exp_buf[b]
+                v1 = Uinv[b, 1]; v2 = Uinv[b, 2]; v3 = Uinv[b, 3]; v4 = Uinv[b, 4]
+                for a in 1:4
+                    t2ab = muladd(tmp1[a, 1], v1, muladd(tmp1[a, 2], v2, muladd(tmp1[a, 3], v3, tmp1[a, 4] * v4)))
+                    la = lam[a]
+                    ea = exp_buf[a]
+                    diff = la - lb
+                    eab = abs(diff) < 1e-9 ? (t * 0.5 * (ea + eb)) : ((ea - eb) / diff)
+                    M_acc[a, b] += t2ab * eab
+                end
+            end
+        end
+        return M_acc
+    end
     @inbounds for a in 1:ns
         exp_buf[a] = exp(lam[a] * t)
     end

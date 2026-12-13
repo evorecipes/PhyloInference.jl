@@ -164,9 +164,8 @@ struct TimeTreeHeightBijector <: AbstractBijector
     ntips::Int
     ninternal::Int
     preorder_internals::Vector{Int}  # root first
-    postorder_internals::Vector{Int} # root last
-    node_to_pos::Dict{Int, Int}      # node index u -> 1:ninternal in z
     lower_bounds::Vector{Float64}    # lb[u] for all nodes 1:ntotal
+    bar_h::Vector{Float64}           # reusable pullback scratch buffer (length ntotal)
     min_gap::Float64
 end
 
@@ -176,17 +175,27 @@ function TimeTreeHeightBijector(tree::TimeTree; min_gap::Float64 = 1e-7)
     ntot = ntotal_nodes(tree)
     # Compute descendant max tip height for every node in postorder
     lb = zeros(Float64, ntot)
-    for u in postorder_nodes(tree)
+    @inbounds for u in postorder_nodes(tree)
         if u <= nt
             lb[u] = tree.node_heights[u]
         else
-            lb[u] = maximum(lb[c] for c in tree.children[u]) + min_gap
+            m = -Inf
+            for c in tree.children[u]
+                lc = lb[c]
+                if lc > m; m = lc; end
+            end
+            lb[u] = m + min_gap
         end
     end
-    pre_int = [u for u in preorder_nodes(tree) if u > nt]
-    post_int = reverse(pre_int)
-    node_to_pos = Dict(u => i for (i, u) in enumerate(pre_int))
-    return TimeTreeHeightBijector(nt, ni, pre_int, post_int, node_to_pos, lb, min_gap)
+    pre_int = Vector{Int}(undef, ni)
+    k = 0
+    @inbounds for u in preorder_nodes(tree)
+        if u > nt
+            k += 1
+            pre_int[k] = u
+        end
+    end
+    return TimeTreeHeightBijector(nt, ni, pre_int, lb, Vector{Float64}(undef, ntot), min_gap)
 end
 
 unconstrained_dim(bj::TimeTreeHeightBijector) = bj.ninternal
@@ -241,13 +250,13 @@ function pullback_heights!(
     z::AbstractVector{Float64};
     include_jacobian::Bool = true
 )
-    bar_h = copy(grad_h)
+    bar_h = bj.bar_h
+    copyto!(bar_h, 1, grad_h, 1, ntotal_nodes(tree))
     r = bj.preorder_internals[1]
 
-    # Postorder sweep from deepest internal nodes up to root
-    @inbounds for u in bj.postorder_internals
-        u == r && continue
-        idx = bj.node_to_pos[u]
+    # Reverse of preorder is a valid postorder (children always visited before parents) — zero Dict!
+    @inbounds for idx in bj.ninternal:-1:2
+        u = bj.preorder_internals[idx]
         p = tree.parent[u]
         zu = clamp(z[off + idx - 1], -20.0, 20.0)
         s = _sigmoid(zu)

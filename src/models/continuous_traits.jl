@@ -282,10 +282,9 @@ function _spd_logdet_from_L(L::Matrix{T})::T where {T<:Real}
     return T(2) * s
 end
 
-# Solve L * L' * x = b given lower-triangular Cholesky factor L
-function _chol_solve_vec(L::Matrix{T}, b::AbstractVector{T})::Vector{T} where {T<:Real}
+# Forward-solve L * y = b (in-place lower triangular solve)
+function _lower_solve_vec!(y::Vector{T}, L::Matrix{T}, b::AbstractVector{T}) where {T<:Real}
     d = size(L, 1)
-    y = Vector{T}(undef, d)
     @inbounds for i in 1:d
         s = b[i]
         for k in 1:(i - 1)
@@ -293,6 +292,29 @@ function _chol_solve_vec(L::Matrix{T}, b::AbstractVector{T})::Vector{T} where {T
         end
         y[i] = s / L[i, i]
     end
+    return y
+end
+
+# Forward-solve L * W = B for matrix B (d × d), writing into W
+function _lower_solve_mat!(W::Matrix{T}, L::Matrix{T}, B::Matrix{T}) where {T<:Real}
+    d = size(L, 1)
+    @inbounds for j in 1:d
+        for i in 1:d
+            s = B[i, j]
+            for k in 1:(i - 1)
+                s -= L[i, k] * W[k, j]
+            end
+            W[i, j] = s / L[i, i]
+        end
+    end
+    return W
+end
+
+# Solve L * L' * x = b given lower-triangular Cholesky factor L
+function _chol_solve_vec(L::Matrix{T}, b::AbstractVector{T})::Vector{T} where {T<:Real}
+    d = size(L, 1)
+    y = Vector{T}(undef, d)
+    _lower_solve_vec!(y, L, b)
     x = Vector{T}(undef, d)
     @inbounds for i in d:-1:1
         s = y[i]
@@ -429,6 +451,317 @@ end
 
 const _LOG_2PI = log(2.0 * pi)
 
+# Thread-local zero-allocation scratch for Float64 Kronecker continuous-trait pruning
+mutable struct _ContTraitScratch
+    v::Vector{Float64}
+    p_node::Vector{Float64}
+    m_node::Matrix{Float64}
+    has_data::BitVector
+    po::Vector{Int}
+    stack::Vector{Int}
+    vis::BitVector
+    mu_buf::Vector{Float64}
+    diff_buf::Vector{Float64}
+end
+
+const _CONT_SCRATCH = _ContTraitScratch[
+    _ContTraitScratch(Float64[], Float64[], Matrix{Float64}(undef, 0, 0), falses(0), Int[], Int[], falses(0), Float64[], Float64[])
+    for _ in 1:64
+]
+
+@inline function _get_cont_scratch(ntot::Int, d::Int)::_ContTraitScratch
+    tid = Threads.threadid()
+    sc = if tid <= length(_CONT_SCRATCH)
+        @inbounds _CONT_SCRATCH[tid]
+    else
+        _ContTraitScratch(Float64[], Float64[], Matrix{Float64}(undef, 0, 0), falses(0), Int[], Int[], falses(0), Float64[], Float64[])
+    end
+    length(sc.v) == ntot || resize!(sc.v, ntot)
+    length(sc.p_node) == ntot || resize!(sc.p_node, ntot)
+    if size(sc.m_node, 1) != d || size(sc.m_node, 2) != ntot
+        sc.m_node = Matrix{Float64}(undef, d, ntot)
+    end
+    length(sc.has_data) == ntot || resize!(sc.has_data, ntot)
+    length(sc.vis) == ntot || resize!(sc.vis, ntot)
+    length(sc.mu_buf) == d || resize!(sc.mu_buf, d)
+    length(sc.diff_buf) == d || resize!(sc.diff_buf, d)
+    return sc
+end
+
+# Zero-alloc iterative postorder internal nodes into `po`
+function _postorder_internals_buf!(po::Vector{Int}, stack::Vector{Int}, vis::BitVector, tree::AbstractPhyloTree)
+    empty!(po); empty!(stack)
+    fill!(vis, false)
+    nt = ntips(tree)
+    r = root_node(tree)
+    push!(stack, r)
+    @inbounds while !isempty(stack)
+        u = stack[end]
+        if vis[u]
+            pop!(stack)
+            u > nt && push!(po, u)
+        else
+            vis[u] = true
+            if u > nt
+                chs = tree.children[u]
+                for i in length(chs):-1:1
+                    c = chs[i]
+                    c > nt && push!(stack, c)
+                end
+            end
+        end
+    end
+    return po
+end
+
+# Zero-allocation Float64 Kronecker postorder log-likelihood fast path
+function _continuous_postorder_kronecker_f64(
+    tree::AbstractPhyloTree,
+    data::ContinuousTraitData,
+    model::AbstractContinuousTraitModel,
+    clock::AbstractClockModel,
+    row_map::Union{Nothing, Vector{Int}}
+)::Float64
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    r = root_node(tree)
+    d = trait_dimension(model)
+    P = model.precision::Matrix{Float64}
+    okP, logdetP = _precision_logdet(P)
+    okP || return -Inf
+
+    sc = _get_cont_scratch(ntot, d)
+    v = sc.v
+    @inbounds for u in 1:ntot
+        if u == r
+            v[u] = 0.0
+            continue
+        end
+        bl = clock isa NoClock ? tree.branch_length[u] : (tree.branch_length[u] * branch_rate(clock, u))
+        vu = bl * _trait_branch_mult(model, u)
+        (vu > 0.0 && isfinite(vu)) || return -Inf
+        v[u] = vu
+    end
+
+    p_node = sc.p_node
+    m_node = sc.m_node
+    has_data = sc.has_data
+    fill!(has_data, false)
+    @inbounds for u in 1:nt
+        row = row_map === nothing ? u : row_map[u]
+        if row > 0 && data.observed[row, 1]
+            has_data[u] = true
+            for j in 1:d
+                m_node[j, u] = data.values[row, j]
+            end
+        end
+    end
+
+    po = _postorder_internals_buf!(sc.po, sc.stack, sc.vis, tree)
+    half_d = 0.5 * d
+    loglik = 0.0
+
+    if d == 2
+        @inbounds p11 = P[1, 1]; @inbounds p12 = P[1, 2]; @inbounds p22 = P[2, 2]
+        @inbounds for u in po
+            chs = tree.children[u]
+            if length(chs) == 2
+                c1 = chs[1]; c2 = chs[2]
+                hd1 = has_data[c1]; hd2 = has_data[c2]
+                if hd1 && hd2
+                    v1 = v[c1]; v2 = v[c2]
+                    q1 = if c1 <= nt
+                        loglik += -(_LOG_2PI + log(v1)) + 0.5 * logdetP
+                        1.0 / v1
+                    else
+                        p1 = p_node[c1]; den1 = 1.0 + p1 * v1
+                        loglik -= log(den1)
+                        p1 / den1
+                    end
+                    q2 = if c2 <= nt
+                        loglik += -(_LOG_2PI + log(v2)) + 0.5 * logdetP
+                        1.0 / v2
+                    else
+                        p2 = p_node[c2]; den2 = 1.0 + p2 * v2
+                        loglik -= log(den2)
+                        p2 / den2
+                    end
+                    p_sum = q1 + q2
+                    inv_p = 1.0 / p_sum
+                    has_data[u] = true
+                    p_node[u] = p_sum
+                    m11 = m_node[1, c1]; m21 = m_node[2, c1]
+                    m12 = m_node[1, c2]; m22 = m_node[2, c2]
+                    m_node[1, u] = (q1 * m11 + q2 * m12) * inv_p
+                    m_node[2, u] = (q1 * m21 + q2 * m22) * inv_p
+                    d1 = m11 - m12; d2 = m21 - m22
+                    qf = p11 * d1 * d1 + 2.0 * p12 * d1 * d2 + p22 * d2 * d2
+                    loglik -= 0.5 * (q1 * q2 * inv_p) * qf
+                elseif hd1 || hd2
+                    c = hd1 ? c1 : c2
+                    vc = v[c]
+                    qc = if c <= nt
+                        loglik += -(_LOG_2PI + log(vc)) + 0.5 * logdetP
+                        1.0 / vc
+                    else
+                        pc = p_node[c]; den = 1.0 + pc * vc
+                        loglik -= log(den)
+                        pc / den
+                    end
+                    has_data[u] = true
+                    p_node[u] = qc
+                    m_node[1, u] = m_node[1, c]
+                    m_node[2, u] = m_node[2, c]
+                end
+            else
+                p_sum = 0.0; mu1 = 0.0; mu2 = 0.0; n_act = 0
+                for c in chs
+                    has_data[c] || continue
+                    n_act += 1
+                    vc = v[c]
+                    qc = if c <= nt
+                        loglik += -(_LOG_2PI + log(vc)) + 0.5 * logdetP
+                        1.0 / vc
+                    else
+                        pc = p_node[c]; den = 1.0 + pc * vc
+                        loglik -= log(den)
+                        pc / den
+                    end
+                    p_sum += qc
+                    mu1 += qc * m_node[1, c]
+                    mu2 += qc * m_node[2, c]
+                end
+                if n_act > 0
+                    has_data[u] = true
+                    p_node[u] = p_sum
+                    inv_p = 1.0 / p_sum
+                    m1u = mu1 * inv_p; m2u = mu2 * inv_p
+                    m_node[1, u] = m1u; m_node[2, u] = m2u
+                    if n_act >= 2
+                        q_rem = 0.0
+                        for c in chs
+                            has_data[c] || continue
+                            vc = v[c]
+                            qc = c <= nt ? (1.0 / vc) : (p_node[c] / (1.0 + p_node[c] * vc))
+                            d1 = m_node[1, c] - m1u; d2 = m_node[2, c] - m2u
+                            q_rem += qc * (p11 * d1 * d1 + 2.0 * p12 * d1 * d2 + p22 * d2 * d2)
+                        end
+                        loglik -= 0.5 * q_rem
+                    end
+                end
+            end
+        end
+        has_data[r] || return 0.0
+        pr = p_node[r]
+        tau0 = model.root_prior_precision::Float64
+        if tau0 > 0.0
+            p_tot = pr + tau0
+            loglik += log(tau0 / p_tot)
+            @inbounds begin
+                d1 = m_node[1, r] - model.root_prior_mean[1]
+                d2 = m_node[2, r] - model.root_prior_mean[2]
+            end
+            loglik -= 0.5 * (pr * tau0 / p_tot) * (p11 * d1 * d1 + 2.0 * p12 * d1 * d2 + p22 * d2 * d2)
+        else
+            loglik += (_LOG_2PI - log(pr)) - 0.5 * logdetP
+        end
+        return loglik
+    end
+
+    mu_buf = sc.mu_buf
+    diff_buf = sc.diff_buf
+    @inbounds for u in po
+        chs = tree.children[u]
+        if length(chs) == 2 && has_data[chs[1]] && has_data[chs[2]]
+            c1 = chs[1]; c2 = chs[2]
+            v1 = v[c1]; v2 = v[c2]
+            q1 = if c1 <= nt
+                loglik += -half_d * (_LOG_2PI + log(v1)) + 0.5 * logdetP
+                1.0 / v1
+            else
+                p1 = p_node[c1]; den1 = 1.0 + p1 * v1
+                loglik -= half_d * log(den1)
+                p1 / den1
+            end
+            q2 = if c2 <= nt
+                loglik += -half_d * (_LOG_2PI + log(v2)) + 0.5 * logdetP
+                1.0 / v2
+            else
+                p2 = p_node[c2]; den2 = 1.0 + p2 * v2
+                loglik -= half_d * log(den2)
+                p2 / den2
+            end
+            p_sum = q1 + q2
+            inv_p = 1.0 / p_sum
+            has_data[u] = true
+            p_node[u] = p_sum
+            for j in 1:d
+                m1 = m_node[j, c1]; m2 = m_node[j, c2]
+                m_node[j, u] = (q1 * m1 + q2 * m2) * inv_p
+                diff_buf[j] = m1 - m2
+            end
+            loglik -= 0.5 * (q1 * q2 * inv_p) * _quadform(P, diff_buf)
+        else
+            p_sum = 0.0
+            for j in 1:d; mu_buf[j] = 0.0; end
+            n_active = 0
+            for c in chs
+                has_data[c] || continue
+                n_active += 1
+                vc = v[c]
+                qc = if c <= nt
+                    loglik += -half_d * (_LOG_2PI + log(vc)) + 0.5 * logdetP
+                    1.0 / vc
+                else
+                    pc = p_node[c]; denom = 1.0 + pc * vc
+                    loglik -= half_d * log(denom)
+                    pc / denom
+                end
+                p_sum += qc
+                for j in 1:d
+                    mu_buf[j] += qc * m_node[j, c]
+                end
+            end
+            if n_active > 0
+                has_data[u] = true
+                p_node[u] = p_sum
+                inv_p = 1.0 / p_sum
+                for j in 1:d
+                    m_node[j, u] = mu_buf[j] * inv_p
+                end
+                if n_active >= 2
+                    q_rem = 0.0
+                    for c in chs
+                        has_data[c] || continue
+                        vc = v[c]
+                        qc = c <= nt ? (1.0 / vc) : (p_node[c] / (1.0 + p_node[c] * vc))
+                        for j in 1:d
+                            diff_buf[j] = m_node[j, c] - m_node[j, u]
+                        end
+                        q_rem += qc * _quadform(P, diff_buf)
+                    end
+                    loglik -= 0.5 * q_rem
+                end
+            end
+        end
+    end
+
+    has_data[r] || return 0.0
+    pr = p_node[r]
+    tau0 = model.root_prior_precision::Float64
+    if tau0 > 0.0
+        p_tot = pr + tau0
+        loglik += half_d * log(tau0 / p_tot)
+        @inbounds for j in 1:d
+            diff_buf[j] = m_node[j, r] - model.root_prior_mean[j]
+        end
+        loglik -= 0.5 * (pr * tau0 / p_tot) * _quadform(P, diff_buf)
+    else
+        loglik += half_d * (_LOG_2PI - log(pr)) - 0.5 * logdetP
+    end
+    return loglik
+end
+
 # Fast O(N d^2) Kronecker postorder pass (when all tips are completely observed or completely missing)
 function _continuous_postorder_kronecker(
     ::Type{R},
@@ -451,14 +784,12 @@ function _continuous_postorder_kronecker(
     p_node = zeros(R, ntot)
     m_node = zeros(R, d, ntot)
     has_data = falses(ntot)
-    is_obs_tip = falses(nt)
 
     # Initialize tips
     @inbounds for u in 1:nt
         row = row_map === nothing ? u : row_map[u]
         if row > 0 && data.observed[row, 1]
             has_data[u] = true
-            is_obs_tip[u] = true
             for j in 1:d
                 m_node[j, u] = R(data.values[row, j])
             end
@@ -467,14 +798,44 @@ function _continuous_postorder_kronecker(
 
     loglik = zero(R)
     half_d = R(0.5) * R(d)
-    po = postorder_nodes(tree)
-    # Scratch vectors for internal nodes
+    po = postorder_internal_nodes(tree)
     mu_buf = Vector{R}(undef, d)
     diff_buf = Vector{R}(undef, d)
 
     for u in po
-        u <= nt && continue
         chs = tree.children[u]
+        if length(chs) == 2 && has_data[chs[1]] && has_data[chs[2]]
+            c1 = chs[1]; c2 = chs[2]
+            v1 = v[c1]; v2 = v[c2]
+            q1 = if c1 <= nt
+                loglik += -half_d * (R(_LOG_2PI) + log(v1)) + R(0.5) * logdetP
+                one(R) / v1
+            else
+                p1 = p_node[c1]; den1 = one(R) + p1 * v1
+                loglik -= half_d * log(den1)
+                p1 / den1
+            end
+            q2 = if c2 <= nt
+                loglik += -half_d * (R(_LOG_2PI) + log(v2)) + R(0.5) * logdetP
+                one(R) / v2
+            else
+                p2 = p_node[c2]; den2 = one(R) + p2 * v2
+                loglik -= half_d * log(den2)
+                p2 / den2
+            end
+            p_sum = q1 + q2
+            inv_p = one(R) / p_sum
+            has_data[u] = true
+            p_node[u] = p_sum
+            @inbounds for j in 1:d
+                m1 = m_node[j, c1]; m2 = m_node[j, c2]
+                m_node[j, u] = (q1 * m1 + q2 * m2) * inv_p
+                diff_buf[j] = m1 - m2
+            end
+            loglik -= R(0.5) * (q1 * q2 * inv_p) * _quadform(P, diff_buf)
+            continue
+        end
+
         p_sum = zero(R)
         @inbounds for j in 1:d
             mu_buf[j] = zero(R)
@@ -485,11 +846,9 @@ function _continuous_postorder_kronecker(
             n_active += 1
             vc = v[c]
             qc = if c <= nt
-                # Observed tip: N(y_c | x_u, v_c * Σ)
                 loglik += -half_d * (R(_LOG_2PI) + log(vc)) + R(0.5) * logdetP
                 one(R) / vc
             else
-                # Internal node: integrate out x_c
                 pc = p_node[c]
                 denom = one(R) + pc * vc
                 loglik += -half_d * log(denom)
@@ -508,7 +867,6 @@ function _continuous_postorder_kronecker(
             @inbounds for j in 1:d
                 m_node[j, u] = mu_buf[j] * inv_p
             end
-            # Exact quadratic completion remainder across active children
             if n_active >= 2
                 q_rem = zero(R)
                 for c in chs
@@ -638,23 +996,41 @@ function _continuous_postorder_general(
                 end
             else
                 # Integrate out internal child c across branch variance vc
+                # Using A = LA * LA', W = LA \ P, z = LA \ eta[c]:
+                #   eta[c]' A^-1 eta[c] = z'z,  P A^-1 P = W'W,  P A^-1 eta[c] = W'z!
+                # Zero matrix inversion (_chol_inv) and zero 3-way P * Ainv * P!
                 inv_vc = one(R) / vc
-                Ac = inv_vc .* P .+ Omega[c]
+                Ac = Matrix{R}(undef, d, d)
+                Oc = Omega[c]
+                @inbounds for j in 1:d, i in 1:d
+                    Ac[i, j] = inv_vc * P[i, j] + Oc[i, j]
+                end
                 okA, LA = _spd_cholesky(Ac)
                 okA || return (R(-Inf), Omega, eta)
                 logdetA = _spd_logdet_from_L(LA)
-                Ainv_ec = _chol_solve_vec(LA, eta[c])
-                loglik += R(0.5) * logdetP - R(0.5 * d) * log(vc) - R(0.5) * logdetA + R(0.5) * dot(eta[c], Ainv_ec)
-                # Propagated Q_c = (1/vc) P - (1/vc^2) P A^-1 P, eta_c_prop = (1/vc) P A^-1 eta[c]
-                Ainv = _chol_inv(LA)
-                PAinvP = P * Ainv * P
-                PAinv_e = P * Ainv_ec
-                inv_vc2 = inv_vc * inv_vc
-                @inbounds for j in 1:d, i in 1:d
-                    Ou[i, j] += inv_vc * P[i, j] - inv_vc2 * PAinvP[i, j]
-                end
+                z_vec = Vector{R}(undef, d)
+                _lower_solve_vec!(z_vec, LA, eta[c])
+                z_norm2 = zero(R)
                 @inbounds for i in 1:d
-                    eu[i] += inv_vc * PAinv_e[i]
+                    z_norm2 += z_vec[i] * z_vec[i]
+                end
+                loglik += R(0.5) * logdetP - R(0.5 * d) * log(vc) - R(0.5) * logdetA + R(0.5) * z_norm2
+                W_mat = Matrix{R}(undef, d, d)
+                _lower_solve_mat!(W_mat, LA, P)
+                inv_vc2 = inv_vc * inv_vc
+                @inbounds for j in 1:d
+                    for i in 1:d
+                        wt_w = zero(R)
+                        for k in 1:d
+                            wt_w += W_mat[k, i] * W_mat[k, j]
+                        end
+                        Ou[i, j] += inv_vc * P[i, j] - inv_vc2 * wt_w
+                    end
+                    wt_z = zero(R)
+                    for k in 1:d
+                        wt_z += W_mat[k, j] * z_vec[k]
+                    end
+                    eu[j] += inv_vc * wt_z
                 end
             end
         end
@@ -706,9 +1082,6 @@ function continuous_trait_loglikelihood(
     clock::AbstractClockModel = NoClock(),
     heights::Union{Nothing, AbstractVector{<:Real}} = nothing
 )
-    if tree isa TimeTree && heights === nothing
-        is_valid_timetree(tree) || return -Inf
-    end
     d = trait_dimension(model)
     ndims_trait(data) == d || error("Trait dimension mismatch: data has $(ndims_trait(data)), model has $d")
 
@@ -717,10 +1090,19 @@ function continuous_trait_loglikelihood(
         heights === nothing ? Float64 : typeof(float(zero(eltype(heights)))),
         model isa RRWTraitModel ? typeof(float(zero(eltype(model.branch_rates)))) : Float64
     )
+    if tree isa TimeTree && heights === nothing
+        is_valid_timetree(tree) || return R(-Inf)
+    end
+
+    row_map = _resolve_tip_row_map(tree, data)
+    if R === Float64 && heights === nothing && data.all_complete_or_missing &&
+       model.precision isa Matrix{Float64} && model.root_prior_mean isa Vector{Float64}
+        return _continuous_postorder_kronecker_f64(tree, data, model, clock, row_map)
+    end
+
     ok_v, v = _compute_branch_variances(R, tree, model, clock, heights)
     ok_v || return R(-Inf)
 
-    row_map = _resolve_tip_row_map(tree, data)
     if data.all_complete_or_missing
         ll, _, _, _ = _continuous_postorder_kronecker(R, tree, data, model, v, row_map)
         return ll
