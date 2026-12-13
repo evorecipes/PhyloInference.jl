@@ -28,7 +28,7 @@ KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 Phylodynamics = "7a4e8c92-3b1f-4d8a-9c56-1e8f0a2b3c4d"
 
 [sources]
-PhyloInterfaces = {path = "/Users/sdwfrost/Projects/evorecipes/PhyloInterfaces.jl"}
+PhyloInterfaces = {url = "https://github.com/evorecipes/PhyloInterfaces.jl"}
 
 [extensions]
 PhyloInferenceBEAGLEExt = "BEAGLE"
