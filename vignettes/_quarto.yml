@@ -1,6 +1,13 @@
 project:
   type: default
 
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-fold: false
+    embed-resources: true
+
 engine: julia
 
 julia:

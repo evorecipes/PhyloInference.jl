@@ -1419,6 +1419,7 @@ function tree_loglikelihood!(
     # transition matrices P_bufs[v] in parallel across threads before Stage A!
     if use_threads && ns >= 20 && length(dirty_nodes) >= 6
         dirty_br = cache.stack_buf
+        length(dirty_br) < cache.ntotal && resize!(dirty_br, cache.ntotal)
         n_db = 0
         @inbounds for u in dirty_nodes
             for v in tree.children[u]

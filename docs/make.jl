@@ -25,6 +25,22 @@ makedocs(;
     ],
 )
 
+# Copy Quarto-rendered self-contained HTML vignettes into build/vignettes/ so
+# they are published on gh-pages alongside the Documenter.jl reference site.
+vig_root = joinpath(@__DIR__, "..", "vignettes")
+if isdir(vig_root)
+    dst = joinpath(@__DIR__, "build", "vignettes")
+    mkpath(dst)
+    for entry in sort(readdir(vig_root))
+        sub = joinpath(vig_root, entry)
+        isdir(sub) || continue
+        html_src = joinpath(sub, entry * ".html")
+        if isfile(html_src)
+            cp(html_src, joinpath(dst, entry * ".html"); force = true)
+        end
+    end
+end
+
 deploydocs(;
     repo = "github.com/evorecipes/PhyloInference.jl.git",
     devbranch = "main",
