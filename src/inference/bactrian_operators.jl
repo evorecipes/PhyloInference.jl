@@ -977,6 +977,189 @@ function step_operator!(op::UCLNStdevRescaleOperator, dag::ModelDAG, rng::Abstra
     return acc
 end
 
+const _HALF_LOG_2PI = 0.5 * log(2.0 * pi)
+
+@inline function _ucln_ss_logp(m_act::Int, S1::Float64, mean_lr::Float64, ss_cent::Float64, mr::Float64, sd::Float64)::Float64
+    mu = log(mr) - 0.5 * sd * sd
+    dmu = mean_lr - mu
+    inv_s2 = 1.0 / (sd * sd)
+    return -S1 - m_act * (log(sd) + _HALF_LOG_2PI) - 0.5 * inv_s2 * (ss_cent + m_act * dmu * dmu)
+end
+
+"""
+    UCLNHyperparameterBlockOperator(tree_name, rates_name, mean_name, stdev_name;
+                                    n_inner = 8, delta = 0.20, m = 0.95, weight = 10.0)
+
+Zero-pruning `O(1)` sufficient-statistic centered hyperparameter block for
+`UCLNClock` (`(ucld_mean, ucld_stdev) | branch_rates`).
+
+Precomputes `(m_active, S1 = sum(log r_k), S2 = sum((log r_k)^2))` once in `O(N)`
+and executes `n_inner` exact `O(1)` micro-MH steps combining:
+1. Exact `μ`-preserving ridge moves (`sd' = sd * exp(u)`, `mean' = mean * exp(0.5*(sd'^2 - sd^2))`,
+   `log|det J| = u + 0.5*(sd'^2 - sd^2)`),
+2. Pure `ucld_stdev` Bactrian scale moves, and
+3. Pure `ucld_mean` Bactrian scale moves.
+
+Together with `UCLNStdevRescaleOperator` (non-centered), forms an ASIS
+(Ancillarity-Sufficiency Interweaving Strategy) pair with zero sequence pruning.
+"""
+mutable struct UCLNHyperparameterBlockOperator <: AbstractPhyloOperator
+    tree_name::Symbol
+    rates_name::Symbol
+    mean_name::Symbol
+    stdev_name::Symbol
+    n_inner::Int
+    delta::Float64
+    m::Float64
+    weight::Float64
+    stats::OperatorStats
+end
+UCLNHyperparameterBlockOperator(
+    tree_name::Symbol, rates_name::Symbol, mean_name::Symbol, stdev_name::Symbol;
+    n_inner::Int = 8, delta::Float64 = 0.20, m::Float64 = 0.95, weight::Float64 = 10.0
+) = UCLNHyperparameterBlockOperator(tree_name, rates_name, mean_name, stdev_name, max(1, n_inner), delta, m, weight, OperatorStats())
+
+function _ucln_hyper_fast_eligible(dag::ModelDAG, op::UCLNHyperparameterBlockOperator)::Bool
+    for nm in (op.mean_name, op.stdev_name)
+        for dnd in dag.descendant_nodes[nm]
+            if dnd isa StochasticNode
+                if dnd.name == op.rates_name
+                    continue
+                elseif dnd.last_dist isa PhyloCTMC && dnd.last_dist.clock isa UncorrelatedRelaxedClock
+                    continue
+                else
+                    return false
+                end
+            end
+        end
+    end
+    return true
+end
+
+function step_operator!(op::UCLNHyperparameterBlockOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
+    _any_dirty(dag) && evaluate!(dag)
+    mnd = dag.nodes[op.mean_name]::StochasticNode
+    snd = dag.nodes[op.stdev_name]::StochasticNode
+    rnd = dag.nodes[op.rates_name]::StochasticNode
+
+    mr = Float64(mnd.value)
+    sd = Float64(snd.value)
+    (mr > 0.0 && sd > 0.0 && isfinite(mr) && isfinite(sd)) || return false
+
+    dist_m = mnd.last_dist
+    dist_s = snd.last_dist
+    dist_r = rnd.last_dist
+    if !(dist_m isa UnivariateDistribution && dist_s isa UnivariateDistribution &&
+         dist_r isa BranchRatePrior && dist_r.dist isa LogNormal &&
+         _ucln_hyper_fast_eligible(dag, op))
+        return false
+    end
+
+    # Verify exact BEAST/PhyloInference UCLN parameterization μ = log(mean) - 0.5*sd^2, σ = sd
+    mu0 = log(mr) - 0.5 * sd * sd
+    if abs(dist_r.dist.μ - mu0) > 1e-9 || abs(dist_r.dist.σ - sd) > 1e-9
+        return false
+    end
+
+    rates = rnd.value::Vector{Float64}
+    skip = dist_r.root_idx
+    m_act = 0
+    S1 = 0.0
+    @inbounds for k in eachindex(rates)
+        k == skip && continue
+        rk = rates[k]
+        (rk > 0.0 && isfinite(rk)) || return false
+        S1 += log(rk)
+        m_act += 1
+    end
+    m_act >= 1 || return false
+    mean_lr = S1 / m_act
+    ss_cent = 0.0
+    @inbounds for k in eachindex(rates)
+        k == skip && continue
+        d = log(rates[k]) - mean_lr
+        ss_cent += d * d
+    end
+
+    lo_m = Float64(minimum(dist_m)); hi_m = Float64(maximum(dist_m))
+    lo_s = Float64(minimum(dist_s)); hi_s = Float64(maximum(dist_s))
+
+    lp_m = Float64(logpdf(dist_m, mr))
+    lp_s = Float64(logpdf(dist_s, sd))
+    lp_r = _ucln_ss_logp(m_act, S1, mean_lr, ss_cent, mr, sd)
+    lp_curr = lp_m + lp_s + lp_r
+
+    any_acc = false
+    for _ in 1:op.n_inner
+        op.stats.proposed += 1
+        u_sel = rand(rng)
+        u = op.delta * bactrian_draw(rng, op.m)
+        if u_sel < 0.40
+            # Exact μ-preserving ridge move: log(mr') - 0.5*sd'^2 == log(mr) - 0.5*sd^2
+            sd_new = sd * exp(u)
+            d_shift = 0.5 * (sd_new * sd_new - sd * sd)
+            (isfinite(d_shift) && abs(d_shift) < 50.0) || continue
+            mr_new = mr * exp(d_shift)
+            log_hr = u + d_shift
+        elseif u_sel < 0.70
+            # Pure stdev Bactrian scale move
+            sd_new = sd * exp(u)
+            mr_new = mr
+            log_hr = u
+        else
+            # Pure mean Bactrian scale move
+            mr_new = mr * exp(u)
+            sd_new = sd
+            log_hr = u
+        end
+
+        if !(isfinite(mr_new) && isfinite(sd_new) &&
+             mr_new > lo_m && mr_new < hi_m &&
+             sd_new > max(lo_s, 1e-8) && sd_new < min(hi_s, 50.0))
+            continue
+        end
+
+        lp_m_new = Float64(logpdf(dist_m, mr_new))
+        lp_s_new = Float64(logpdf(dist_s, sd_new))
+        lp_r_new = _ucln_ss_logp(m_act, S1, mean_lr, ss_cent, mr_new, sd_new)
+        lp_prop = lp_m_new + lp_s_new + lp_r_new
+
+        if isfinite(lp_prop) && log(rand(rng)) < (lp_prop - lp_curr + log_hr)
+            mr = mr_new; sd = sd_new
+            lp_m = lp_m_new; lp_s = lp_s_new; lp_r = lp_r_new
+            lp_curr = lp_prop
+            op.stats.accepted += 1
+            any_acc = true
+        end
+    end
+
+    if any_acc
+        mnd.value = mr; mnd.logp = lp_m; mnd.dirty = false
+        snd.value = sd; snd.logp = lp_s; snd.dirty = false
+        rnd.last_dist = rnd.dist_fn(dag)
+        rnd.logp = lp_r
+        rnd.dirty = false
+        # Sync deterministic clock nodes & PhyloCTMC.last_dist without sequence pruning!
+        for nm in (op.mean_name, op.stdev_name)
+            for dnd in dag.descendant_nodes[nm]
+                if dnd isa DeterministicNode
+                    dnd.value = dnd.fn(dag)
+                    dnd.dirty = false
+                end
+            end
+        end
+        for nm in (op.mean_name, op.stdev_name)
+            for dnd in dag.descendant_nodes[nm]
+                if dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC
+                    dnd.last_dist = dnd.dist_fn(dag)
+                    dnd.dirty = false
+                end
+            end
+        end
+    end
+    return any_acc
+end
+
 """
     UCLNRateSwapOperator(tree_name, rates_name; delta = 0.25, m = 0.95, weight = 10.0)
 
@@ -2536,6 +2719,7 @@ tune_operator!(op::BactrianNodeHeightOperator, ar::Float64) = (op.sigma = _adapt
 tune_operator!(op::BactrianRootHeightScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
 tune_operator!(op::BactrianTreeScaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.005, hi=1.5))
 tune_operator!(op::UCLNStdevRescaleOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.30, lo=0.01, hi=2.0))
+tune_operator!(op::UCLNHyperparameterBlockOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
 tune_operator!(op::UCLNRateSwapOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))
 tune_operator!(op::UCLNNonCenteredHMCOperator, ar::Float64) = (op.step_size = _adapt_scale(op.step_size, ar; target=0.65, lo=0.005, hi=1.5))
 tune_operator!(op::CoordinatedSubtreeRateOperator, ar::Float64) = (op.delta = _adapt_scale(op.delta, ar; target=0.35, lo=0.01, hi=2.0))

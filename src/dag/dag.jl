@@ -326,13 +326,32 @@ function set_value!(dag::ModelDAG, name::Symbol, val)
     return dag
 end
 
-function _eval_stochastic_logp(nd::StochasticNode, dag::ModelDAG; force_full::Bool = false)::Float64
+function _eval_stochastic_logp(
+    nd::StochasticNode,
+    dag::ModelDAG;
+    force_full::Bool = false,
+    allow_unchanged_skip::Bool = false
+)::Float64
+    old_dist = nd.last_dist
     dist = nd.dist_fn(dag)
     nd.last_dist = dist
     val = nd.value
     if dist isa PhyloCTMC
         val === nothing && return 0.0
         val isa SiteAlignment || error("PhyloCTMC node :$(nd.name) must be clamped to a SiteAlignment")
+        # M3a: Zero-pruning invariance check for pure UncorrelatedRelaxedClock hyperparameter
+        # updates (e.g., ucld_mean / ucld_stdev). When tree, sub_model, rate_model,
+        # rate_multiplier, and clock.branch_rates are all strictly unchanged, sequence logL is invariant.
+        if allow_unchanged_skip && nd.cache !== nothing && old_dist isa PhyloCTMC &&
+           dist.tree === old_dist.tree && !any(dist.tree.dirty) &&
+           dist.sub_model === old_dist.sub_model &&
+           dist.rate_model === old_dist.rate_model &&
+           dist.rate_multiplier == old_dist.rate_multiplier &&
+           dist.clock isa UncorrelatedRelaxedClock && old_dist.clock isa UncorrelatedRelaxedClock &&
+           dist.clock.branch_rates == old_dist.clock.branch_rates &&
+           isfinite(nd.logp)
+            return nd.logp
+        end
         rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
         nc_needed = effective_ncategories(dist.sub_model, rm)
         if nd.cache === nothing || nd.cache.ncats != nc_needed
@@ -389,7 +408,7 @@ function evaluate!(dag::ModelDAG; force_full::Bool = false)
                         end
                     end
                 end
-                nd.logp = _eval_stochastic_logp(nd, dag; force_full=ctmc_force)
+                nd.logp = _eval_stochastic_logp(nd, dag; force_full=ctmc_force, allow_unchanged_skip=!force_full)
                 nd.dirty = false
             end
         end

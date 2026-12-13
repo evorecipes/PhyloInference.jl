@@ -74,6 +74,9 @@ function default_operators(
     avmvn_weight::Float64 = 8.0,
     coord_hr_weight::Union{Nothing, Float64} = nothing,
     ucln_ncp::Bool = true,
+    ucln_ncp_weight::Float64 = 6.0,
+    ucln_hyper_block::Bool = true,
+    ucln_hyper_weight::Float64 = 4.0,
     ucln_swap::Bool = true,
     ucln_subtree_coord::Bool = true,
     ucln_hmc::Bool = false,
@@ -403,7 +406,10 @@ function default_operators(
                         push!(ops, HeteroCoordinatedCrownRateOperator(tn, rn; mean_name=mean_nm, pop_name=pop_nm, delta=0.20, weight=10.0))
                     end
                     if ucln_ncp && mean_nm !== nothing && sd_nm !== nothing
-                        push!(ops, UCLNStdevRescaleOperator(tn, rn, mean_nm, sd_nm; delta=0.25, weight=6.0))
+                        push!(ops, UCLNStdevRescaleOperator(tn, rn, mean_nm, sd_nm; delta=0.25, weight=ucln_ncp_weight))
+                    end
+                    if ucln_hyper_block && mean_nm !== nothing && sd_nm !== nothing
+                        push!(ops, UCLNHyperparameterBlockOperator(tn, rn, mean_nm, sd_nm; n_inner=8, delta=0.20, weight=ucln_hyper_weight))
                     end
                     if ucln_swap
                         push!(ops, UCLNRateSwapOperator(tn, rn; delta=0.25, weight=max(8.0, 0.25 * ntips(tr_tn))))
