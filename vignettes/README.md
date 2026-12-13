@@ -1,0 +1,30 @@
+# PhyloInference.jl Vignettes
+
+Each numbered subdirectory contains a self-contained [Quarto](https://quarto.org) vignette (`.qmd`) and a checked-in GitHub-Flavored Markdown render (`.md`) executed against `PhyloInference.jl` so every vignette can be browsed directly on GitHub or rendered locally to HTML/PDF.
+
+| Vignette | Topic |
+|---|---|
+| [`01_getting_started`](01_getting_started/01_getting_started.md) | First phylogenetic analysis: `@phylomodel`, ML, MAP, Bayesian `:NUTS`, MCC tree & BEAST export |
+| [`02_codon_and_aa_models`](02_codon_and_aa_models/02_codon_and_aa_models.md) | Amino acid (`LG+G4`), codon (`GY94`), mixed DNA+Codon+AA partitions & eigenspace directional ML |
+| [`03_molecular_clocks`](03_molecular_clocks/03_molecular_clocks.md) | Heterochronous dating, TempEst `clock_signal_check`, `StrictClock` vs `UCLNClock` relaxed clocks |
+| [`04_coalescent_and_skygrid`](04_coalescent_and_skygrid/04_coalescent_and_skygrid.md) | Constant, Rao-Blackwellized Collapsed, GMRF Skygrid (`SkygridBlockOperator`) & serial BDSKY |
+| [`05_structured_coalescent`](05_structured_coalescent/05_structured_coalescent.md) | Differentiable Island & epidemic ODE structured coalescent priors, `StructuredCoalescentBlockOperator` & ancestral demes |
+| [`06_discrete_phylogeography`](06_discrete_phylogeography/06_discrete_phylogeography.md) | Discrete trait CTMC, BSSVS Bayes factors, GLM phylogeography, ancestral sampling & analytical Van Loan Markov jumps/skyline |
+| [`07_continuous_rrw_phylogeography`](07_continuous_rrw_phylogeography/07_continuous_rrw_phylogeography.md) | Continuous Brownian & Cauchy RRW phylogeography, missing/partial tip coordinates & ancestral `(lat, lon)` reconstruction |
+| [`08_backends_and_performance`](08_backends_and_performance/08_backends_and_performance.md) | `AutoBackend`, `ExactRepeatBackend`, `Float32Backend`, `warmstart_timetree`, `LorentzSPROperator` & `sample_nrpt` |
+
+## Rendering with Quarto
+
+From this directory (requires [Quarto](https://quarto.org) and Julia):
+
+```bash
+julia --project=. -e 'using Pkg; Pkg.develop(path=".."); Pkg.instantiate()'
+julia --project=. -e 'using PhyloInference'   # warm precompilation cache
+quarto render 01_getting_started/01_getting_started.qmd
+```
+
+You can also execute and re-render all GFM `.md` files directly from Julia without a Quarto CLI installation:
+
+```bash
+julia --project=. render_gfm.jl
+```

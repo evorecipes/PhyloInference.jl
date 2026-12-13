@@ -1,0 +1,7 @@
+Manifest.toml
+*.html
+*.pdf
+_site/
+.quarto/
+*_files/
+!.quarto/_freeze/

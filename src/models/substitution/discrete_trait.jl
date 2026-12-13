@@ -105,9 +105,11 @@ function _stationary_distribution(Q::Matrix{Float64})::Vector{Float64}
     A[K, :] .= 1.0
     b = zeros(Float64, K)
     b[K] = 1.0
-    pi_v = A \ b
+    F = lu(A; check = false)
+    pi_v = issuccess(F) ? (F \ b) : fill(1.0 / K, K)
     @inbounds for i in 1:K
-        pi_v[i] = max(pi_v[i], 1e-12)
+        v = pi_v[i]
+        pi_v[i] = (isfinite(v) && v > 1e-12) ? v : 1e-12
     end
     pi_v ./= sum(pi_v)
     return pi_v
@@ -225,7 +227,7 @@ struct DiscreteTraitModel <: AbstractSubstitutionModel
             @inbounds for i in 1:K
                 mu -= pi_root[i] * Q[i, i]
             end
-            valid = mu > 0.0
+            valid = mu > 0.0 && (!check_connected || _is_undirected_connected(Q))
             if normalize && mu > 0.0
                 Q ./= mu
             end

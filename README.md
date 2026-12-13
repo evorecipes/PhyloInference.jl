@@ -123,6 +123,12 @@ end
 post = sample_mcmc(model; n_iter=15_000, burnin=4_000, thin=10, continuous_sampler=:MH)
 ```
 
+## Vignettes & Documentation
+
+- **Worked Quarto Vignettes**: Eight self-contained executable Quarto vignettes (`.qmd` + checked-in GFM `.md` renders) live in [`vignettes/`](vignettes/README.md), covering `@phylomodel` ML/MAP/`:NUTS`, AA/Codon/mixed partitions, heterochronous UCLN clocks, collapsed/Skygrid/BDSKY phylodynamics, differentiable structured coalescent ODEs, discrete BSSVS/GLM/Markov-jump phylogeography, continuous Brownian/RRW `(lat, lon)` phylogeography, and backends/NRPT.
+- **Documenter.jl Reference**: Executable `@example` guides and full API reference in [`docs/`](docs/src/index.md) (including a dedicated [`Vignettes`](docs/src/vignettes.md) section).
+- **Engineering Wiki**: Full OKF v0.3 benchmark & ablation archive in [`lab/wiki/`](lab/wiki/index.md).
+
 ## Running Tests & Wiki Validation
 
 ```bash

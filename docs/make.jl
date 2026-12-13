@@ -1,18 +1,31 @@
 using Documenter
 using PhyloInference
 
-makedocs(
+DocMeta.setdocmeta!(PhyloInference, :DocTestSetup, :(using PhyloInference); recursive = true)
+
+makedocs(;
     sitename = "PhyloInference.jl",
     modules = [PhyloInference],
-    format = Documenter.HTML(
+    warnonly = [:missing_docs],
+    format = Documenter.HTML(;
         prettyurls = get(ENV, "CI", "false") == "true",
         canonical = "https://evorecipes.github.io/PhyloInference.jl/",
+        size_threshold_ignore = ["api.md"],
     ),
     pages = [
         "Home" => "index.md",
-        "Tutorials & DSL" => "tutorials.md",
-        "Phylodynamics.jl Integration" => "phylodynamics.md",
+        "Getting Started" => "getting_started.md",
+        "Graphical Model DSL" => "dsl.md",
+        "Models & Backends" => "models.md",
+        "Inference & Samplers" => "inference.md",
+        "Phylodynamics" => "phylodynamics.md",
+        "Phylogeography" => "phylogeography.md",
+        "Vignettes" => "vignettes.md",
         "API Reference" => "api.md",
     ],
-    checkdocs = :none,
+)
+
+deploydocs(;
+    repo = "github.com/evorecipes/PhyloInference.jl.git",
+    devbranch = "main",
 )
