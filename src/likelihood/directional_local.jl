@@ -18,28 +18,74 @@ function transition_012!(
     dP::AbstractMatrix{Float64},
     d2P::AbstractMatrix{Float64},
     model::AbstractSubstitutionModel,
-    t::Float64
+    t::Float64;
+    W_buf::Union{Nothing, Matrix{Float64}} = nothing
 )
     ec = eigen_cache(model)
     ns = length(ec.lambda)
     U = ec.U
     Uinv = ec.Uinv
     lam = ec.lambda
-    @inbounds for j in 1:ns, i in 1:ns
-        s0 = 0.0; s1 = 0.0; s2 = 0.0
-        for k in 1:ns
-            lk = lam[k]
-            e = exp(lk * t)
-            c = U[i, k] * Uinv[k, j] * e
-            s0 += c
-            c1 = lk * c
-            s1 += c1
-            s2 += lk * c1
+    if ns <= 4
+        @inbounds begin
+            e0_1 = exp(lam[1] * t); e0_2 = exp(lam[2] * t); e0_3 = exp(lam[3] * t); e0_4 = exp(lam[4] * t)
+            if ns == 4
+                l1 = lam[1]; l2 = lam[2]; l3 = lam[3]; l4 = lam[4]
+                e1_1 = l1 * e0_1; e1_2 = l2 * e0_2; e1_3 = l3 * e0_3; e1_4 = l4 * e0_4
+                e2_1 = l1 * e1_1; e2_2 = l2 * e1_2; e2_3 = l3 * e1_3; e2_4 = l4 * e1_4
+                for j in 1:4, i in 1:4
+                    u1 = U[i, 1] * Uinv[1, j]; u2 = U[i, 2] * Uinv[2, j]
+                    u3 = U[i, 3] * Uinv[3, j]; u4 = U[i, 4] * Uinv[4, j]
+                    s0 = u1 * e0_1 + u2 * e0_2 + u3 * e0_3 + u4 * e0_4
+                    P[i, j] = s0 < 0.0 ? 0.0 : s0
+                    dP[i, j] = u1 * e1_1 + u2 * e1_2 + u3 * e1_3 + u4 * e1_4
+                    d2P[i, j] = u1 * e2_1 + u2 * e2_2 + u3 * e2_3 + u4 * e2_4
+                end
+            else
+                e0 = (e0_1, e0_2, e0_3, e0_4)
+                for j in 1:ns, i in 1:ns
+                    s0 = 0.0; s1 = 0.0; s2 = 0.0
+                    for k in 1:ns
+                        lk = lam[k]
+                        c = U[i, k] * Uinv[k, j] * e0[k]
+                        s0 += c; c1 = lk * c; s1 += c1; s2 += lk * c1
+                    end
+                    P[i, j] = s0 < 0.0 ? 0.0 : s0
+                    dP[i, j] = s1; d2P[i, j] = s2
+                end
+            end
         end
-        P[i, j] = s0 < 0.0 ? 0.0 : s0
-        dP[i, j] = s1
-        d2P[i, j] = s2
+        return P, dP, d2P
     end
+
+    # M5a: O(ns) exp() + BLAS DGEMM for ns > 4 (3,721× fewer exp() calls on Codon61!)
+    W = W_buf === nothing ? Matrix{Float64}(undef, ns, ns) : W_buf
+    e0v = Vector{Float64}(undef, ns)
+    e1v = Vector{Float64}(undef, ns)
+    e2v = Vector{Float64}(undef, ns)
+    @inbounds for k in 1:ns
+        lk = lam[k]
+        ev = exp(lk * t)
+        e0v[k] = ev
+        ev1 = lk * ev
+        e1v[k] = ev1
+        e2v[k] = lk * ev1
+    end
+    @inbounds for j in 1:ns, k in 1:ns
+        W[k, j] = e0v[k] * Uinv[k, j]
+    end
+    mul!(P, U, W)
+    @inbounds for idx in eachindex(P)
+        if P[idx] < 0.0; P[idx] = 0.0; end
+    end
+    @inbounds for j in 1:ns, k in 1:ns
+        W[k, j] = e1v[k] * Uinv[k, j]
+    end
+    mul!(dP, U, W)
+    @inbounds for j in 1:ns, k in 1:ns
+        W[k, j] = e2v[k] * Uinv[k, j]
+    end
+    mul!(d2P, U, W)
     return P, dP, d2P
 end
 
@@ -47,19 +93,30 @@ struct EdgeNewtonScratch
     P::Matrix{Float64}
     dP::Matrix{Float64}
     d2P::Matrix{Float64}
+    W_ns::Matrix{Float64}
     a0::Matrix{Float64}
     a1::Matrix{Float64}
     a2::Matrix{Float64}
     m0::Matrix{Float64}
     m1::Matrix{Float64}
     m2::Matrix{Float64}
+    # M5b: Preallocated eigenspace buffers for ns >= 10 (AA20 / Codon61)
+    Z_eig::Array{Float64, 3}
+    e0_vec::Vector{Float64}
+    e1_vec::Vector{Float64}
+    e2_vec::Vector{Float64}
 end
 EdgeNewtonScratch(ns::Int, np::Int, nc::Int) = EdgeNewtonScratch(
     Matrix{Float64}(undef, ns, ns), Matrix{Float64}(undef, ns, ns), Matrix{Float64}(undef, ns, ns),
+    ns > 4 ? Matrix{Float64}(undef, ns, ns) : Matrix{Float64}(undef, 0, 0),
     Matrix{Float64}(undef, np, nc), Matrix{Float64}(undef, np, nc), Matrix{Float64}(undef, np, nc),
     ns > 4 ? Matrix{Float64}(undef, ns, np) : Matrix{Float64}(undef, 0, 0),
     ns > 4 ? Matrix{Float64}(undef, ns, np) : Matrix{Float64}(undef, 0, 0),
-    ns > 4 ? Matrix{Float64}(undef, ns, np) : Matrix{Float64}(undef, 0, 0)
+    ns > 4 ? Matrix{Float64}(undef, ns, np) : Matrix{Float64}(undef, 0, 0),
+    ns >= 10 ? Array{Float64, 3}(undef, ns, np, nc) : Array{Float64, 3}(undef, 0, 0, 0),
+    ns >= 10 ? Vector{Float64}(undef, ns) : Float64[],
+    ns >= 10 ? Vector{Float64}(undef, ns) : Float64[],
+    ns >= 10 ? Vector{Float64}(undef, ns) : Float64[]
 )
 
 """
@@ -93,7 +150,7 @@ function edge_loglik_and_derivs(
     @inbounds for c in 1:nc
         rc = rates[c]
         if need_derivs
-            transition_012!(P, dP, d2P, models[c], rc * t)
+            transition_012!(P, dP, d2P, models[c], rc * t; W_buf = (ns > 4 ? es.W_ns : nothing))
             if rc != 1.0
                 r2 = rc * rc
                 for idx in eachindex(dP)
@@ -208,6 +265,109 @@ Safeguarded O(1)-node Newton-Raphson optimization of a single branch length `t`
 given fixed directional messages `(q_top, sc_top)` and `(f_bot, sc_bot)` plus
 optional univariate log-prior `branch_prior`.
 """
+# M5b: Eigenspace Z_{k,p,c} edge log-likelihood & 1st/2nd derivatives for ns >= 10 (AA20 / Codon61).
+# Builds Z[k,p,c] = (U' * q_top)[k,p,c] * (Uinv * f_bot)[k,p,c] ONCE (2 DGEMMs total per edge),
+# then every Newton / backtracking step needs ONLY O(ns) exp() + O(ns * np) FMAs (ZERO DGEMMs!).
+function _build_edge_eigenspace!(
+    es::EdgeNewtonScratch,
+    q_top::Array{Float64, 3},
+    f_bot::Array{Float64, 3},
+    models::Vector{AbstractSubstitutionModel}
+)::Vector{Vector{Float64}}
+    ns, np, nc = size(q_top)
+    Z = es.Z_eig
+    Ut_q = es.m0
+    Ui_f = es.m1
+    lams = Vector{Vector{Float64}}(undef, nc)
+    @inbounds for c in 1:nc
+        ec = eigen_cache(models[c])
+        lams[c] = ec.lambda
+        mul!(Ut_q, transpose(ec.U), view(q_top, :, :, c))
+        mul!(Ui_f, ec.Uinv, view(f_bot, :, :, c))
+        for p in 1:np
+            @simd for k in 1:ns
+                Z[k, p, c] = Ut_q[k, p] * Ui_f[k, p]
+            end
+        end
+    end
+    return lams
+end
+
+function _edge_loglik_and_derivs_eig(
+    es::EdgeNewtonScratch,
+    lams::Vector{Vector{Float64}},
+    sc_top::Matrix{Float64},
+    sc_bot::Matrix{Float64},
+    pat_weights::AbstractVector{<:Real},
+    rates::Vector{Float64},
+    cat_weights::Vector{Float64},
+    t::Float64
+)::Tuple{Float64, Float64, Float64}
+    Z = es.Z_eig
+    ns, np, nc = size(Z)
+    a0 = es.a0; a1 = es.a1; a2 = es.a2
+    e0 = es.e0_vec; e1 = es.e1_vec; e2 = es.e2_vec
+
+    @inbounds for c in 1:nc
+        rc = rates[c]
+        lam = lams[c]
+        for k in 1:ns
+            rl = rc * lam[k]
+            ev0 = exp(rl * t)
+            e0[k] = ev0
+            ev1 = rl * ev0
+            e1[k] = ev1
+            e2[k] = rl * ev1
+        end
+        for p in 1:np
+            s0 = 0.0; s1 = 0.0; s2 = 0.0
+            @simd for k in 1:ns
+                z = Z[k, p, c]
+                s0 += z * e0[k]
+                s1 += z * e1[k]
+                s2 += z * e2[k]
+            end
+            a0[p, c] = s0
+            a1[p, c] = s1
+            a2[p, c] = s2
+        end
+    end
+
+    total_ll = 0.0; total_d1 = 0.0; total_d2 = 0.0
+    @inbounds for p in 1:np
+        max_lp = -Inf
+        for c in 1:nc
+            v = a0[p, c]
+            lp = v > 0.0 ? (log(cat_weights[c]) + log(v) + sc_top[p, c] + sc_bot[p, c]) : -Inf
+            if lp > max_lp; max_lp = lp; end
+        end
+        isfinite(max_lp) || return (-Inf, 0.0, 0.0)
+        sum_w = 0.0
+        for c in 1:nc
+            v = a0[p, c]
+            if v > 0.0
+                sum_w += exp((log(cat_weights[c]) + log(v) + sc_top[p, c] + sc_bot[p, c]) - max_lp)
+            end
+        end
+        log_Ls = max_lp + log(sum_w)
+        wp = pat_weights[p]
+        total_ll += wp * log_Ls
+        r1 = 0.0; r2 = 0.0
+        inv_sw = 1.0 / sum_w
+        for c in 1:nc
+            v = a0[p, c]
+            if v > 0.0
+                gam = exp((log(cat_weights[c]) + log(v) + sc_top[p, c] + sc_bot[p, c]) - max_lp) * inv_sw
+                r1 += gam * (a1[p, c] / v)
+                r2 += gam * (a2[p, c] / v)
+            end
+        end
+        total_d1 += wp * r1
+        total_d2 += wp * (r2 - r1 * r1)
+    end
+    return (total_ll, total_d1, total_d2)
+end
+
 function optimize_edge_newton(
     q_top::Array{Float64, 3},
     sc_top::Matrix{Float64},
@@ -228,7 +388,13 @@ function optimize_edge_newton(
     ns, np, nc = size(q_top)
     es = scratch === nothing ? EdgeNewtonScratch(ns, np, nc) : scratch
     t = clamp(t_init, t_min, t_max)
-    ll, d1, d2 = edge_loglik_and_derivs(q_top, sc_top, f_bot, sc_bot, pat_weights, models, rates, cat_weights, t; need_derivs=true, scratch=es)
+
+    use_eig = (ns >= 10)
+    lams_eig = use_eig ? _build_edge_eigenspace!(es, q_top, f_bot, models) : Vector{Float64}[]
+
+    ll, d1, d2 = use_eig ?
+        _edge_loglik_and_derivs_eig(es, lams_eig, sc_top, sc_bot, pat_weights, rates, cat_weights, t) :
+        edge_loglik_and_derivs(q_top, sc_top, f_bot, sc_bot, pat_weights, models, rates, cat_weights, t; need_derivs=true, scratch=es)
     if branch_prior !== nothing
         # Add prior logpdf + numerical 1st/2nd derivatives in t
         lp0 = Float64(logpdf(branch_prior, t))
@@ -257,7 +423,9 @@ function optimize_edge_newton(
         # Backtracking line search (at most 3 halvings)
         accepted = false
         for _bt in 1:3
-            ll_c, d1_c, d2_c = edge_loglik_and_derivs(q_top, sc_top, f_bot, sc_bot, pat_weights, models, rates, cat_weights, t_cand; need_derivs=true, scratch=es)
+            ll_c, d1_c, d2_c = use_eig ?
+                _edge_loglik_and_derivs_eig(es, lams_eig, sc_top, sc_bot, pat_weights, rates, cat_weights, t_cand) :
+                edge_loglik_and_derivs(q_top, sc_top, f_bot, sc_bot, pat_weights, models, rates, cat_weights, t_cand; need_derivs=true, scratch=es)
             if branch_prior !== nothing
                 lp0 = Float64(logpdf(branch_prior, t_cand))
                 h = min(1e-5, 0.25 * t_cand)
@@ -565,7 +733,8 @@ function directional_branch_and_nni_sweep!(
     tree_name::Symbol;
     include_prior::Bool = false,
     optimize_nni_branch::Bool = true,
-    optimize_branches::Bool = true
+    optimize_branches::Bool = true,
+    do_nni::Bool = true
 )::Bool
     tr = dag[tree_name]::UnrootedTree
     nt = ntips(tr)
@@ -647,6 +816,8 @@ function directional_branch_and_nni_sweep!(
         mark_node_dirty!(dag, tree_name)
         evaluate!(dag; force_full=true)
     end
+
+    do_nni || return improved_any
 
     # Phase 2: O(1)-node 4-subtree directional NNI scoring across all internal edges!
     populate_all_up_messages!(cache, tr, dist.sub_model, rm, dist.clock)
