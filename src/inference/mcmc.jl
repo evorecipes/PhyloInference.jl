@@ -317,9 +317,11 @@ function default_operators(
             elseif nd.value isa AbstractVector{<:Real}
                 is_pos_vec = (dist isa BranchRatePrior) ||
                              (dist isa Distributions.Product && all(d -> minimum(d) >= 0.0, dist.v))
-                skip_idx = 0
-                for (tn, rname) in relaxed_rate_nodes
-                    rname == cn && (skip_idx = root_node(dag[tn]); break)
+                skip_idx = dist isa BranchRatePrior ? dist.root_idx : 0
+                if skip_idx == 0
+                    for (tn, rname) in relaxed_rate_nodes
+                        rname == cn && (skip_idx = root_node(dag[tn]); break)
+                    end
                 end
                 if is_pos_vec
                     push!(ops, BactrianVectorScaleOperator(cn; skip_index=skip_idx, delta=0.35, m=(use_bactrian ? 0.95 : 0.0), weight=max(10.0, 0.5 * length(nd.value))))

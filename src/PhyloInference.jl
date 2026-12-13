@@ -183,6 +183,19 @@ export AbstractAlphabet,
        markov_jump_skyline,
        ncomponents,
 
+       ContinuousTraitData,
+       ndims_trait,
+       AbstractContinuousTraitModel,
+       BrownianTraitModel,
+       RRWTraitModel,
+       diffusion_precision_2d,
+       trait_dimension,
+       continuous_trait_loglikelihood,
+       ancestral_continuous_trait_means,
+       sample_ancestral_continuous_traits,
+       simulate_continuous_traits,
+       PhyloContinuousTrait,
+
        AbstractRateModel,
        UniformRates,
        DiscreteGamma,
@@ -436,6 +449,7 @@ include("models/substitution/discrete_trait.jl")
 include("models/treepriors/treepriors.jl")
 include("models/treepriors/collapsed_coalescent.jl")
 include("models/treepriors/structured_coalescent.jl")
+include("models/continuous_traits.jl")
 
 include("likelihood/pruning.jl")
 include("likelihood/pruning_fp32.jl")

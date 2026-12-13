@@ -192,7 +192,7 @@ function add_stochastic!(
     dist = dist_fn(dag)
     val = if init !== nothing
         init isa AbstractPhyloTree ? copy(init) : deepcopy(init)
-    elseif dist isa PhyloCTMC
+    elseif dist isa PhyloCTMC || dist isa PhyloContinuousTrait
         nothing
     elseif dist isa Distribution
         _default_init(dist)
@@ -341,6 +341,10 @@ function _eval_stochastic_logp(nd::StochasticNode, dag::ModelDAG; force_full::Bo
         end
         # Check if any non-tree parent (Q, site_rates, clock) changed -> force full pruning
         return tree_loglikelihood!(nd.cache, dist.tree, dist.sub_model, rm, dist.clock; force_full=force_full)
+    elseif dist isa PhyloContinuousTrait
+        val === nothing && return 0.0
+        val isa ContinuousTraitData || error("PhyloContinuousTrait node :$(nd.name) must be clamped to a ContinuousTraitData")
+        return Float64(continuous_trait_loglikelihood(dist.tree, val, dist.model; clock = dist.clock))
     elseif dist isa AbstractTreePrior
         return tree_logpdf(dist, val)
     elseif dist isa Distribution
