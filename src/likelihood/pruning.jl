@@ -12,6 +12,8 @@
 # ==============================================================================
 
 const _SCALE_THRESHOLD = 1e-30
+const _SCALE_POW2 = ldexp(1.0, 128)
+const _LOG_INV_SCALE_POW2 = -128.0 * log(2.0)
 
 """
     AbstractLikelihoodCache
@@ -91,10 +93,17 @@ mutable struct TreeLikelihoodCache <: AbstractLikelihoodCache
     active_slot::Vector{Int}
     saved_slot::Vector{Int}
     # Cached branch transition matrices P_bufs[u] (ns × (ns+1) × nc) & derivatives dP_bufs[u]
+    # Double-buffered via O(1) pointer swap on write (P_bufs_alt / last_P_subs_alt) so rejected
+    # MCMC moves never clobber accepted transition matrices (RevBayes PR #1136 trick).
     P_bufs::Vector{Array{Float64, 3}}
+    P_bufs_alt::Vector{Array{Float64, 3}}
     dP_bufs::Vector{Array{Float64, 3}}
     last_P_subs::Vector{Float64}
+    last_P_subs_alt::Vector{Float64}
+    P_dirty::BitVector
+    P_swapped::Vector{Int}
     last_model_hash::UInt64
+    saved_model_hash::UInt64
     # Cached child-to-parent messages msg_bufs[u] (ns × np × nc) (lazily allocated for gradients/adjoints!)
     msg_bufs::Vector{Array{Float64, 3}}
     # M1: Per-thread L1/L2-resident scratch matrices for ns != 4 hot-loop DGEMM
@@ -232,6 +241,7 @@ function TreeLikelihoodCache(
     end
 
     P_bufs = [ones(Float64, ns, ns + 1, nc) for _ in 1:ntot]
+    P_bufs_alt = [ones(Float64, ns, ns + 1, nc) for _ in 1:ntot]
     # M1: Lazily allocate gradient/adjoint buffers ONLY when populate_msgs=true / gradients are called!
     dP_bufs = [Array{Float64, 3}(undef, 0, 0, 0) for _ in 1:ntot]
     msg_bufs = [Array{Float64, 3}(undef, 0, 0, 0) for _ in 1:ntot]
@@ -250,7 +260,10 @@ function TreeLikelihoodCache(
         tip_states, tip_is_compact,
         partials, cum_scales,
         ones(Int, ntot), ones(Int, ntot),
-        P_bufs, dP_bufs, fill(-1.0, ntot), UInt64(0),
+        P_bufs, P_bufs_alt, dP_bufs,
+        fill(-1.0, ntot), fill(-1.0, ntot),
+        falses(ntot), sizehint!(Int[], ntot),
+        UInt64(0), UInt64(0),
         msg_bufs, msg1_thr, msg2_thr, W_thr, false,
         up_partials, up_scales,
         nothing, UInt64(0),
@@ -389,9 +402,24 @@ end
     return ec
 end
 
+@inline function _swap_P_for_write!(cache::TreeLikelihoodCache, v::Int)
+    @inbounds if !cache.P_dirty[v]
+        cache.P_dirty[v] = true
+        push!(cache.P_swapped, v)
+        cache.P_bufs[v], cache.P_bufs_alt[v] = cache.P_bufs_alt[v], cache.P_bufs[v]
+        cache.last_P_subs[v], cache.last_P_subs_alt[v] = cache.last_P_subs_alt[v], cache.last_P_subs[v]
+    end
+    return nothing
+end
+
 """Save active double-buffer slot indices before an MCMC proposal for O(1) rollback."""
 function checkpoint_cache!(cache::TreeLikelihoodCache)
     copyto!(cache.saved_slot, cache.active_slot)
+    @inbounds for v in cache.P_swapped
+        cache.P_dirty[v] = false
+    end
+    empty!(cache.P_swapped)
+    cache.saved_model_hash = cache.last_model_hash
     cache.saved_any_scaled = cache.any_scaled
     cache.saved_partials_valid = cache.partials_valid
     cache.saved_loglik = cache.last_loglik
@@ -401,6 +429,13 @@ end
 """Restore double-buffer slot indices after a rejected MCMC proposal in O(1) time."""
 function rollback_cache!(cache::TreeLikelihoodCache)
     copyto!(cache.active_slot, cache.saved_slot)
+    @inbounds for v in cache.P_swapped
+        cache.P_bufs[v], cache.P_bufs_alt[v] = cache.P_bufs_alt[v], cache.P_bufs[v]
+        cache.last_P_subs[v], cache.last_P_subs_alt[v] = cache.last_P_subs_alt[v], cache.last_P_subs[v]
+        cache.P_dirty[v] = false
+    end
+    empty!(cache.P_swapped)
+    cache.last_model_hash = cache.saved_model_hash
     if cache.any_scaled && !cache.saved_any_scaled
         # Clear any scale buffers written by the rejected proposal so fast unscaled path stays exact
         for u in (cache.ntips + 1):cache.ntotal
@@ -518,7 +553,7 @@ end
 @inline function _model_fingerprint(sub_model::M, rates::Vector{Float64})::UInt64 where {M<:AbstractSubstitutionModel}
     h = objectid(M)
     if sub_model isa MixtureSubstitutionModel
-        h = hash(sub_model.weights, hash(sub_model.rates, h))
+        h = hash(sub_model.rates, h)
         for comp in sub_model.components
             h = hash(_model_fingerprint(comp, _UNIFORM_ONE), h)
         end
@@ -677,6 +712,7 @@ end
 end
 
 # Rare rescaling pass invoked ONLY when min_mmax < _SCALE_THRESHOLD!
+# Uses exact IEEE-754 power-of-two scaling (2^128): zero divisions, zero log(), zero mantissa rounding!
 @noinline function _rescale_4_slice!(
     dst::Array{Float64, 3},
     dst_sc::Matrix{Float64},
@@ -691,12 +727,20 @@ end
             v1 = dst[1, p, c]; v2 = dst[2, p, c]; v3 = dst[3, p, c]; v4 = dst[4, p, c]
             mmax = max(max(v1, v2), max(v3, v4))
             if mmax > 0.0 && mmax < _SCALE_THRESHOLD
-                inv_m = 1.0 / mmax
-                dst[1, p, c] = v1 * inv_m
-                dst[2, p, c] = v2 * inv_m
-                dst[3, p, c] = v3 * inv_m
-                dst[4, p, c] = v4 * inv_m
-                dst_sc[p, c] = init_zero ? log(mmax) : (dst_sc[p, c] + log(mmax))
+                lsc = 0.0
+                while mmax < _SCALE_THRESHOLD
+                    v1 *= _SCALE_POW2
+                    v2 *= _SCALE_POW2
+                    v3 *= _SCALE_POW2
+                    v4 *= _SCALE_POW2
+                    mmax *= _SCALE_POW2
+                    lsc += _LOG_INV_SCALE_POW2
+                end
+                dst[1, p, c] = v1
+                dst[2, p, c] = v2
+                dst[3, p, c] = v3
+                dst[4, p, c] = v4
+                dst_sc[p, c] = init_zero ? lsc : (dst_sc[p, c] + lsc)
                 did_scale = true
             elseif init_zero
                 dst_sc[p, c] = 0.0
@@ -726,11 +770,17 @@ end
                 end
             end
             if mmax > 0.0 && mmax < _SCALE_THRESHOLD
-                inv_m = 1.0 / mmax
-                @simd for s in 1:ns
-                    dst[s, p, c] *= inv_m
+                mult = 1.0
+                lsc = 0.0
+                while mmax < _SCALE_THRESHOLD
+                    mult *= _SCALE_POW2
+                    mmax *= _SCALE_POW2
+                    lsc += _LOG_INV_SCALE_POW2
                 end
-                dst_sc[p, c] = init_zero ? log(mmax) : (dst_sc[p, c] + log(mmax))
+                @simd for s in 1:ns
+                    dst[s, p, c] *= mult
+                end
+                dst_sc[p, c] = init_zero ? lsc : (dst_sc[p, c] + lsc)
                 did_scale = true
             elseif init_zero
                 dst_sc[p, c] = 0.0
@@ -1806,7 +1856,10 @@ function tree_loglikelihood!(
     model_changed = force_full || (mhash != cache.last_model_hash)
     if model_changed
         cache.last_model_hash = mhash
-        fill!(cache.last_P_subs, -1.0)
+        @inbounds for v in 1:cache.ntotal
+            _swap_P_for_write!(cache, v)
+            cache.last_P_subs[v] = -1.0
+        end
     end
 
     if populate_msgs
@@ -1837,7 +1890,9 @@ function tree_loglikelihood!(
             length(dirty_br) < cache.ntotal && resize!(dirty_br, cache.ntotal)
             n_db = 0
             @inbounds for u in dirty_nodes
-                cache.active_slot[u] = 3 - cache.active_slot[u]
+                if cache.active_slot[u] == cache.saved_slot[u]
+                    cache.active_slot[u] = 3 - cache.active_slot[u]
+                end
                 for v in tree.children[u]
                     sv = cache.subs_buf[v]
                     if sv < 0.0 || !isfinite(sv)
@@ -1845,6 +1900,7 @@ function tree_loglikelihood!(
                         return -Inf
                     end
                     if model_changed || sv != last_P[v]
+                        _swap_P_for_write!(cache, v)
                         n_db += 1
                         dirty_br[n_db] = v
                     end
@@ -1888,7 +1944,9 @@ function tree_loglikelihood!(
         else
             W_seq2 = cache.W_thr[1]
             @inbounds for u in dirty_nodes
-                cache.active_slot[u] = 3 - cache.active_slot[u]
+                if cache.active_slot[u] == cache.saved_slot[u]
+                    cache.active_slot[u] = 3 - cache.active_slot[u]
+                end
                 for v in tree.children[u]
                     sv = cache.subs_buf[v]
                     if sv < 0.0 || !isfinite(sv)
@@ -1896,6 +1954,7 @@ function tree_loglikelihood!(
                         return -Inf
                     end
                     if model_changed || sv != last_P[v]
+                        _swap_P_for_write!(cache, v)
                         P_v = cache.P_bufs[v]
                         if is_mix
                             _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)

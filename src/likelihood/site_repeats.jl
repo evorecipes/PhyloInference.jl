@@ -83,8 +83,13 @@ mutable struct SiteRepeatLikelihoodCache <: AbstractLikelihoodCache
     saved_rmap_slot::Vector{Int}
     # Cached branch transition probability matrices P_bufs[u] (ns × (ns+1) × nc)
     P_bufs::Vector{Array{Float64, 3}}
+    P_bufs_alt::Vector{Array{Float64, 3}}
     last_P_subs::Vector{Float64}
+    last_P_subs_alt::Vector{Float64}
+    P_dirty::BitVector
+    P_swapped::Vector{Int}
     last_model_hash::UInt64
+    saved_model_hash::UInt64
     # Zero-alloc epoch-stamped deduplication tables
     direct_stamp::Vector{Int32}
     direct_val::Vector{Int32}
@@ -243,8 +248,10 @@ function SiteRepeatLikelihoodCache(
     end
 
     P_bufs = [Array{Float64, 3}(undef, ns, ns + 1, nc) for _ in 1:ntot]
+    P_bufs_alt = [Array{Float64, 3}(undef, ns, ns + 1, nc) for _ in 1:ntot]
     for u in 1:ntot, c in 1:nc, s in 1:ns
         P_bufs[u][s, ns + 1, c] = 1.0
+        P_bufs_alt[u][s, ns + 1, c] = 1.0
     end
 
     ht_size = max(64, nextpow(2, 2 * np + 16))
@@ -260,7 +267,7 @@ function SiteRepeatLikelihoodCache(
         partials, cum_scales, rmaps,
         ones(Int, ntot), ones(Int, ntot),
         ones(Int, ntot), ones(Int, ntot),
-        P_bufs, fill(-1.0, ntot), UInt64(0),
+        P_bufs, P_bufs_alt, fill(-1.0, ntot), fill(-1.0, ntot), falses(ntot), sizehint!(Int[], ntot), UInt64(0), UInt64(0),
         zeros(Int32, _DIRECT_TABLE_MAX), zeros(Int32, _DIRECT_TABLE_MAX),
         UInt64(ht_size - 1), zeros(Int32, ht_size), zeros(UInt64, ht_size), zeros(Int32, ht_size),
         Int32(0),
@@ -299,9 +306,24 @@ function make_likelihood_cache(b::AutoBackend, aln::SiteAlignment, tree::Abstrac
     end
 end
 
+@inline function _swap_P_for_write!(cache::SiteRepeatLikelihoodCache, v::Int)
+    @inbounds if !cache.P_dirty[v]
+        cache.P_dirty[v] = true
+        push!(cache.P_swapped, v)
+        cache.P_bufs[v], cache.P_bufs_alt[v] = cache.P_bufs_alt[v], cache.P_bufs[v]
+        cache.last_P_subs[v], cache.last_P_subs_alt[v] = cache.last_P_subs_alt[v], cache.last_P_subs[v]
+    end
+    return nothing
+end
+
 function checkpoint_cache!(cache::SiteRepeatLikelihoodCache)
     copyto!(cache.saved_slot, cache.active_slot)
     copyto!(cache.saved_rmap_slot, cache.rmap_slot)
+    @inbounds for v in cache.P_swapped
+        cache.P_dirty[v] = false
+    end
+    empty!(cache.P_swapped)
+    cache.saved_model_hash = cache.last_model_hash
     cache.saved_loglik = cache.last_loglik
     cache.saved_any_scaled = cache.any_scaled
     cache.saved_partials_valid = cache.partials_valid
@@ -311,6 +333,13 @@ end
 function rollback_cache!(cache::SiteRepeatLikelihoodCache)
     copyto!(cache.active_slot, cache.saved_slot)
     copyto!(cache.rmap_slot, cache.saved_rmap_slot)
+    @inbounds for v in cache.P_swapped
+        cache.P_bufs[v], cache.P_bufs_alt[v] = cache.P_bufs_alt[v], cache.P_bufs[v]
+        cache.last_P_subs[v], cache.last_P_subs_alt[v] = cache.last_P_subs_alt[v], cache.last_P_subs[v]
+        cache.P_dirty[v] = false
+    end
+    empty!(cache.P_swapped)
+    cache.last_model_hash = cache.saved_model_hash
     cache.last_loglik = cache.saved_loglik
     cache.any_scaled = cache.saved_any_scaled
     cache.partials_valid = cache.saved_partials_valid
@@ -1584,7 +1613,10 @@ function tree_loglikelihood!(
     model_changed = force_full || (mhash != cache.last_model_hash)
     if model_changed
         cache.last_model_hash = mhash
-        fill!(cache.last_P_subs, -1.0)
+        @inbounds for v in 1:cache.ntotal
+            _swap_P_for_write!(cache, v)
+            cache.last_P_subs[v] = -1.0
+        end
     end
 
     dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, model_changed)
@@ -1611,6 +1643,7 @@ function tree_loglikelihood!(
                     return -Inf
                 end
                 if model_changed || sv != last_P[v]
+                    _swap_P_for_write!(cache, v)
                     n_db += 1
                     dirty_br[n_db] = v
                 end
@@ -1651,8 +1684,10 @@ function tree_loglikelihood!(
     # and queue dense near-root nodes for single-barrier multi-threaded SIMD execution (Stage B)!
     W_seq = cache.W_thr[1]
     @inbounds for u in dirty_nodes
-        new_slot = 3 - cache.active_slot[u]
-        cache.active_slot[u] = new_slot
+        if cache.active_slot[u] == cache.saved_slot[u]
+            cache.active_slot[u] = 3 - cache.active_slot[u]
+        end
+        new_slot = cache.active_slot[u]
         ch = tree.children[u]
         for v in ch
             sv = cache.subs_buf[v]
@@ -1661,6 +1696,7 @@ function tree_loglikelihood!(
                 return -Inf
             end
             if model_changed || sv != last_P[v]
+                _swap_P_for_write!(cache, v)
                 P_v = cache.P_bufs[v]
                 if is_mix
                     _compute_branch_P!(P_v, models::Vector{AbstractSubstitutionModel}, rates, sv, nc)

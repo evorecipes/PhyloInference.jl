@@ -27,6 +27,10 @@ struct PhyloCTMC{
     clock::C
     rate_multiplier::Float64
     backend::B
+    coding::UInt8
+    root_frequencies::Union{Nothing, Vector{Float64}}
+    observation_error_prob::Float64
+    observation_error_freqs::Union{Nothing, Vector{Float64}}
 end
 
 function PhyloCTMC(
@@ -35,11 +39,22 @@ function PhyloCTMC(
     rate_model::AbstractRateModel = UniformRates(),
     clock::AbstractClockModel = (tree isa TimeTree ? StrictClock(1.0) : NoClock()),
     rate_multiplier::Real = 1.0,
-    backend::AbstractLikelihoodBackend = NativeBackend()
+    backend::AbstractLikelihoodBackend = NativeBackend(),
+    coding = UInt8(0x00),
+    root_frequencies::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    observation_error_prob::Real = 0.0,
+    observation_error_freqs::Union{Nothing, AbstractVector{<:Real}} = nothing
 )
     rate_multiplier > 0 || error("PhyloCTMC rate_multiplier must be > 0")
-    return PhyloCTMC(tree, sub_model, rate_model, clock, Float64(rate_multiplier), backend)
+    c_mask = parse_coding(coding)
+    rf = root_frequencies === nothing ? nothing : Float64.(root_frequencies)
+    ef = observation_error_freqs === nothing ? nothing : Float64.(observation_error_freqs)
+    return PhyloCTMC(tree, sub_model, rate_model, clock, Float64(rate_multiplier), backend,
+                     c_mask, rf, Float64(observation_error_prob), ef)
 end
+
+@inline _is_standard_ctmc(d::PhyloCTMC)::Bool =
+    d.coding == UInt8(0x00) && d.root_frequencies === nothing && d.observation_error_prob == 0.0
 
 # ------------------------------------------------------------------------------
 # DAG Nodes
@@ -369,10 +384,30 @@ function _eval_stochastic_logp(
             return nd.logp
         end
         rm = dist.rate_multiplier == 1.0 ? dist.rate_model : _scale_rate_model(dist.rate_model, dist.rate_multiplier)
+        if !_is_standard_ctmc(dist)
+            return ascertainment_loglikelihood(
+                val, dist.tree, dist.sub_model, rm, dist.clock;
+                coding = dist.coding,
+                root_frequencies = dist.root_frequencies,
+                observation_error_prob = dist.observation_error_prob,
+                observation_error_freqs = dist.observation_error_freqs
+            )
+        end
         nc_needed = effective_ncategories(dist.sub_model, rm)
         if nd.cache === nothing || nd.cache.ncats != nc_needed
             nd.cache = make_likelihood_cache(dist.backend, val, dist.tree, dist.sub_model, rm)
             force_full = true
+        elseif force_full && allow_unchanged_skip && old_dist isa PhyloCTMC &&
+               dist.tree === old_dist.tree && !any(dist.tree.dirty) &&
+               dist.sub_model isa MixtureSubstitutionModel && old_dist.sub_model isa MixtureSubstitutionModel &&
+               dist.rate_model == old_dist.rate_model &&
+               dist.rate_multiplier == old_dist.rate_multiplier &&
+               dist.clock == old_dist.clock &&
+               nd.cache.partials_valid
+            # Root-only invalidation: when ONLY MixtureSubstitutionModel weights changed,
+            # _model_fingerprint(sub_model, rates) is unchanged so tree_loglikelihood! skips
+            # internal node pruning and runs only the O(npatterns) root contraction!
+            force_full = false
         end
         # Check if any non-tree parent (Q, site_rates, clock) changed -> force full pruning
         return tree_loglikelihood!(nd.cache, dist.tree, dist.sub_model, rm, dist.clock; force_full=force_full)
@@ -395,7 +430,7 @@ end
 Recompute only dirty deterministic nodes and dirty stochastic log-densities in
 topological order.
 """
-function evaluate!(dag::ModelDAG; force_full::Bool = false)
+function evaluate!(dag::ModelDAG; force_full::Bool = false, skip_clamped::Bool = false)
     # Multi-partition guard: if multiple dirty PhyloCTMC nodes share a tree, preserve
     # `tree.dirty` across all of them so partition 1 clearing `tree.dirty` does not skip partitions 2..K.
     saved_tree_dirty = nothing
@@ -416,22 +451,27 @@ function evaluate!(dag::ModelDAG; force_full::Bool = false)
             end
         elseif nd isa StochasticNode
             if force_full || nd.dirty
+                if skip_clamped && nd.clamped && (nd.last_dist isa PhyloCTMC || nd.last_dist isa PhyloContinuousTrait)
+                    nd.dirty = true
+                    nd.cache !== nothing && _invalidate_cache_partials!(nd.cache)
+                    continue
+                end
                 ctmc_force = force_full
-                if !ctmc_force && nd.last_dist isa PhyloCTMC
-                    for pi in pidxs[i]
-                        if recomp[pi] && !(ordered[pi].value isa AbstractPhyloTree)
-                            ctmc_force = true
-                            break
-                        end
+                if nd.last_dist isa PhyloCTMC
+                    tr_p = nd.last_dist.tree
+                    if saved_tree_dirty === nothing
+                        saved_tree_dirty = Dict{UInt, BitVector}(objectid(tr_p) => copy(tr_p.dirty))
+                    elseif haskey(saved_tree_dirty, objectid(tr_p))
+                        copyto!(tr_p.dirty, saved_tree_dirty[objectid(tr_p)])
+                    else
+                        saved_tree_dirty[objectid(tr_p)] = copy(tr_p.dirty)
                     end
                     if !ctmc_force
-                        tr_p = nd.last_dist.tree
-                        if saved_tree_dirty === nothing
-                            saved_tree_dirty = Dict{UInt, BitVector}(objectid(tr_p) => copy(tr_p.dirty))
-                        elseif haskey(saved_tree_dirty, objectid(tr_p))
-                            copyto!(tr_p.dirty, saved_tree_dirty[objectid(tr_p)])
-                        else
-                            saved_tree_dirty[objectid(tr_p)] = copy(tr_p.dirty)
+                        for pi in pidxs[i]
+                            if recomp[pi] && !(ordered[pi].value isa AbstractPhyloTree)
+                                ctmc_force = true
+                                break
+                            end
                         end
                     end
                 end
@@ -486,12 +526,16 @@ function evaluate_tree_move!(dag::ModelDAG, tree_name::Symbol)
             dnd.value = dnd.fn(dag)
             dnd.dirty = false
         elseif dnd isa StochasticNode
-            if !has_det && dnd.cache !== nothing && dnd.last_dist isa PhyloCTMC && dnd.last_dist.tree === tr
+            if dnd.clamped && dag.likelihood_beta == 0.0 && (dnd.last_dist isa PhyloCTMC || dnd.last_dist isa PhyloContinuousTrait)
+                dnd.dirty = true
+                dnd.cache !== nothing && _invalidate_cache_partials!(dnd.cache)
+            elseif !has_det && dnd.cache !== nothing && dnd.last_dist isa PhyloCTMC && dnd.last_dist.tree === tr
                 if saved_dirty !== nothing && seen_ctmc > 0
                     copyto!(tr.dirty, saved_dirty)
                 end
                 dnd.logp = _eval_cached_ctmc!(dnd.cache, dnd.last_dist; force_full = false)
                 seen_ctmc += 1
+                dnd.dirty = false
             else
                 if saved_dirty !== nothing && dnd.last_dist isa PhyloCTMC && dnd.last_dist.tree === tr && seen_ctmc > 0
                     copyto!(tr.dirty, saved_dirty)
@@ -500,8 +544,8 @@ function evaluate_tree_move!(dag::ModelDAG, tree_name::Symbol)
                 if dnd.last_dist isa PhyloCTMC && dnd.last_dist.tree === tr
                     seen_ctmc += 1
                 end
+                dnd.dirty = false
             end
-            dnd.dirty = false
         end
     end
     return dag
@@ -581,15 +625,21 @@ end
 
 """Total tempered log joint density `logprior(dag) + likelihood_beta * loglikelihood(dag)`."""
 function logjoint(dag::ModelDAG)::Float64
+    beta = dag.likelihood_beta
+    if beta == 0.0
+        _any_dirty(dag) && evaluate!(dag; skip_clamped = true)
+        lp = 0.0
+        @inbounds for nd in dag.prior_nodes
+            lp += nd.logp
+            isfinite(lp) || return -Inf
+        end
+        return lp
+    end
     _any_dirty(dag) && evaluate!(dag)
     lp = 0.0
     @inbounds for nd in dag.prior_nodes
         lp += nd.logp
         isfinite(lp) || return -Inf
-    end
-    beta = dag.likelihood_beta
-    if beta == 0.0
-        return lp
     end
     ll = 0.0
     @inbounds for nd in dag.clamped_nodes

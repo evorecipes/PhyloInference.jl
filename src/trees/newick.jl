@@ -39,7 +39,9 @@ function _parse_newick_ast(newick_str::AbstractString)
         eq_idx = findfirst('=', s)
         eq_idx !== nothing && (s = strip(s[(eq_idx + 1):end]))
     end
-    endswith(s, ";") && (s = strip(s[1:(end - 1)]))
+    endswith(s, ";") || error("Malformed Newick: missing terminating ';'")
+    s = strip(s[1:(end - 1)])
+    isempty(s) && error("Empty Newick string")
 
     chars = collect(s)
     n = length(chars)
@@ -55,11 +57,22 @@ function _parse_newick_ast(newick_str::AbstractString)
         skip_ws()
         while pos[] <= n && chars[pos[]] == '['
             st = pos[]
-            while pos[] <= n && chars[pos[]] != ']'
+            depth = 0
+            while pos[] <= n
+                ch = chars[pos[]]
+                if ch == '['
+                    depth += 1
+                elseif ch == ']'
+                    depth -= 1
+                    if depth == 0
+                        pos[] += 1
+                        break
+                    end
+                end
                 pos[] += 1
             end
-            en = min(pos[], n)
-            pos[] <= n && chars[pos[]] == ']' && (pos[] += 1)
+            depth == 0 || error("Malformed Newick: unclosed '[' comment near position $st")
+            en = pos[] - 1
             merge!(dict, _parse_newick_metadata(String(chars[st:en])))
             skip_ws()
         end
@@ -71,11 +84,24 @@ function _parse_newick_ast(newick_str::AbstractString)
         if pos[] <= n && (chars[pos[]] == '\'' || chars[pos[]] == '"')
             q = chars[pos[]]
             pos[] += 1
-            while pos[] <= n && chars[pos[]] != q
-                push!(buf, chars[pos[]])
-                pos[] += 1
+            closed = false
+            while pos[] <= n
+                if chars[pos[]] == q
+                    if pos[] < n && chars[pos[] + 1] == q
+                        # Escaped quote '' inside '...'
+                        push!(buf, q)
+                        pos[] += 2
+                    else
+                        pos[] += 1
+                        closed = true
+                        break
+                    end
+                else
+                    push!(buf, chars[pos[]])
+                    pos[] += 1
+                end
             end
-            pos[] <= n && (pos[] += 1)
+            closed || error("Malformed Newick: unclosed quoted label")
             return String(buf)
         end
         while pos[] <= n && !(chars[pos[]] in ('(', ')', ',', ':', '[', ';'))
@@ -87,6 +113,9 @@ function _parse_newick_ast(newick_str::AbstractString)
 
     function parse_subtree()::_NewickNode
         skip_ws()
+        # Allow leading [&R] / [&U] annotation before subtree
+        lead_meta = Dict{String, Any}()
+        read_meta!(lead_meta)
         children = _NewickNode[]
         if pos[] <= n && chars[pos[]] == '('
             pos[] += 1
@@ -104,7 +133,7 @@ function _parse_newick_ast(newick_str::AbstractString)
             end
         end
         lbl = read_token()
-        meta = Dict{String, Any}()
+        meta = lead_meta
         read_meta!(meta)
         bl = 0.0
         skip_ws()
@@ -112,13 +141,17 @@ function _parse_newick_ast(newick_str::AbstractString)
             pos[] += 1
             read_meta!(meta)
             num_str = read_token()
-            bl = isempty(num_str) ? 0.0 : parse(Float64, num_str)
+            isempty(num_str) && error("Malformed Newick: missing branch length after ':' near position $(pos[])")
+            bl = parse(Float64, num_str)
             read_meta!(meta)
         end
         return _NewickNode(lbl, bl, meta, children)
     end
 
-    return parse_subtree()
+    ast = parse_subtree()
+    skip_ws()
+    pos[] > n || error("Malformed Newick: unexpected trailing characters near position $(pos[])")
+    return ast
 end
 
 # Collapse degree-1 singleton nodes in AST while summing branch lengths
@@ -420,3 +453,81 @@ function _write_translated_newick(tree::AbstractPhyloTree; include_metadata::Boo
     end
     return fmt(r, true) * ";"
 end
+
+function _apply_translate!(node::_NewickNode, trans::Dict{String, String})
+    if isempty(node.children) && haskey(trans, node.label)
+        node.label = trans[node.label]
+    end
+    for c in node.children
+        _apply_translate!(c, trans)
+    end
+    return node
+end
+
+"""
+    parse_nexus_trees(str::AbstractString; rooted::Bool = true,
+                      tip_dates = nothing, min_branch_length::Float64 = 1e-8) -> Vector{AbstractPhyloTree}
+
+Parse one or more trees from a NEXUS `TREES` block (supporting optional `TRANSLATE`
+tables, `TREE [*] name = [&R|&U] ...`, quoted labels, and nested `[&...]` comments).
+"""
+function parse_nexus_trees(
+    str::AbstractString;
+    rooted::Bool = true,
+    tip_dates = nothing,
+    min_branch_length::Float64 = 1e-8
+)::Vector{AbstractPhyloTree}
+    # Extract TREES block
+    m_blk = match(r"(?is)\bbegin\s+trees\s*;(.*?)\bend\s*;"s, str)
+    blk = m_blk === nothing ? String(str) : String(m_blk.captures[1])
+
+    # Parse optional TRANSLATE block
+    trans = Dict{String, String}()
+    m_tr = match(r"(?is)\btranslate\b(.*?);"s, blk)
+    if m_tr !== nothing
+        tr_body = m_tr.captures[1]
+        for entry in split(tr_body, ',')
+            e = strip(entry)
+            isempty(e) && continue
+            m_kv = match(r"^(\S+)\s+(?:'((?:''|[^'])+)'|(\S+))$", e)
+            if m_kv !== nothing
+                k = String(m_kv.captures[1])
+                v = m_kv.captures[2] !== nothing ? replace(String(m_kv.captures[2]), "''" => "'") : String(m_kv.captures[3])
+                trans[k] = v
+            end
+        end
+    end
+
+    # Match every `tree [*] name = ... ;` statement
+    out = AbstractPhyloTree[]
+    for m in eachmatch(r"(?im)^\s*tree\s+(?:\*\s+)?(?:'[^']+'|\S+)\s*=\s*(.+?;)\s*$", blk)
+        raw_nwk = strip(String(m.captures[1]))
+        # Use AST with TRANSLATE substitution if present
+        if isempty(trans)
+            tr = _parse_phylo_newick(raw_nwk; rooted = rooted, tip_dates = tip_dates, min_branch_length = min_branch_length)
+            push!(out, tr)
+        else
+            ast = _collapse_ast_singletons(_parse_newick_ast(raw_nwk))
+            _apply_translate!(ast, trans)
+            # Re-serialize cleanly or build directly
+            function _ast_to_nwk(nd::_NewickNode, is_r::Bool)::String
+                lbl = if isempty(nd.label)
+                    ""
+                elseif occursin(r"[\s(),:;\[\]']", nd.label)
+                    "'" * replace(nd.label, "'" => "''") * "'"
+                else
+                    nd.label
+                end
+                body = isempty(nd.children) ? lbl : "(" * join([_ast_to_nwk(c, false) for c in nd.children], ",") * ")" * lbl
+                return is_r ? (body * ";") : (body * ":" * string(nd.branch_length))
+            end
+            tr = _parse_phylo_newick(_ast_to_nwk(ast, true); rooted = rooted, tip_dates = tip_dates, min_branch_length = min_branch_length)
+            push!(out, tr)
+        end
+    end
+    isempty(out) && error("No TREE entries found in NEXUS TREES block")
+    return out
+end
+
+read_nexus_trees(path::AbstractString; rooted::Bool = true, tip_dates = nothing, min_branch_length::Float64 = 1e-8) =
+    parse_nexus_trees(read(path, String); rooted = rooted, tip_dates = tip_dates, min_branch_length = min_branch_length)

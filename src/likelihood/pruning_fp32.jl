@@ -10,6 +10,8 @@
 # ==============================================================================
 
 const _SCALE_THRESHOLD_F32 = 1.0f-10
+const _SCALE_POW2_F32 = ldexp(1.0f0, 48)
+const _LOG_INV_SCALE_POW2_F32 = Float32(-48.0 * log(2.0))
 
 """
     Float32Backend(; threaded::Bool = true) <: AbstractLikelihoodBackend
@@ -45,6 +47,7 @@ mutable struct Float32TreeLikelihoodCache <: AbstractLikelihoodCache
     active_slot::Vector{Int}
     saved_slot::Vector{Int}
     P_bufs::Vector{Array{Float32, 3}}
+    P_bufs_alt::Vector{Array{Float32, 3}}
     P_tmp64::Matrix{Float64}
     P_tmp64_thr::Vector{Matrix{Float64}}
     P_work32_thr::Vector{Matrix{Float32}}
@@ -53,7 +56,11 @@ mutable struct Float32TreeLikelihoodCache <: AbstractLikelihoodCache
     Uinv_f32::Matrix{Float32}
     lam_f32::Vector{Float32}
     last_P_subs::Vector{Float64}
+    last_P_subs_alt::Vector{Float64}
+    P_dirty::BitVector
+    P_swapped::Vector{Int}
     last_model_hash::UInt64
+    saved_model_hash::UInt64
     msg_bufs::Vector{Array{Float32, 3}}
     msg1_thr::Vector{Matrix{Float32}}
     msg2_thr::Vector{Matrix{Float32}}
@@ -153,9 +160,11 @@ function Float32TreeLikelihoodCache(
     end
 
     P_bufs = [Array{Float32, 3}(undef, ns, ns + 1, nc) for _ in 1:ntot]
+    P_bufs_alt = [Array{Float32, 3}(undef, ns, ns + 1, nc) for _ in 1:ntot]
     for u in 1:ntot
         @inbounds for c in 1:nc, s in 1:ns
             P_bufs[u][s, ns + 1, c] = 1.0f0
+            P_bufs_alt[u][s, ns + 1, c] = 1.0f0
         end
     end
     # L5a: Per-thread L1/L2-resident msg scratch replaces O(ntot * ns * np * nc) msg_bufs!
@@ -175,10 +184,11 @@ function Float32TreeLikelihoodCache(
         tip_states, tip_is_compact,
         partials, cum_scales,
         ones(Int, ntot), ones(Int, ntot),
-        P_bufs, Matrix{Float64}(undef, ns, ns),
+        P_bufs, P_bufs_alt, Matrix{Float64}(undef, ns, ns),
         P_tmp64_thr, P_work32_thr,
         false, Matrix{Float32}(undef, ns, ns), Matrix{Float32}(undef, ns, ns), Vector{Float32}(undef, ns),
-        fill(-1.0, ntot), UInt64(0),
+        fill(-1.0, ntot), fill(-1.0, ntot), falses(ntot), sizehint!(Int[], ntot),
+        UInt64(0), UInt64(0),
         msg_bufs, msg1_thr, msg2_thr,
         log_w_buf, lc_buf_thr,
         zeros(Float64, ntot),
@@ -207,9 +217,24 @@ make_likelihood_cache(
     rate_model::AbstractRateModel = UniformRates()
 ) = Float32TreeLikelihoodCache(aln, tree, sub_model, rate_model; threaded = b.threaded)
 
+@inline function _swap_P_for_write!(cache::Float32TreeLikelihoodCache, v::Int)
+    @inbounds if !cache.P_dirty[v]
+        cache.P_dirty[v] = true
+        push!(cache.P_swapped, v)
+        cache.P_bufs[v], cache.P_bufs_alt[v] = cache.P_bufs_alt[v], cache.P_bufs[v]
+        cache.last_P_subs[v], cache.last_P_subs_alt[v] = cache.last_P_subs_alt[v], cache.last_P_subs[v]
+    end
+    return nothing
+end
+
 function checkpoint_cache!(cache::Float32TreeLikelihoodCache)
     copyto!(cache.saved_slot, cache.active_slot)
     copyto!(cache.saved_node_scaled, cache.node_scaled)
+    @inbounds for v in cache.P_swapped
+        cache.P_dirty[v] = false
+    end
+    empty!(cache.P_swapped)
+    cache.saved_model_hash = cache.last_model_hash
     cache.saved_loglik = cache.last_loglik
     cache.saved_any_scaled = cache.any_scaled
     cache.saved_partials_valid = cache.partials_valid
@@ -219,6 +244,13 @@ end
 function rollback_cache!(cache::Float32TreeLikelihoodCache)
     copyto!(cache.active_slot, cache.saved_slot)
     copyto!(cache.node_scaled, cache.saved_node_scaled)
+    @inbounds for v in cache.P_swapped
+        cache.P_bufs[v], cache.P_bufs_alt[v] = cache.P_bufs_alt[v], cache.P_bufs[v]
+        cache.last_P_subs[v], cache.last_P_subs_alt[v] = cache.last_P_subs_alt[v], cache.last_P_subs[v]
+        cache.P_dirty[v] = false
+    end
+    empty!(cache.P_swapped)
+    cache.last_model_hash = cache.saved_model_hash
     cache.last_loglik = cache.saved_loglik
     cache.any_scaled = cache.saved_any_scaled
     cache.partials_valid = cache.saved_partials_valid
@@ -337,12 +369,20 @@ end
             v1 = dst[1, p, c]; v2 = dst[2, p, c]; v3 = dst[3, p, c]; v4 = dst[4, p, c]
             mmax = max(max(v1, v2), max(v3, v4))
             if mmax > 0.0f0 && mmax < _SCALE_THRESHOLD_F32
-                inv_m = 1.0f0 / mmax
-                dst[1, p, c] = v1 * inv_m
-                dst[2, p, c] = v2 * inv_m
-                dst[3, p, c] = v3 * inv_m
-                dst[4, p, c] = v4 * inv_m
-                dst_sc[p, c] += log(mmax)
+                lsc = 0.0f0
+                while mmax < _SCALE_THRESHOLD_F32
+                    v1 *= _SCALE_POW2_F32
+                    v2 *= _SCALE_POW2_F32
+                    v3 *= _SCALE_POW2_F32
+                    v4 *= _SCALE_POW2_F32
+                    mmax *= _SCALE_POW2_F32
+                    lsc += _LOG_INV_SCALE_POW2_F32
+                end
+                dst[1, p, c] = v1
+                dst[2, p, c] = v2
+                dst[3, p, c] = v3
+                dst[4, p, c] = v4
+                dst_sc[p, c] += lsc
                 any_sc = true
             end
         end
@@ -369,11 +409,17 @@ end
                 v > mmax && (mmax = v)
             end
             if mmax > 0.0f0 && mmax < _SCALE_THRESHOLD_F32
-                inv_m = 1.0f0 / mmax
-                @simd for s in 1:ns
-                    dst[s, p, c] *= inv_m
+                mult = 1.0f0
+                lsc = 0.0f0
+                while mmax < _SCALE_THRESHOLD_F32
+                    mult *= _SCALE_POW2_F32
+                    mmax *= _SCALE_POW2_F32
+                    lsc += _LOG_INV_SCALE_POW2_F32
                 end
-                dst_sc[p, c] += log(mmax)
+                @simd for s in 1:ns
+                    dst[s, p, c] *= mult
+                end
+                dst_sc[p, c] += lsc
                 any_sc = true
             end
         end
@@ -1011,7 +1057,10 @@ function tree_loglikelihood!(
     model_changed = force_full || (mhash != cache.last_model_hash)
     if model_changed
         cache.last_model_hash = mhash
-        fill!(cache.last_P_subs, -1.0)
+        @inbounds for v in 1:cache.ntotal
+            _swap_P_for_write!(cache, v)
+            cache.last_P_subs[v] = -1.0
+        end
         cache.has_eig_f32 = false
         if !is_mix && ns >= 8 && !(sub_model isa DiscreteTraitModel && !sub_model.symmetric)
             try
@@ -1062,7 +1111,9 @@ function tree_loglikelihood!(
             length(dirty_br) < cache.ntotal && resize!(dirty_br, cache.ntotal)
             n_db = 0
             @inbounds for u in dirty_nodes
-                cache.active_slot[u] = 3 - cache.active_slot[u]
+                if cache.active_slot[u] == cache.saved_slot[u]
+                    cache.active_slot[u] = 3 - cache.active_slot[u]
+                end
                 for v in tree.children[u]
                     sv = cache.subs_buf[v]
                     if sv < 0.0 || !isfinite(sv)
@@ -1070,6 +1121,7 @@ function tree_loglikelihood!(
                         return -Inf
                     end
                     if model_changed || sv != last_P[v]
+                        _swap_P_for_write!(cache, v)
                         n_db += 1
                         dirty_br[n_db] = v
                     end
@@ -1119,7 +1171,9 @@ function tree_loglikelihood!(
         else
             W32_seq2 = cache.P_work32_thr[1]
             @inbounds for u in dirty_nodes
-                cache.active_slot[u] = 3 - cache.active_slot[u]
+                if cache.active_slot[u] == cache.saved_slot[u]
+                    cache.active_slot[u] = 3 - cache.active_slot[u]
+                end
                 for v in tree.children[u]
                     sv = cache.subs_buf[v]
                     if sv < 0.0 || !isfinite(sv)
@@ -1127,6 +1181,7 @@ function tree_loglikelihood!(
                         return -Inf
                     end
                     if model_changed || sv != last_P[v]
+                        _swap_P_for_write!(cache, v)
                         P_v = cache.P_bufs[v]
                         if use_eig_f32
                             _compute_branch_P_f32_eig!(P_v, W32_seq2, cache.U_f32, cache.Uinv_f32, cache.lam_f32, rates, sv, nc)

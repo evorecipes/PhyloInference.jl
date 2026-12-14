@@ -195,3 +195,81 @@ function branch_substitutions(clock::AbstractClockModel, tree::AbstractPhyloTree
     subs = Vector{Float64}(undef, ntotal_nodes(tree))
     return branch_substitutions!(subs, clock, tree)
 end
+
+"""
+    AutocorrelatedBMClock(root_rate, branch_rates, sigma; log_mean_drift = false) <: AbstractClockModel
+
+Thorne-Kishino geometric Brownian motion autocorrelated relaxed molecular clock.
+Each node `u` carries an instantaneous rate `r_u = branch_rates[u] > 0` (`r_root = root_rate`),
+evolving along each branch `(p -> u)` of duration `t_u` as:
+`log(r_u) | log(r_p) ~ Normal(log(r_p) - drift, sigma^2 * t_u)`, where `drift = 0.5 * sigma^2 * t_u`
+if `log_mean_drift = true` (martingale mean-preserving) or `0` otherwise.
+The effective rate on branch `(p -> u)` is the arithmetic midpoint `0.5 * (r_p + r_u)`.
+"""
+struct AutocorrelatedBMClock{T<:Real} <: AbstractClockModel
+    root_rate::T
+    branch_rates::Vector{T}
+    sigma::T
+    log_mean_drift::Bool
+    function AutocorrelatedBMClock(
+        root_rate::Real,
+        branch_rates::AbstractVector{<:Real},
+        sigma::Real;
+        log_mean_drift::Bool = false
+    )
+        root_rate > 0 || error("AutocorrelatedBMClock root_rate must be > 0")
+        sigma > 0 || error("AutocorrelatedBMClock sigma must be > 0")
+        T = promote_type(typeof(float(root_rate)), eltype(float.(branch_rates)), typeof(float(sigma)))
+        br = T.(branch_rates)
+        all(>(zero(T)), br) || error("AutocorrelatedBMClock branch_rates must be > 0")
+        return new{T}(T(root_rate), br, T(sigma), log_mean_drift)
+    end
+end
+
+@inline function branch_rate(c::AutocorrelatedBMClock, u::Int, tree::AbstractPhyloTree)
+    p = tree.parent[u]
+    p == 0 && return c.root_rate
+    rp = (p == root_node(tree)) ? c.root_rate : c.branch_rates[p]
+    return 0.5 * (rp + c.branch_rates[u])
+end
+
+function branch_substitutions!(subs::AbstractVector{Float64}, c::AutocorrelatedBMClock, tree::AbstractPhyloTree)
+    r = root_node(tree)
+    ntot = ntotal_nodes(tree)
+    rr = Float64(c.root_rate)
+    br = c.branch_rates
+    @inbounds for u in 1:ntot
+        if u == r
+            subs[u] = 0.0
+        else
+            p = tree.parent[u]
+            rp = (p == r) ? rr : Float64(br[p])
+            ru = Float64(br[u])
+            subs[u] = 0.5 * (rp + ru) * tree.branch_length[u]
+        end
+    end
+    return subs
+end
+
+function clock_logprior(c::AutocorrelatedBMClock{T}, tree::AbstractPhyloTree) where {T}
+    r = root_node(tree)
+    ntot = ntotal_nodes(tree)
+    sig2 = c.sigma * c.sigma
+    log2pi = T(log(2.0 * pi))
+    lp = zero(T)
+    @inbounds for u in 1:ntot
+        u == r && continue
+        dt = T(tree.branch_length[u])
+        dt > zero(T) || return T(-Inf)
+        p = tree.parent[u]
+        rp = (p == r) ? c.root_rate : c.branch_rates[p]
+        ru = c.branch_rates[u]
+        (rp > zero(T) && ru > zero(T)) || return T(-Inf)
+        v = sig2 * dt
+        drift = c.log_mean_drift ? (T(0.5) * v) : zero(T)
+        diff = log(ru) - (log(rp) - drift)
+        # Log-normal density on r_u: -log(r_u) - 0.5*log(2*pi*v) - diff^2/(2*v)
+        lp += -log(ru) - T(0.5) * (log2pi + log(v)) - (diff * diff) / (2 * v)
+    end
+    return lp
+end

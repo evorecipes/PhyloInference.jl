@@ -1534,3 +1534,227 @@ PhyloContinuousTrait(
     model::AbstractContinuousTraitModel;
     clock::AbstractClockModel = NoClock()
 ) = PhyloContinuousTrait(tree, model, clock)
+
+# ------------------------------------------------------------------------------
+# Exact O(N) Ornstein-Uhlenbeck (OU) Continuous-Trait Model (`OUTraitModel`)
+# Supports:
+# - Fixed root state (`root_mode = :fixed`, matching RevBayes `dnPhyloOrnsteinUhlenbeckPruning`)
+# - Stationary Gaussian root prior (`root_mode = :stationary`: X_r ~ N(theta, sigma^2 / (2*alpha)))
+# - Custom Gaussian root prior (`root_mode = :gaussian`: X_r ~ N(root_state, root_var))
+# - Optional within-species measurement error (`measurement_error >= 0`)
+# - Exact missing-tip marginalization (matches pruned tree to machine precision)
+# - Full `ForwardDiff.Dual` differentiability w.r.t. (sigma, alpha, theta, root_state, tree heights)
+# ------------------------------------------------------------------------------
+
+"""
+    OUTraitModel(sigma, alpha, theta; root_state = theta, root_mode = :fixed,
+                 root_var = 0.0, measurement_error = 0.0, ndims = 1) <: AbstractContinuousTraitModel
+
+Exact `O(N)` linear-time Ornstein-Uhlenbeck (OU) continuous-trait model along a
+phylogeny with diffusion rate `sigma > 0`, selection strength `alpha >= 0` (smoothly
+reducing to Brownian motion as `alpha -> 0`), optimum `theta`, and optional tip
+measurement error standard deviation `measurement_error >= 0`.
+
+`root_mode` selects the root distribution:
+- `:fixed` (default, matches RevBayes `dnPhyloOrnsteinUhlenbeckPruning`): `X_r = root_state`
+- `:stationary`: `X_r ~ Normal(theta, sigma^2 / (2 * alpha))`
+- `:gaussian`: `X_r ~ Normal(root_state, root_var)`
+"""
+struct OUTraitModel{T<:Real} <: AbstractContinuousTraitModel
+    sigma::T
+    alpha::T
+    theta::T
+    root_state::T
+    root_var::T
+    measurement_error::T
+    root_mode::Symbol
+    ndims::Int
+    function OUTraitModel(
+        sigma::Real,
+        alpha::Real,
+        theta::Real;
+        root_state::Real = theta,
+        root_mode::Symbol = :fixed,
+        root_var::Real = 0.0,
+        measurement_error::Real = 0.0,
+        ndims::Int = 1
+    )
+        root_mode in (:fixed, :stationary, :gaussian) ||
+            error("OUTraitModel root_mode must be :fixed, :stationary, or :gaussian, got :$root_mode")
+        ndims >= 1 || error("OUTraitModel requires ndims >= 1")
+        T = promote_type(typeof(float(sigma)), typeof(float(alpha)), typeof(float(theta)),
+                         typeof(float(root_state)), typeof(float(root_var)), typeof(float(measurement_error)))
+        return new{T}(T(sigma), T(alpha), T(theta), T(root_state), T(root_var),
+                      T(measurement_error), root_mode, ndims)
+    end
+end
+
+trait_dimension(m::OUTraitModel) = m.ndims
+
+@inline function _ou_branch_params(sigma::T, alpha::T, theta::T, dt::T) where {T<:Real}
+    if dt <= zero(T)
+        return (one(T), zero(T), zero(T))
+    end
+    a = exp(-alpha * dt)
+    b = theta * (-expm1(-alpha * dt))
+    # Smooth v = (sigma^2 / (2*alpha)) * (1 - exp(-2*alpha*dt)) avoiding 0/0 as alpha -> 0
+    x = 2 * alpha * dt
+    v = if abs(x) < 1e-7
+        (sigma * sigma * dt) * (one(T) - x / 2 + x * x / 6 - x * x * x / 24)
+    else
+        (sigma * sigma) * (-expm1(-x)) / (2 * alpha)
+    end
+    return (a, b, v)
+end
+
+function continuous_trait_loglikelihood(
+    tree::AbstractPhyloTree,
+    data::ContinuousTraitData,
+    model::OUTraitModel{TM};
+    clock::AbstractClockModel = NoClock()
+) where {TM<:Real}
+    sigma = model.sigma
+    alpha = model.alpha
+    theta = model.theta
+    se2 = model.measurement_error * model.measurement_error
+
+    (sigma > zero(TM) && alpha >= zero(TM) && model.measurement_error >= zero(TM)) || return TM(-Inf)
+    if model.root_mode == :stationary && alpha <= zero(TM)
+        return TM(-Inf)
+    end
+    if model.root_mode == :gaussian && model.root_var <= zero(TM)
+        return TM(-Inf)
+    end
+
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    d = ndims_trait(data)
+    r = root_node(tree)
+
+    # Align rows of data to tree.tip_labels
+    idx_map = Dict{String, Int}(t => i for (i, t) in enumerate(data.taxa))
+    tip_row = Vector{Int}(undef, nt)
+    for i in 1:nt
+        lbl = tree.tip_labels[i]
+        tip_row[i] = get(idx_map, lbl, 0)
+    end
+
+    # Effective branch lengths
+    subs = Vector{Float64}(undef, ntot)
+    branch_substitutions!(subs, clock, tree)
+    T = promote_type(TM, Float64)
+    for u in 1:ntot
+        u == r && continue
+        (subs[u] >= 0.0 && isfinite(subs[u])) || return T(-Inf)
+    end
+
+    post_int = postorder_internal_nodes(tree)
+    tau_msg = zeros(T, ntot)
+    h_msg   = zeros(T, ntot)
+    c_msg   = zeros(T, ntot)
+    log2pi  = T(log(2.0 * pi))
+
+    total_ll = zero(T)
+
+    for col in 1:d
+        fill!(tau_msg, zero(T))
+        fill!(h_msg, zero(T))
+        fill!(c_msg, zero(T))
+
+        # 1. Tip messages propagated across tip branches
+        @inbounds for i in 1:nt
+            row = tip_row[i]
+            if row == 0 || !data.observed[row, col]
+                continue # missing tip contributes (0, 0, 0) -> exact marginalization
+            end
+            y = T(data.values[row, col])
+            a, b, v = _ou_branch_params(T(sigma), T(alpha), T(theta), T(subs[i]))
+            vt = v + T(se2)
+            vt > zero(T) || return T(-Inf)
+            inv_v = one(T) / vt
+            diff = y - b
+            tau_msg[i] = a * a * inv_v
+            h_msg[i]   = a * diff * inv_v
+            c_msg[i]   = -T(0.5) * (log2pi + log(vt)) - T(0.5) * diff * diff * inv_v
+        end
+
+        # 2. Postorder internal nodes
+        @inbounds for u in post_int
+            tau_u = zero(T)
+            h_u   = zero(T)
+            c_u   = zero(T)
+            for ch in tree.children[u]
+                tau_u += tau_msg[ch]
+                h_u   += h_msg[ch]
+                c_u   += c_msg[ch]
+            end
+            if u == r
+                if tau_u == zero(T)
+                    continue # all tips missing for this trait column
+                end
+                if model.root_mode == :fixed
+                    x0 = T(model.root_state)
+                    total_ll += c_u - T(0.5) * tau_u * x0 * x0 + h_u * x0
+                else
+                    mu0 = model.root_mode == :stationary ? T(theta) : T(model.root_state)
+                    v0  = model.root_mode == :stationary ? (T(sigma) * T(sigma) / (2 * T(alpha))) : T(model.root_var)
+                    w_r = one(T) + v0 * tau_u
+                    w_r > zero(T) || return T(-Inf)
+                    total_ll += c_u - T(0.5) * log(w_r) +
+                                (v0 * h_u * h_u + 2 * h_u * mu0 - tau_u * mu0 * mu0) / (2 * w_r)
+                end
+            else
+                if tau_u == zero(T)
+                    continue # entire subtree missing
+                end
+                a, b, v = _ou_branch_params(T(sigma), T(alpha), T(theta), T(subs[u]))
+                w = one(T) + v * tau_u
+                w > zero(T) || return T(-Inf)
+                inv_w = one(T) / w
+                tau_msg[u] = (tau_u * a * a) * inv_w
+                h_msg[u]   = (a * (h_u - tau_u * b)) * inv_w
+                c_msg[u]   = c_u - T(0.5) * log(w) +
+                             (v * h_u * h_u + 2 * h_u * b - tau_u * b * b) * (T(0.5) * inv_w)
+            end
+        end
+    end
+
+    return total_ll
+end
+
+function simulate_continuous_traits(
+    tree::AbstractPhyloTree,
+    model::OUTraitModel;
+    clock::AbstractClockModel = NoClock(),
+    trait_names::Union{Nothing, Vector{String}} = nothing,
+    rng::AbstractRNG = Random.default_rng()
+)
+    nt = ntips(tree)
+    ntot = ntotal_nodes(tree)
+    d = model.ndims
+    r = root_node(tree)
+    subs = branch_substitutions(clock, tree)
+    X = Matrix{Float64}(undef, ntot, d)
+    sig = Float64(model.sigma); alp = Float64(model.alpha); th = Float64(model.theta)
+    for col in 1:d
+        if model.root_mode == :fixed
+            X[r, col] = Float64(model.root_state)
+        elseif model.root_mode == :stationary
+            X[r, col] = th + sqrt(sig * sig / (2 * alp)) * randn(rng)
+        else
+            X[r, col] = Float64(model.root_state) + sqrt(Float64(model.root_var)) * randn(rng)
+        end
+        for u in preorder_nodes(tree)
+            u == r && continue
+            pa = tree.parent[u]
+            a, b, v = _ou_branch_params(sig, alp, th, subs[u])
+            X[u, col] = a * X[pa, col] + b + sqrt(max(v, 0.0)) * randn(rng)
+        end
+    end
+    tip_vals = copy(X[1:nt, :])
+    if model.measurement_error > 0
+        tip_vals .+= Float64(model.measurement_error) .* randn(rng, nt, d)
+    end
+    data = ContinuousTraitData(tree.tip_labels, tip_vals; trait_names = trait_names)
+    return (data = data, node_states = X)
+end

@@ -30,3 +30,4 @@ benchmarks/nextstrain/raw_cache/
 benchmarks/nextstrain/out/
 benchmarks/*/scratch/
 benchmarks/*/tools/
+lab/code/

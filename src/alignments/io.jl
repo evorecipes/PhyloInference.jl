@@ -156,11 +156,17 @@ end
     parse_nexus_alignment(str::AbstractString; alphabet=nothing) -> SiteAlignment
 
 Parse a NEXUS `DATA` or `CHARACTERS` block into a [`SiteAlignment`](@ref).
-Automatically detects `DATATYPE=DNA|RNA|PROTEIN` unless `alphabet` is explicitly provided.
+Supports inline, interleaved, and SeaView/multi-line wrapped `MATRIX` blocks,
+quoted taxon names, and automatically detects `DATATYPE=DNA|RNA|PROTEIN|STANDARD|RESTRICTION`
+unless `alphabet` is explicitly provided.
 """
 function parse_nexus_alignment(str::AbstractString; alphabet::Union{Nothing, AbstractAlphabet} = nothing)
     # Strip NEXUS bracket comments [...]
     cleaned = replace(str, r"\[[^\]]*\]" => "")
+
+    # Optional NCHAR hint (used for wrapped non-interleaved matrices where taxon is on its own line)
+    m_nchar = match(r"\bnchar\s*=\s*(\d+)"i, cleaned)
+    nchar_hint = m_nchar === nothing ? 0 : parse(Int, m_nchar.captures[1])
 
     if alphabet === nothing
         m_dt = match(r"datatype\s*=\s*([A-Za-z]+)"i, cleaned)
@@ -172,6 +178,16 @@ function parse_nexus_alignment(str::AbstractString; alphabet::Union{Nothing, Abs
                 alphabet = RNAAlphabet()
             elseif dt == "PROTEIN" || dt == "AA"
                 alphabet = AAAlphabet()
+            elseif dt == "RESTRICTION"
+                alphabet = DiscreteTraitAlphabet(["0", "1"])
+            elseif dt == "STANDARD"
+                m_sym = match(r"symbols\s*=\s*\"([^\"]+)\""i, cleaned)
+                if m_sym !== nothing
+                    raw_syms = replace(m_sym.captures[1], r"\s+" => "")
+                    alphabet = DiscreteTraitAlphabet([string(c) for c in raw_syms])
+                else
+                    alphabet = DiscreteTraitAlphabet(["0", "1"])
+                end
             else
                 alphabet = DNAAlphabet()
             end
@@ -186,27 +202,74 @@ function parse_nexus_alignment(str::AbstractString; alphabet::Union{Nothing, Abs
 
     taxa_order = String[]
     seq_dict = Dict{String, IOBuffer}()
+    current_taxon::Union{Nothing, String} = nothing
+    current_len::Int = 0
 
     for raw_line in split(mat_body, r"\r?\n")
         line = strip(raw_line)
         isempty(line) && continue
-        # Support quoted or unquoted taxon names
+
+        # Support quoted taxon names: 'taxon name' seq... OR 'taxon name' alone on a line
         if startswith(line, "'")
-            m = match(r"^'([^']+)'\s+(.+)$", line)
+            m = match(r"^'((?:''|[^'])+)'(?:\s+(.+))?$", line)
             m === nothing && continue
-            taxon = String(m.captures[1])
-            seq_chunk = replace(m.captures[2], r"\s+" => "")
-        else
-            parts = split(line)
-            length(parts) >= 2 || continue
+            taxon = replace(String(m.captures[1]), "''" => "'")
+            if !haskey(seq_dict, taxon)
+                push!(taxa_order, taxon)
+                seq_dict[taxon] = IOBuffer()
+            end
+            current_taxon = taxon
+            if m.captures[2] !== nothing
+                chunk = replace(m.captures[2], r"\s+" => "")
+                write(seq_dict[taxon], chunk)
+                current_len = position(seq_dict[taxon])
+                if nchar_hint > 0 && current_len >= nchar_hint
+                    current_taxon = nothing
+                end
+            else
+                current_len = position(seq_dict[taxon])
+            end
+            continue
+        end
+
+        parts = split(line)
+        if length(parts) >= 2
             taxon = String(parts[1])
             seq_chunk = join(parts[2:end])
+            if !haskey(seq_dict, taxon)
+                push!(taxa_order, taxon)
+                seq_dict[taxon] = IOBuffer()
+            end
+            write(seq_dict[taxon], seq_chunk)
+            current_taxon = taxon
+            current_len = position(seq_dict[taxon])
+            if nchar_hint > 0 && current_len >= nchar_hint
+                current_taxon = nothing
+            end
+        else
+            # Single token on line: either a wrapped sequence continuation OR a taxon name on its own line
+            tok = String(parts[1])
+            if current_taxon !== nothing && (nchar_hint == 0 || current_len < nchar_hint) && !haskey(seq_dict, tok)
+                # Distinguish sequence continuation vs new taxon header:
+                # If we know nchar_hint and current_len < nchar_hint, this MUST be sequence continuation.
+                if nchar_hint > 0 && current_len < nchar_hint
+                    write(seq_dict[current_taxon], tok)
+                    current_len = position(seq_dict[current_taxon])
+                    if current_len >= nchar_hint
+                        current_taxon = nothing
+                    end
+                    continue
+                end
+            end
+            # Treat as a taxon name alone on its own line (e.g., SeaView NEXUS format)
+            taxon = tok
+            if !haskey(seq_dict, taxon)
+                push!(taxa_order, taxon)
+                seq_dict[taxon] = IOBuffer()
+            end
+            current_taxon = taxon
+            current_len = position(seq_dict[taxon])
         end
-        if !haskey(seq_dict, taxon)
-            push!(taxa_order, taxon)
-            seq_dict[taxon] = IOBuffer()
-        end
-        write(seq_dict[taxon], seq_chunk)
     end
 
     seqs = [String(take!(seq_dict[t])) for t in taxa_order]

@@ -582,6 +582,13 @@ function sample_mcmc(
     operators::Union{Nothing, AbstractVector{<:AbstractPhyloOperator}} = nothing,
     nuts_max_depth::Int = 5,
     recenter_lorentz::Bool = false,
+    ignore_data::Bool = false,
+    verify_cache::Bool = false,
+    verify_tol::Float64 = 1e-6,
+    checkpoint_file::Union{Nothing, AbstractString} = nothing,
+    checkpoint_every::Int = 0,
+    resume_from::Union{Nothing, AbstractString} = nothing,
+    stopping_rules::AbstractVector{<:AbstractStoppingRule} = AbstractStoppingRule[],
     rng::AbstractRNG = Random.default_rng()
 )
     ops = operators === nothing ?
@@ -589,56 +596,143 @@ function sample_mcmc(
         AbstractPhyloOperator[op for op in operators]
     isempty(ops) && error("No MCMC operators available for ModelDAG")
 
-    sampler = PhyloMCMCSampler(ops, burnin, thin)
-    model = _DAGModelWrapper(dag)
-    _, state = AbstractMCMC.step(rng, model, sampler)
-
-    iters = Int[]
-    lp_tr = Float64[]
-    ll_tr = Float64[]
-    lj_tr = Float64[]
-    c_names = continuous_nodes(dag)
-    t_names = tree_nodes(dag)
-    p_traces = Dict{Symbol, Vector{Any}}(cn => Any[] for cn in c_names)
-    t_traces = Dict{Symbol, Vector{AbstractPhyloTree}}(tn => AbstractPhyloTree[] for tn in t_names)
-
-    st_dag = state.dag
-    lor_ops = recenter_lorentz && burnin >= 20 ? [op for op in ops if op isa LorentzSPROperator] : LorentzSPROperator[]
-    burnin_trees = Dict{Symbol, Vector{TimeTree}}()
-    for op in lor_ops
-        burnin_trees[op.tree_name] = TimeTree[]
+    old_beta = dag.likelihood_beta
+    if ignore_data
+        dag.likelihood_beta = 0.0
     end
-    rec_start = div(burnin, 2)
-    rec_stride = max(1, div(burnin - rec_start, 20))
-    for step_i in 1:n_iter
-        _mcmc_advance!(rng, sampler, state)
-        if !isempty(lor_ops) && step_i >= rec_start && step_i <= burnin
-            if (step_i - rec_start) % rec_stride == 0
-                for tn in keys(burnin_trees)
-                    push!(burnin_trees[tn], copy(st_dag[tn]::TimeTree))
+    t0_ns = time_ns()
+    try
+        sampler = PhyloMCMCSampler(ops, burnin, thin)
+        model = _DAGModelWrapper(dag)
+        _, state = AbstractMCMC.step(rng, model, sampler)
+
+        st_dag = state.dag
+        c_names = continuous_nodes(st_dag)
+        t_names = tree_nodes(st_dag)
+
+        start_step = 1
+        iters = Int[]
+        lp_tr = Float64[]
+        ll_tr = Float64[]
+        lj_tr = Float64[]
+        p_traces = Dict{Symbol, Vector{Any}}(cn => Any[] for cn in c_names)
+        t_traces = Dict{Symbol, Vector{AbstractPhyloTree}}(tn => AbstractPhyloTree[] for tn in t_names)
+
+        # Resume from atomic checkpoint if requested
+        if resume_from !== nothing && isfile(resume_from)
+            ckpt = load_checkpoint(resume_from)
+            for (cn, v) in ckpt.param_values
+                set_value!(st_dag, cn, deepcopy(v))
+            end
+            for (tn, tv) in ckpt.tree_values
+                set_value!(st_dag, tn, copy(tv))
+            end
+            evaluate!(st_dag; force_full = true)
+            if length(ckpt.operator_stats) == length(ops)
+                for (i, st) in enumerate(ckpt.operator_stats)
+                    ops[i].stats.proposed = st.proposed
+                    ops[i].stats.accepted = st.accepted
                 end
             end
-            if step_i == burnin
-                for op in lor_ops
-                    recenter_lorentz_spr!(op, burnin_trees[op.tree_name])
+            iters = copy(ckpt.iters)
+            lp_tr = copy(ckpt.lp_tr)
+            ll_tr = copy(ckpt.ll_tr)
+            lj_tr = copy(ckpt.lj_tr)
+            p_traces = deepcopy(ckpt.p_traces)
+            t_traces = deepcopy(ckpt.t_traces)
+            if ckpt.rng_state !== nothing && typeof(rng) == typeof(ckpt.rng_state)
+                copy!(rng, ckpt.rng_state)
+            end
+            start_step = ckpt.step + 1
+        end
+
+        lor_ops = recenter_lorentz && burnin >= 20 ? [op for op in ops if op isa LorentzSPROperator] : LorentzSPROperator[]
+        burnin_trees = Dict{Symbol, Vector{TimeTree}}()
+        for op in lor_ops
+            burnin_trees[op.tree_name] = TimeTree[]
+        end
+        rec_start = div(burnin, 2)
+        rec_stride = max(1, div(burnin - rec_start, 20))
+        has_stop = !isempty(stopping_rules)
+        do_ckpt = checkpoint_file !== nothing && checkpoint_every > 0
+
+        for step_i in start_step:n_iter
+            _mcmc_advance!(rng, sampler, state)
+            if verify_cache
+                lj_inc = logjoint(st_dag)
+                evaluate!(st_dag; force_full = true)
+                lj_ref = logjoint(st_dag)
+                if isfinite(lj_inc) && isfinite(lj_ref) && abs(lj_inc - lj_ref) > verify_tol * max(1.0, abs(lj_ref))
+                    error("verify_cache mismatch at iteration $step_i: cached=$lj_inc vs fresh=$lj_ref (diff=$(abs(lj_inc - lj_ref)))")
                 end
-                empty!(burnin_trees)
+            end
+            if !isempty(lor_ops) && step_i >= rec_start && step_i <= burnin
+                if (step_i - rec_start) % rec_stride == 0
+                    for tn in keys(burnin_trees)
+                        push!(burnin_trees[tn], copy(st_dag[tn]::TimeTree))
+                    end
+                end
+                if step_i == burnin
+                    for op in lor_ops
+                        recenter_lorentz_spr!(op, burnin_trees[op.tree_name])
+                    end
+                    empty!(burnin_trees)
+                end
+            end
+            if step_i > burnin && ((step_i - burnin) % thin == 0)
+                push!(iters, step_i)
+                push!(lp_tr, logprior(st_dag))
+                push!(ll_tr, st_dag.likelihood_beta == 0.0 ? 0.0 : loglikelihood(st_dag))
+                push!(lj_tr, logjoint(st_dag))
+                for cn in c_names
+                    push!(p_traces[cn], _copy_param_val(st_dag[cn]))
+                end
+                for tn in t_names
+                    push!(t_traces[tn], copy(st_dag[tn]))
+                end
+            end
+            if do_ckpt && (step_i % checkpoint_every == 0)
+                ckpt = MCMCCheckpoint(
+                    step_i,
+                    Dict{Symbol, Any}(cn => _copy_param_val(st_dag[cn]) for cn in c_names),
+                    Dict{Symbol, AbstractPhyloTree}(tn => copy(st_dag[tn]) for tn in t_names),
+                    [OperatorStats(op.stats.proposed, op.stats.accepted) for op in ops],
+                    copy(iters), copy(lp_tr), copy(ll_tr), copy(lj_tr),
+                    deepcopy(p_traces), deepcopy(t_traces),
+                    rng isa MersenneTwister ? copy(rng) : nothing
+                )
+                save_checkpoint(checkpoint_file, ckpt)
+            end
+            if has_stop && step_i > burnin
+                should_stop = false
+                for rule in stopping_rules
+                    if _check_stopping_rule(rule, step_i, t0_ns, p_traces, lj_tr)
+                        should_stop = true
+                        break
+                    end
+                end
+                should_stop && break
             end
         end
-        if step_i > burnin && ((step_i - burnin) % thin == 0)
-            push!(iters, step_i)
-            push!(lp_tr, logprior(st_dag))
-            push!(ll_tr, loglikelihood(st_dag))
-            push!(lj_tr, logjoint(st_dag))
-            for cn in c_names
-                push!(p_traces[cn], _copy_param_val(st_dag[cn]))
-            end
-            for tn in t_names
-                push!(t_traces[tn], copy(st_dag[tn]))
-            end
+
+        if checkpoint_file !== nothing
+            ckpt = MCMCCheckpoint(
+                n_iter,
+                Dict{Symbol, Any}(cn => _copy_param_val(st_dag[cn]) for cn in c_names),
+                Dict{Symbol, AbstractPhyloTree}(tn => copy(st_dag[tn]) for tn in t_names),
+                [OperatorStats(op.stats.proposed, op.stats.accepted) for op in ops],
+                copy(iters), copy(lp_tr), copy(ll_tr), copy(lj_tr),
+                deepcopy(p_traces), deepcopy(t_traces),
+                rng isa MersenneTwister ? copy(rng) : nothing
+            )
+            save_checkpoint(checkpoint_file, ckpt)
+        end
+
+        op_stats = [(operator_name(op), op.stats) for op in ops]
+        return PhyloPosterior(iters, lp_tr, ll_tr, lj_tr, p_traces, t_traces, op_stats)
+    finally
+        if ignore_data
+            dag.likelihood_beta = old_beta
         end
     end
-
-    op_stats = [(operator_name(op), op.stats) for op in ops]
-    return PhyloPosterior(iters, lp_tr, ll_tr, lj_tr, p_traces, t_traces, op_stats)
 end

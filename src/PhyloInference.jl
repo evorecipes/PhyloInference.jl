@@ -53,6 +53,7 @@ import PhyloInterfaces: ntips,
                         supports_ad_params
 using Printf
 using Random
+using Serialization
 using SpecialFunctions
 using Statistics
 
@@ -140,7 +141,24 @@ export AbstractAlphabet,
        sibling,
        read_newick,
        write_newick,
+       parse_nexus_trees,
+       read_nexus_trees,
        write_nexus_trees,
+       offset_heights!,
+       prune_tree,
+       reroot_tree,
+       unrooted_topology_logpdf,
+       rooted_topology_logpdf,
+       map_tree,
+       mr_consensus_tree,
+       AbstractTreeConstraint,
+       CladeConstraint,
+       BackboneConstraint,
+       SoftBoundUniform,
+       MRCAPrior,
+       satisfies_constraint,
+       satisfies_constraints,
+       ConstrainedTreePrior,
        pairwise_distances,
        neighbor_joining,
        upgma,
@@ -218,6 +236,11 @@ export AbstractAlphabet,
        GTR_AA,
        MixtureSubstitutionModel,
        DiscreteTraitModel,
+       Mk,
+       FreeBinary,
+       OrderedRateMatrix,
+       FreeK,
+       UNREST,
        GLMDiscreteTraitModel,
        glm_design_matrix,
        standardize_glm_predictors,
@@ -235,6 +258,7 @@ export AbstractAlphabet,
        AbstractContinuousTraitModel,
        BrownianTraitModel,
        RRWTraitModel,
+       OUTraitModel,
        diffusion_precision_2d,
        trait_dimension,
        continuous_trait_loglikelihood,
@@ -261,6 +285,7 @@ export AbstractAlphabet,
        UCEDClock,
        BranchRatePrior,
        LocalClock,
+       AutocorrelatedBMClock,
        branch_rate,
        branch_substitutions!,
        branch_substitutions,
@@ -272,6 +297,13 @@ export AbstractAlphabet,
        UniformTreePrior,
        YulePrior,
        BirthDeathPrior,
+       RevBirthDeathPrior,
+       EpisodicBirthDeathPrior,
+       HSMRFPrior,
+       GMRFOrder2Prior,
+       FossilizedBirthDeathPrior,
+       is_sampled_ancestor,
+       n_sampled_ancestors,
        BirthDeathSkylinePrior,
        ConstantCoalescentPrior,
        CollapsedConstantCoalescentPrior,
@@ -320,6 +352,10 @@ export AbstractAlphabet,
        tree_loglikelihood!,
        tree_loglikelihood,
        partitioned_loglikelihood,
+       parse_coding,
+       ascertainment_loglikelihood,
+       site_loglikelihoods!,
+       site_loglikelihoods,
        loglikelihood_and_branch_gradient!,
        loglikelihood_and_height_gradient!,
        loglikelihood_and_full_adjoint,
@@ -434,6 +470,38 @@ export AbstractAlphabet,
        sample_ccd_tree,
        CCDTopologyOperator,
        NUTSOperator,
+       SliceOperator,
+       EllipticalSliceOperator,
+       SubtreeScaleOperator,
+       FixedNodeHeightSPROperator,
+       RateAgeBetaShiftOperator,
+       CollapseExpandFossilBranchOperator,
+       FossilTipTimeSlideOperator,
+       HSMRFHyperpriorGibbsOperator,
+       ConjugateInverseWishartOperator,
+       PowerPosteriorResult,
+       beta_power_schedule,
+       read_power_posterior_file,
+       stepping_stone_marginal_likelihood,
+       path_sampling_marginal_likelihood,
+       power_posterior,
+       nrpt_marginal_likelihood,
+       site_loglikelihood_matrix,
+       waic,
+       cpo,
+       psis_loo,
+       alignment_pps_statistics,
+       continuous_trait_pps_statistics,
+       posterior_predictive_simulation,
+       MCMCCheckpoint,
+       save_checkpoint,
+       load_checkpoint,
+       AbstractStoppingRule,
+       MinESSRule,
+       MaxTimeRule,
+       RhatRule,
+       SBCResult,
+       run_sbc,
        PhyloFitResult,
        fit_ml,
        fit_map,
@@ -493,6 +561,8 @@ include("alignments/alignments.jl")
 include("alignments/io.jl")
 include("trees/trees.jl")
 include("trees/newick.jl")
+include("trees/tree_utils.jl")
+include("trees/constraints.jl")
 include("trees/builders.jl")
 include("trees/sparse_init.jl")
 include("trees/hyperbolic.jl")
@@ -505,7 +575,9 @@ include("models/substitution/mixture.jl")
 include("models/rhas/rhas.jl")
 include("models/clocks/clocks.jl")
 include("models/substitution/discrete_trait.jl")
+include("models/substitution/revbayes_models.jl")
 include("models/treepriors/treepriors.jl")
+include("models/treepriors/revbayes_priors.jl")
 include("models/treepriors/collapsed_coalescent.jl")
 include("models/treepriors/structured_coalescent.jl")
 include("models/continuous_traits.jl")
@@ -514,6 +586,7 @@ include("likelihood/pruning.jl")
 include("likelihood/pruning_fp32.jl")
 include("likelihood/site_repeats.jl")
 include("likelihood/beagle.jl")
+include("likelihood/ascertainment.jl")
 include("likelihood/gradients.jl")
 include("likelihood/simulator.jl")
 
@@ -528,10 +601,15 @@ include("inference/avmvn_operator.jl")
 include("inference/locally_balanced.jl")
 include("inference/lorentz_spr.jl")
 include("inference/unrooted_lorentz_spr.jl")
+include("inference/revbayes_operators.jl")
 include("inference/hmc.jl")
 include("inference/ml_map.jl")
+include("inference/checkpoint_and_sbc.jl")
 include("inference/mcmc.jl")
 include("inference/nrpt.jl")
+include("inference/marginal_likelihood.jl")
+include("inference/model_selection.jl")
+include("inference/pps.jl")
 include("inference/diagnostics.jl")
 include("inference/ccd_sbn.jl")
 

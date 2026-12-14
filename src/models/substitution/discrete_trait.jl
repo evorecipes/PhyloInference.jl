@@ -590,8 +590,12 @@ function ancestral_state_probabilities(
     aln::SiteAlignment,
     sub_model::AbstractSubstitutionModel,
     clock::AbstractClockModel = NoClock();
+    rate_model::AbstractRateModel = UniformRates(),
     site::Int = 1
 )::Matrix{Float64}
+    if !(rate_model isa UniformRates) || sub_model isa MixtureSubstitutionModel
+        return _ancestral_state_probabilities_rhas(tree, aln, sub_model, rate_model, clock, site)
+    end
     K = nstates(sub_model)
     nstates(aln) == K || error("Alignment states ($(nstates(aln))) != model states ($K)")
     nt = ntips(tree)
@@ -693,9 +697,13 @@ function sample_ancestral_states(
     aln::SiteAlignment,
     sub_model::AbstractSubstitutionModel,
     clock::AbstractClockModel = NoClock();
+    rate_model::AbstractRateModel = UniformRates(),
     site::Int = 1,
     rng::AbstractRNG = Random.default_rng()
 )::Vector{Int}
+    if !(rate_model isa UniformRates) || sub_model isa MixtureSubstitutionModel
+        return _sample_ancestral_states_rhas(tree, aln, sub_model, rate_model, clock, site, rng)
+    end
     K = nstates(sub_model)
     nt = ntips(tree)
     ntot = ntotal_nodes(tree)

@@ -28,4 +28,6 @@ using PhyloInference
     include("test_l15_experiments.jl")
     include("test_m15_experiments.jl")
     include("test_review_regressions.jl")
+    include("test_revbayes_mirror.jl")
+    include("test_revbayes_sbc.jl")
 end
