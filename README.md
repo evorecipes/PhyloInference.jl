@@ -6,7 +6,8 @@ A modular, high-performance Julia package for **Maximum Likelihood (ML)**, **Max
 
 ```julia
 using Pkg
-Pkg.add(url = "https://github.com/evorecipes/PhyloInference.jl")
+Pkg.Registry.add(url = "https://github.com/evorecipes/EvorecipesRegistry.git")
+Pkg.add("PhyloInference")
 ```
 
 ## Key Features
