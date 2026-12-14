@@ -38,7 +38,8 @@ Pkg.add("PhyloInference")
   - `sample_mcmc(model)` & `sample_nrpt(model)`: `AbstractMCMC.jl`-compatible sampler with Bactrian & heterochronous UpDown/coordinated operators (`HeightCutoffUpDownOperator`, `HeteroCoordinatedCrownRateOperator`, `UCLNStdevRescaleOperator`, `UCLNHyperparameterBlockOperator`, `UCLNRateSwapOperator`, `SkygridBlockOperator`, `StructuredCoalescentBlockOperator`, `AVMVNOperator`, `LorentzSPROperator`, `NUTSOperator`).
   - Diagnostics & exports: `summarize_posterior`, `clade_credibilities`, `mcc_tree`, `warmstart_timetree`, BEAST/Tracer `write_beast_log`, and FigTree `write_beast_trees`.
 - **Weak-Dependency Package Extensions**:
-  - `Phylodynamics.jl` (`to_phylodynamics_tree`, `to_dated_tree`, `from_phylodynamics_tree`, `to_demographic_trajectory`, `StructuredCoalescentPrior`)
+  - `Phylodynamics.jl` (`PhyloTree`, `DatedTree`, `mgp_tree`, `TimeTree`, `DemographicTrajectory`, `StructuredCoalescentPrior`, `GLCTCoalescentPrior`, `SAASIPrior`)
+  - `MCMCChains.jl` (`Chains(::PhyloPosterior)`, `Chains(::Vector{PhyloPosterior})`, `Chains(::NRPTResult)`)
   - `BioSequences.jl` / `FASTX.jl`
   - `KernelAbstractions.jl` (`gpu_contract_child!`)
   - `BEAGLE.jl` (`PhyloInferenceBEAGLEExt`)
