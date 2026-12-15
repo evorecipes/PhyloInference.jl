@@ -15,6 +15,7 @@ module PhyloInferencePhylodynamicsExt
 using PhyloInterfaces
 using PhyloInference
 using Phylodynamics
+using Random
 
 # ------------------------------------------------------------------------------
 # 1. Bidirectional Tree Conversions (Constructors + Backwards-Compatible Aliases)
@@ -961,8 +962,11 @@ end
 
 mutable struct _MGPPFEvalCache
     ws::Union{Nothing, Phylodynamics.RBParticleFilterWorkspace}
+    ws_mid::Union{Nothing, Phylodynamics.RBParticleFilterWorkspace}
     curr_ckpt::Union{Nothing, Phylodynamics.PFPrefixCheckpoint}
     prop_ckpt::Union{Nothing, Phylodynamics.PFPrefixCheckpoint}
+    curr_crn::Union{Nothing, Phylodynamics.ExactJumpCRNNoise}
+    prop_crn::Union{Nothing, Phylodynamics.ExactJumpCRNNoise}
     prefix_reused_events::Int
     prefix_total_events::Int
 end
@@ -981,6 +985,11 @@ struct _MGPPrior{SK, RP, CD} <: PhyloInference.AbstractDualFidelityTreePrior
     Np::Int
     pf_mode::Symbol
     lineage_mode::Symbol
+    rare_deme_threshold::Int
+    discrete_guide_strength::Float64
+    guide_mode::Symbol
+    mid_fidelity::Symbol
+    mid_Np::Int
     warn_bk::Bool
     use_prefix_checkpoint::Bool
     hybrid_threshold::Float64
@@ -999,12 +1008,19 @@ PhyloInference.supports_tree_hmc(::_MGPPrior) = false
 PhyloInference.is_pseudo_marginal(p::_MGPPrior) = (p.exact_oracle === nothing)
 PhyloInference.supports_free_fixed_height_topology(p::_MGPPrior) =
     (p.model.n_demes == 1) && (p.tip_demes === nothing)
+PhyloInference.supports_crn_param_block(p::_MGPPrior) =
+    (p.exact_oracle === nothing) && (p.pf_mode === :exact_jump)
+PhyloInference.has_mid_fidelity(p::_MGPPrior) = (p.mid_fidelity !== :none)
 
 """
     MGPPrior(model::StochasticPhyloModel, u0, params, origin;
              tf, tip_demes = nothing, Np = 256, mode = :exact_jump,
-             lineage_mode = (mode === :exact_jump ? :discrete : :marginal),
-             warn_bk = true, surrogate = :sc, exact_oracle = nothing, n0 = 1,
+             lineage_mode = (mode === :exact_jump ? :discrete : (mode === :hybrid ? :adaptive : :marginal)),
+             rare_deme_threshold = 4, discrete_guide_strength = 1.0,
+             guide_mode = :backward,
+             mid_fidelity = :none, mid_Np = 64,
+             warn_bk = true, use_prefix_checkpoint = true, hybrid_threshold = 25.0,
+             surrogate = :sc, exact_oracle = nothing, n0 = 1,
              include_sampling = true, n_grid = 129, finite_sample_F = true,
              min_y = 1e-6, skyline = nothing, rho_pulses = nothing,
              case_data = nothing, twist_strength = 0.0,
@@ -1017,16 +1033,28 @@ Bayesian phylogenetic reconstruction (`sample_mcmc` / `sample_mgp_mcmc`).
 - Stage 1 (`tree_logpdf`): evaluates the fast deterministic surrogate
   (`surrogate = :sc` uses `SCMGPSurrogatePrior`; `surrogate = :flat` uses a
   constant `0.0` fallback with full support on `origin > root_height`).
+- Optional Mid-Fidelity Stage (`mid_fidelity = :hybrid_adaptive`, `mid_Np = 64`):
+  enables 3-level nested delayed acceptance (`SC surrogate → Hybrid CLE/Adaptive PF → Exact-Jump PF`)
+  with Gibbs-refreshed mid-stage noise for exact large-N MCMC acceleration.
 - Stage 2 (`exact_tree_logpdf!`): evaluates a deterministic seeded particle filter
   (`Phylodynamics.pf_loglik_prefix!` / `pf_loglik_seeded!` with `mode = :exact_jump`
   by default), or when `exact_oracle = :lbdp`, evaluates `lbdp_exact_loglik`
   (requiring `n0::Int`) for noise-free exactness validation.
-- For multi-deme models (`model.n_demes > 1`), `lineage_mode` defaults to `:discrete`
-  when `mode = :exact_jump` (strictly unbiased King–Lin–Ionides discrete-lineage
-  tracking, immune to Boyen–Koller `E → 0` stiff-rate bias). Pass `lineage_mode = :marginal`
-  for lower-variance Rao–Blackwellized tracking on large/homochronous trees when stage-exit
-  rates are fixed or tightly constrained so compartments remain populated (`warn_bk = true`
-  warns automatically if `:marginal` enters the `n_k ≤ 1, ℓ ≥ 2` Boyen–Koller danger zone).
+- Multi-deme lineage tracking (`model.n_demes > 1`):
+  - `lineage_mode = :discrete` (default for `mode = :exact_jump`): strictly unbiased
+    King–Lin–Ionides discrete-lineage tracking with survival-guided Doob hazard twisting
+    (`discrete_guide_strength = 1.0`).
+  - `lineage_mode = :adaptive` (default for `mode = :hybrid`, also supported in `:exact_jump`):
+    selective rare-deme mode combining exact discrete tracking whenever any infected deme
+    `n_k ≤ rare_deme_threshold` (eliminating Boyen–Koller bias) with low-variance
+    Rao–Blackwellized marginal tracking when all compartments are well populated.
+  - `lineage_mode = :marginal`: pure Rao–Blackwellized marginal tracking (`warn_bk = true`
+    warns automatically if particles enter the `n_k ≤ 1, ℓ ≥ 2` Boyen–Koller danger zone).
+- Multi-deme prefix checkpointing: `guide_mode = :backward` (default) uses the full
+  reverse-time Markov lineage guide for lowest particle variance on joint parameter+tree
+  moves; pass `guide_mode = :causal` (1-step prefix-causal lookahead) to unlock bit-identical
+  symmetric prefix reuse on shallow multi-deme tree moves when epidemiological parameters are
+  fixed or updated infrequently.
 """
 function PhyloInference.MGPPrior(
     model::Phylodynamics.StochasticPhyloModel,
@@ -1037,9 +1065,15 @@ function PhyloInference.MGPPrior(
     tip_demes::Union{Nothing, AbstractVector{Int}} = nothing,
     Np::Int = 256,
     mode::Symbol = :exact_jump,
-    lineage_mode::Symbol = (mode === :exact_jump ? :discrete : :marginal),
-    warn_bk::Bool = true,
+    lineage_mode::Symbol = (mode === :exact_jump ? :discrete : (mode === :hybrid ? :adaptive : :marginal)),
+    rare_deme_threshold::Int = 4,
+    discrete_guide_strength::Float64 = 1.0,
     use_prefix_checkpoint::Bool = true,
+    guide_mode::Symbol = :backward,
+    mid_fidelity::Symbol = :none,
+    mid_Np::Int = 64,
+    warn_bk::Bool = true,
+    hybrid_threshold::Float64 = 25.0,
     surrogate::Symbol = :sc,
     exact_oracle::Union{Nothing, Symbol} = nothing,
     n0::Int = 1,
@@ -1057,10 +1091,18 @@ function PhyloInference.MGPPrior(
     sa_tol::Float64 = 1e-10
 )
     surrogate in (:sc, :flat) || throw(ArgumentError("MGPPrior surrogate must be :sc or :flat, got :$surrogate"))
-    lineage_mode in (:marginal, :discrete) ||
-        throw(ArgumentError("MGPPrior lineage_mode must be :marginal or :discrete, got :$lineage_mode"))
+    lineage_mode in (:marginal, :discrete, :adaptive) ||
+        throw(ArgumentError("MGPPrior lineage_mode must be :marginal, :discrete, or :adaptive, got :$lineage_mode"))
+    guide_mode in (:backward, :causal) ||
+        throw(ArgumentError("MGPPrior guide_mode must be :backward or :causal, got :$guide_mode"))
+    mid_fidelity in (:none, :hybrid_adaptive) ||
+        throw(ArgumentError("MGPPrior mid_fidelity must be :none or :hybrid_adaptive, got :$mid_fidelity"))
+    mid_Np >= 8 || throw(ArgumentError("MGPPrior mid_Np must be >= 8, got $mid_Np"))
     if lineage_mode === :discrete && mode !== :exact_jump && exact_oracle === nothing
         throw(ArgumentError("MGPPrior lineage_mode = :discrete requires mode = :exact_jump (got :$mode)"))
+    end
+    if lineage_mode === :adaptive && mode === :cle && exact_oracle === nothing
+        throw(ArgumentError("MGPPrior lineage_mode = :adaptive requires mode = :exact_jump or :hybrid (got :$mode)"))
     end
     (exact_oracle === nothing || exact_oracle === :lbdp) ||
         throw(ArgumentError("MGPPrior exact_oracle must be nothing or :lbdp, got :$exact_oracle"))
@@ -1073,7 +1115,9 @@ function PhyloInference.MGPPrior(
     return _MGPPrior(
         model, sc_prior.u0_f, sc_prior.pv_f, sc_prior.origin, sc_prior.tf,
         sc_prior.tip_demes, surrogate, sc_prior, exact_oracle, n0,
-        Np, mode, lineage_mode, warn_bk, use_prefix_checkpoint, 25.0, Float64(twist_strength), Float64(resample_threshold),
+        Np, mode, lineage_mode, rare_deme_threshold, Float64(discrete_guide_strength),
+        guide_mode, mid_fidelity, mid_Np, warn_bk, use_prefix_checkpoint, Float64(hybrid_threshold),
+        Float64(twist_strength), Float64(resample_threshold),
         Float64(dt_max), n_cle_substeps, skyline, rho_pulses, case_data, Float64(sa_tol)
     )
 end
@@ -1090,7 +1134,7 @@ function PhyloInference.tree_logpdf(p::_MGPPrior, tree::PhyloInference.TimeTree)
 end
 
 function PhyloInference.make_exact_eval_cache(p::_MGPPrior, tree::PhyloInference.TimeTree)
-    return _MGPPFEvalCache(nothing, nothing, nothing, 0, 0)
+    return _MGPPFEvalCache(nothing, nothing, nothing, nothing, nothing, nothing, 0, 0)
 end
 
 function PhyloInference.accept_exact_proposal!(eval_cache::_MGPPFEvalCache)
@@ -1098,12 +1142,100 @@ function PhyloInference.accept_exact_proposal!(eval_cache::_MGPPFEvalCache)
         eval_cache.curr_ckpt = eval_cache.prop_ckpt
         eval_cache.prop_ckpt = nothing
     end
+    if eval_cache.prop_crn !== nothing
+        eval_cache.curr_crn = eval_cache.prop_crn
+        eval_cache.prop_crn = nothing
+    end
     return nothing
 end
 
 function PhyloInference.reject_exact_proposal!(eval_cache::_MGPPFEvalCache)
     eval_cache.prop_ckpt = nothing
+    eval_cache.prop_crn = nothing
     return nothing
+end
+
+function PhyloInference.mid_tree_logpdf!(
+    p::_MGPPrior,
+    tree::PhyloInference.TimeTree,
+    eval_cache::_MGPPFEvalCache,
+    seed::UInt64
+)::Float64
+    t0 = p.tf - p.origin
+    _check_mgp_aux_bounds(t0, p.tf, p.rho_pulses, p.case_data) || return -Inf
+    mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
+    mgp === nothing && return -Inf
+    ll, ws_out = Phylodynamics.pf_loglik_seeded!(
+        eval_cache.ws_mid, p.model, mgp, p.u0_f, p.pv_f, seed;
+        Np = p.mid_Np,
+        mode = :hybrid,
+        lineage_mode = :adaptive,
+        rare_deme_threshold = p.rare_deme_threshold,
+        discrete_guide_strength = p.discrete_guide_strength,
+        warn_bk = false,
+        hybrid_threshold = p.hybrid_threshold,
+        twist_strength = p.twist_strength,
+        resample_threshold = p.resample_threshold,
+        dt_max = p.dt_max,
+        n_cle_substeps = p.n_cle_substeps,
+        skyline = p.skyline,
+        rho_pulses = p.rho_pulses,
+        case_data = p.case_data,
+        parallel = false
+    )
+    eval_cache.ws_mid = ws_out
+    return ll
+end
+
+function PhyloInference.exact_tree_logpdf_crn!(
+    p::_MGPPrior,
+    tree::PhyloInference.TimeTree,
+    eval_cache::_MGPPFEvalCache,
+    crn_rho::Float64,
+    refresh::Bool,
+    seed::UInt64,
+    rng::Random.AbstractRNG
+)::Float64
+    t0 = p.tf - p.origin
+    _check_mgp_aux_bounds(t0, p.tf, p.rho_pulses, p.case_data) || return -Inf
+    mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
+    mgp === nothing && return -Inf
+    extra_times = Phylodynamics._collect_extra_epoch_times(p.skyline, p.rho_pulses, p.case_data)
+    tree_eff = isempty(extra_times) ? mgp : Phylodynamics.inject_epoch_events(mgp, extra_times)
+    n_ev = length(tree_eff.events)
+    n_rxns = length(p.model.reactions)
+    crn = if !refresh && eval_cache.curr_crn !== nothing &&
+             eval_cache.curr_crn.Np == p.Np &&
+             eval_cache.curr_crn.n_events == n_ev &&
+             eval_cache.curr_crn.n_rxns == n_rxns
+        Phylodynamics.propose_correlated_ssa_noise(eval_cache.curr_crn, crn_rho, rng)
+    else
+        Phylodynamics.ExactJumpCRNNoise(p.Np, n_ev, n_rxns; rng = rng)
+    end
+    eval_cache.prop_crn = crn
+    ll, ws_out = Phylodynamics.pf_loglik_seeded!(
+        eval_cache.ws, p.model, mgp, p.u0_f, p.pv_f, seed;
+        Np = p.Np,
+        mode = p.pf_mode,
+        lineage_mode = p.lineage_mode,
+        guide_mode = p.guide_mode,
+        rare_deme_threshold = p.rare_deme_threshold,
+        discrete_guide_strength = p.discrete_guide_strength,
+        warn_bk = p.warn_bk,
+        hybrid_threshold = p.hybrid_threshold,
+        twist_strength = p.twist_strength,
+        resample_threshold = p.resample_threshold,
+        dt_max = p.dt_max,
+        n_cle_substeps = p.n_cle_substeps,
+        skyline = p.skyline,
+        rho_pulses = p.rho_pulses,
+        case_data = p.case_data,
+        ssa_crn = crn,
+        sort_resample = true,
+        parallel = false
+    )
+    eval_cache.ws = ws_out
+    return ll
 end
 
 function PhyloInference.exact_tree_logpdf!(
@@ -1134,6 +1266,9 @@ function PhyloInference.exact_tree_logpdf!(
             Np = p.Np,
             mode = p.pf_mode,
             lineage_mode = p.lineage_mode,
+            guide_mode = p.guide_mode,
+            rare_deme_threshold = p.rare_deme_threshold,
+            discrete_guide_strength = p.discrete_guide_strength,
             warn_bk = p.warn_bk,
             hybrid_threshold = p.hybrid_threshold,
             twist_strength = p.twist_strength,
@@ -1156,6 +1291,10 @@ function PhyloInference.exact_tree_logpdf!(
         Np = p.Np,
         mode = p.pf_mode,
         lineage_mode = p.lineage_mode,
+        guide_mode = p.guide_mode,
+        rare_deme_threshold = p.rare_deme_threshold,
+        discrete_guide_strength = p.discrete_guide_strength,
+        warn_bk = p.warn_bk,
         hybrid_threshold = p.hybrid_threshold,
         twist_strength = p.twist_strength,
         resample_threshold = p.resample_threshold,
@@ -1176,6 +1315,33 @@ function PhyloInference.verify_exact_determinism(
     eval_cache::_MGPPFEvalCache,
     seed::UInt64
 )::Float64
+    if eval_cache.curr_crn !== nothing && p.exact_oracle === nothing
+        mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
+        mgp === nothing && return -Inf
+        ll, ws_out = Phylodynamics.pf_loglik_seeded!(
+            eval_cache.ws, p.model, mgp, p.u0_f, p.pv_f, seed;
+            Np = p.Np,
+            mode = p.pf_mode,
+            lineage_mode = p.lineage_mode,
+            guide_mode = p.guide_mode,
+            rare_deme_threshold = p.rare_deme_threshold,
+            discrete_guide_strength = p.discrete_guide_strength,
+            warn_bk = p.warn_bk,
+            hybrid_threshold = p.hybrid_threshold,
+            twist_strength = p.twist_strength,
+            resample_threshold = p.resample_threshold,
+            dt_max = p.dt_max,
+            n_cle_substeps = p.n_cle_substeps,
+            skyline = p.skyline,
+            rho_pulses = p.rho_pulses,
+            case_data = p.case_data,
+            ssa_crn = eval_cache.curr_crn,
+            sort_resample = true,
+            parallel = false
+        )
+        eval_cache.ws = ws_out
+        return ll
+    end
     if p.use_prefix_checkpoint && p.exact_oracle === nothing && eval_cache.curr_ckpt !== nothing
         mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
         mgp === nothing && return -Inf
@@ -1184,6 +1350,9 @@ function PhyloInference.verify_exact_determinism(
             Np = p.Np,
             mode = p.pf_mode,
             lineage_mode = p.lineage_mode,
+            guide_mode = p.guide_mode,
+            rare_deme_threshold = p.rare_deme_threshold,
+            discrete_guide_strength = p.discrete_guide_strength,
             warn_bk = p.warn_bk,
             hybrid_threshold = p.hybrid_threshold,
             twist_strength = p.twist_strength,

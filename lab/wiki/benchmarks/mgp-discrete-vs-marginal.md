@@ -67,3 +67,31 @@ Serially sampled SEIR trees (16–20 replicates per setting, zero failures in bo
 | `orig` (`10.00`) | `10.459 ± 0.490` | **`9.738 ± 0.261`** (`R̂ = 1.12`) |
 | `rate` (`0.0400`) | `0.0369 ± 0.0018` | **`0.0398 ± 0.0020`** (`R̂ = 1.07`) |
 | `tree.root_height` (`9.20`) | `9.522 ± 0.257` | **`9.193 ± 0.121`** |
+
+## 5. Four-Hole Upgrade (`Phylodynamics v0.3.0` / `PhyloInference v0.4.0`): `:adaptive`, Survival-Guided `:discrete`, and $m = 3$ SEEIR Oracle
+
+Updated benchmarks in Vignette 10 (`10_discrete_vs_marginal_mgp.qmd` & `.md`) and standalone $m = 3$ oracle validation:
+
+- **Exact $m = 2$ SEIR ($N = 6$, `Np = 1024`, 80 reps, $\log L_{\text{exact}} = -2.485373$)**:
+  - `:discrete` (`dgs = 0`): `mean(L̂/L) = 0.9730 ± 0.0225` (`z = -1.20`), `SD = 0.1864`, `0.43 ms`
+  - **`:discrete` (`dgs = 1.0`, default)** & **`:adaptive` (`C = 4`)**: **`mean(L̂/L) = 1.0132 ± 0.0195` (`z = +0.67`)**, **`SD = 0.1566`**, `0.54–0.62 ms`
+- **Exact $m = 3$ SEEIR ($S \to E_1 \to E_2 \to I \to R$, $N = 5$, `Np = 1024`, 60 reps, $\log L_{\text{exact}} = -4.287186$)**:
+  - `:discrete` (`dgs = 0`): `-4.28630` (`z = +0.03`), `SD = 0.1879`
+  - **`:discrete` (`dgs = 1.0`)** & **`:adaptive` (`C = 4`)**: **`-4.30131` (`z = -0.84`)**, **`SD = 0.1241`** (`1.51×` lower SD)
+  - `:marginal` (exact trinomial DP, `0/200` mismatches vs. $3^\ell$ enumeration, error `< 6.5e-15`): `-4.19293` (`+0.094` small-$N$ BK bias)
+- **Stiff-$\sigma$ boundary ($N = 80, n = 13, N_p = 512$)**:
+  - At $\sigma = 0.6$ (truth): `:adaptive(:exact_jump) = -39.37 (0.68)`, `:adaptive(:hybrid) = -39.38 (0.68)` vs `:marginal = -40.28 (0.39)`.
+  - At $\sigma = 25.0$: `:marginal = -18.53` (`+32.6` bias), while **`:adaptive(:exact_jump) = -52.28`**, **`:adaptive(:hybrid) = -52.28`**, and **`:discrete = -51.09`** completely eliminate the Boyen–Koller false peak.
+- **Populated serial scaling ($N = 1{,}000, n = 59, N_p = 1{,}024$)**:
+  - `:marginal(:exact_jump)`: `SD = 0.62`, `571.3 ms`
+  - `:discrete(:exact_jump)`: `SD = 2.75`, `223.5 ms`
+  - **`:adaptive(:exact_jump)`**: **`SD = 0.50`**, `645.2 ms`
+  - **`:adaptive(:hybrid)`**: **`SD = 0.41`**, **`243.3 ms`** (**`41.3×`** higher net efficiency than `:discrete` and **`5.4×`** higher than `:marginal`)
+- **30-tip $N = 2{,}000$ homochronous rescue (`Np = 256`, 8 reps)**:
+  - `:discrete(dgs = 0)`: `0/8` finite; `:discrete(dgs = 1.0)`: `1/8` finite (`surv = 0.102`)
+  - **`:adaptive(:exact_jump)`**: **`8/8` finite** (`surv = 0.972`, `SD = 2.72` vs `:marginal` `SD = 5.63`)
+  - **`:adaptive(:hybrid)`**: **`8/8` finite** (`surv = 0.970`)
+- **Joint free-$\sigma$ SEIR DA MCMC (Vignette 10, `guide_mode = :backward` default, `1,600` iters)**:
+  - `:marginal` (`Np = 256`): `12.0 s`, `Stage-2 acc = 1.7%`, $\hat{\sigma} = 19.68$ (trapped in BK peak), `root_height = 9.69`
+  - `:discrete` (`Np = 512`): `9.8 s`, `Stage-2 acc = 25.3%`, **$\hat{\sigma} = 0.651 \pm 0.257$**, `orig = 10.03 ± 0.40`, `root_height = 9.35`
+  - **`:adaptive` (`Np = 256`)**: **`5.3 s`** (`2.3×` faster than `:marginal`), **`Stage-2 acc = 28.9%`**, **$\hat{\sigma} = 0.507 \pm 0.339$**, `rate = 0.0392`, **`root_height = 9.25`** (true `9.20`)

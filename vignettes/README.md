@@ -13,7 +13,7 @@ Each numbered subdirectory contains a self-contained [Quarto](https://quarto.org
 | [`07_continuous_rrw_phylogeography`](07_continuous_rrw_phylogeography/07_continuous_rrw_phylogeography.md) | Continuous Brownian & Cauchy RRW phylogeography, missing/partial tip coordinates & ancestral `(lat, lon)` reconstruction |
 | [`08_backends_and_performance`](08_backends_and_performance/08_backends_and_performance.md) | `AutoBackend`, `ExactRepeatBackend`, `Float32Backend`, `warmstart_timetree`, `LorentzSPROperator` & `sample_nrpt` |
 | [`09_mgp_phylodynamics`](09_mgp_phylodynamics/09_mgp_phylodynamics.md) | Joint sequence + outbreak reconstruction with `MGPPrior`, `SCMGPSurrogatePrior`, `LBDPExactPrior`, `sample_mgp_mcmc`, prefix-checkpointed PF, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains` & `PairPlots` |
-| [`10_discrete_vs_marginal_mgp`](10_discrete_vs_marginal_mgp/10_discrete_vs_marginal_mgp.md) | Benchmarking `lineage_mode = :discrete` (exact King–Lin–Ionides) vs. `:marginal` (Boyen–Koller RB-PF) under `mode = :exact_jump`: small-$N$ SEIR oracle, stiff-$\sigma$ ($E \to 0$) boundary, scaling ($n=12$–$59$, $N=100$–$1{,}000$), and joint DA MCMC |
+| [`10_discrete_vs_marginal_mgp`](10_discrete_vs_marginal_mgp/10_discrete_vs_marginal_mgp.md) | Benchmarking `lineage_mode = :discrete` (Doob-guided exact King–Lin–Ionides), `:adaptive` (selective rare-deme exact/marginal/hybrid), and `:marginal` (Boyen–Koller RB-PF): small-$N$ SEIR oracle, stiff-$\sigma$ ($E \to 0$) boundary, scaling ($n=12$–$59$, $N=100$–$1{,}000$), and joint DA MCMC |
 
 ## Rendering with Quarto
 

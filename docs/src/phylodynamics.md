@@ -50,12 +50,23 @@ traj = to_demographic_trajectory(tfgy)
 #                   tf=6.0, Np=128, mode=:exact_jump, case_data=cd) => init_tree
 #   res  = sample_mgp_mcmc(dag; K=5, scan=:random, mode=:da, n_iter=2000, burnin=400)
 #
-# For multi-deme models (`n_demes > 1`), `MGPPrior` defaults to `lineage_mode=:discrete`
-# when `mode=:exact_jump` (strictly exact King–Lin–Ionides discrete-lineage tracking, immune
-# to Boyen–Koller `E → 0` stiff-rate bias). Pass `lineage_mode=:marginal` (or `mode=:hybrid`)
-# for lower particle variance on large/homochronous trees with fixed or tightly constrained
-# stage-exit rates; `run_rb_pf` automatically warns (`warn_bk=true`) if `:marginal` enters
-# the low-compartment Boyen–Koller danger zone (`n_k ≤ 1, ℓ ≥ 2`).
+# For multi-deme models (`n_demes > 1`), `MGPPrior` supports three lineage modes:
+# - `lineage_mode=:discrete` (default for `mode=:exact_jump`): strictly exact King–Lin–Ionides
+#   discrete-lineage tracking with survival-guided Doob hazard twisting (`discrete_guide_strength=1.0`).
+# - `lineage_mode=:adaptive` (default for `mode=:hybrid`, also available in `:exact_jump`):
+#   selective rare-deme tracking — exact one-hot discrete whenever any infected deme has
+#   `n_k ≤ rare_deme_threshold` (default 4, eliminating Boyen–Koller `E → 0` bias), and
+#   low-variance Rao–Blackwellized marginal / CLE tracking when all demes are populated.
+# - `lineage_mode=:marginal`: pure Rao–Blackwellized marginal tracking (`warn_bk=true` alerts
+#   automatically if `:marginal` enters the `n_k ≤ 1, ℓ ≥ 2` Boyen–Koller danger zone).
+#
+# Prefix checkpointing (`use_prefix_checkpoint=true`) is active by default for `n_demes == 1`;
+# for `n_demes > 1`, `guide_mode=:backward` (default) preserves the full reverse-time lineage
+# guide for lowest variance on joint parameter+tree moves, while opt-in `guide_mode=:causal`
+# unlocks bit-identical prefix reuse on shallow multi-deme tree moves. Optional
+# `use_crn_param_block=true` (fixed-tree correlated MNRM CRN block) and
+# `mid_fidelity=:hybrid_adaptive` (3-level nested DA: SC → Hybrid Adaptive → Exact-Jump)
+# accelerate joint parameter/tree sampling while preserving exact detailed balance.
 ```
 
-See [Vignette 09: MGP Phylodynamics](@ref vignettes) for a complete worked example with `SCMGPSurrogatePrior`, `LBDPExactPrior`, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains`, and `PairPlots`, and [Vignette 10: Discrete vs. Marginal MGP](@ref vignettes) for head-to-head benchmarks of `lineage_mode = :discrete` vs. `:marginal` under `mode = :exact_jump`.
+See [Vignette 09: MGP Phylodynamics](@ref vignettes) for a complete worked example with `SCMGPSurrogatePrior`, `LBDPExactPrior`, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains`, and `PairPlots`, and [Vignette 10: Discrete, Adaptive & Marginal MGP](@ref vignettes) for head-to-head benchmarks of `lineage_mode = :discrete`, `:adaptive`, and `:marginal` across exact oracles, stiff-`σ` profiles, homochronous trees, and joint SEIR MCMC.
