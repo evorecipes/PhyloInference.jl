@@ -530,6 +530,18 @@ export AbstractAlphabet,
        StructuredCoalescentPrior,
        GLCTCoalescentPrior,
        SAASIPrior,
+       AbstractDualFidelityTreePrior,
+       is_pseudo_marginal,
+       supports_tree_hmc,
+       supports_free_fixed_height_topology,
+       is_reversible,
+       LBDPExactPrior,
+       SCMGPSurrogatePrior,
+       MGPPrior,
+       MGPDADiagnostics,
+       MGPResult,
+       sample_mgp_mcmc,
+       mgp_importance_diagnostics,
        gpu_contract_child!
 
 """Convert a `TimeTree` to `Phylodynamics.PhyloTree` (requires `using Phylodynamics`)."""
@@ -552,6 +564,15 @@ function GLCTCoalescentPrior end
 
 """Sampling-aware MTBD tree prior wrapping `Phylodynamics.saasi_loglik` (requires `using Phylodynamics`)."""
 function SAASIPrior end
+
+"""Exact analytical linear birth-death-sampling MGP tree prior wrapping `Phylodynamics.lbdp_exact_loglik` (requires `using Phylodynamics`)."""
+function LBDPExactPrior end
+
+"""Deterministic structured-coalescent MGP surrogate tree prior wrapping `Phylodynamics.sc_mgp_surrogate_loglik` (requires `using Phylodynamics`)."""
+function SCMGPSurrogatePrior end
+
+"""Dual-fidelity stochastic Marginal Genealogy Process (MGP) tree prior combining SC surrogate + seeded particle filter (requires `using Phylodynamics`)."""
+function MGPPrior end
 
 """GPU/accelerator pruning contraction kernel (requires `using KernelAbstractions`)."""
 function gpu_contract_child! end
@@ -609,6 +630,7 @@ include("inference/mcmc.jl")
 include("inference/nrpt.jl")
 include("inference/marginal_likelihood.jl")
 include("inference/model_selection.jl")
+include("inference/delayed_acceptance.jl")
 include("inference/pps.jl")
 include("inference/diagnostics.jl")
 include("inference/ccd_sbn.jl")

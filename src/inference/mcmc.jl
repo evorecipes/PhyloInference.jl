@@ -106,6 +106,17 @@ function default_operators(
     t_names = tree_nodes(dag)
     c_names = continuous_nodes(dag)
 
+    # Guard: dual-fidelity / non-HMC tree priors must use reversible MH operators (never NUTS/HMC)
+    if continuous_sampler != :MH
+        for tn in t_names
+            dist = (dag.nodes[tn]::StochasticNode).last_dist
+            if dist isa AbstractTreePrior && !supports_tree_hmc(dist)
+                continuous_sampler = :MH
+                break
+            end
+        end
+    end
+
     # Detect relaxed clock branch_rates vector nodes and coalescent pop-size nodes
     relaxed_rate_nodes = Dict{Symbol, Symbol}()
     pop_size_nodes = Dict{Symbol, Symbol}()
@@ -589,8 +600,37 @@ function sample_mcmc(
     checkpoint_every::Int = 0,
     resume_from::Union{Nothing, AbstractString} = nothing,
     stopping_rules::AbstractVector{<:AbstractStoppingRule} = AbstractStoppingRule[],
+    mgp_mode::Symbol = :da,
+    mgp_K::Int = 8,
+    mgp_scan::Symbol = :random,
+    mgp_separate_free_moves::Bool = true,
+    _force_deterministic::Bool = false,
     rng::AbstractRNG = Random.default_rng()
 )
+    # Seamless routing for dual-fidelity / pseudo-marginal MGP tree priors
+    if !_force_deterministic
+        evaluate!(dag)
+        if _find_dual_fidelity_tree_node(dag) !== nothing
+            res = sample_mgp_mcmc(
+                dag;
+                K = mgp_K,
+                scan = mgp_scan,
+                mode = mgp_mode,
+                separate_free_moves = mgp_separate_free_moves,
+                n_iter = n_iter,
+                burnin = burnin,
+                thin = thin,
+                operators = operators,
+                include_topology = include_topology,
+                ignore_data = ignore_data,
+                verify_cache = verify_cache,
+                verify_tol = verify_tol,
+                rng = rng
+            )
+            return res.posterior
+        end
+    end
+
     ops = operators === nothing ?
         default_operators(dag; continuous_sampler=continuous_sampler, include_topology=include_topology, nuts_max_depth=nuts_max_depth) :
         AbstractPhyloOperator[op for op in operators]

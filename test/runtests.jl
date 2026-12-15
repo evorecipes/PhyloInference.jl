@@ -30,4 +30,5 @@ using PhyloInference
     include("test_review_regressions.jl")
     include("test_revbayes_mirror.jl")
     include("test_revbayes_sbc.jl")
+    include("test_delayed_acceptance.jl")
 end

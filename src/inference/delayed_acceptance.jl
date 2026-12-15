@@ -1,0 +1,844 @@
+# ==============================================================================
+# src/inference/delayed_acceptance.jl
+# Dual-DAG exact multi-step Delayed-Acceptance Pseudo-Marginal MCMC (DA-PMMH)
+# and IS^2 / PSIS importance diagnostics for dual-fidelity tree priors
+# (e.g., Marginal Genealogy Process priors backed by Phylodynamics.jl).
+#
+# Architecture ("Best of Both Worlds"):
+# - `ModelDAG` remains 100% deterministic at all times: `tree_logpdf` on an
+#   `AbstractDualFidelityTreePrior` evaluates the fast deterministic surrogate.
+# - The outer sampler maintains two independent `ModelDAG` instances
+#   (`current_dag` and `working_dag`) plus the retained exact stochastic
+#   log-likelihood estimate `curr_exact_ll` and input fingerprint `curr_fp`.
+# - Pure sequence/clock moves (and m=1 fixed-height topology moves) run in an
+#   outer PF-free exact conditional block so they never pay particle-filter cost
+#   and are never discarded on Stage-2 rejection.
+# - Stage 1 executes K strictly reversible transitions on `working_dag`
+#   (fixed-weight random scan, palindromic sweep, or 50/50 forward/reverse sweep
+#   with adaptation strictly frozen after burn-in).
+# - Stage 2 applies the exact Christen–Fox endpoint correction using a seeded
+#   unbiased estimator, skipping symmetrically whenever `mgp_input_fingerprint`
+#   is unchanged.
+# ==============================================================================
+
+"""
+    AbstractDualFidelityTreePrior <: AbstractTreePrior
+
+Abstract supertype for tree priors with both:
+1. A fast deterministic surrogate density (`tree_logpdf(prior, tree)`), used
+   inside `ModelDAG` during Stage-1 MCMC transitions, and
+2. An exact (possibly unbiased stochastic pseudo-marginal) evaluator
+   (`exact_tree_logpdf!(prior, tree, cache, seed)`), used in Stage-2
+   delayed-acceptance corrections and IS²/PSIS diagnostics.
+"""
+abstract type AbstractDualFidelityTreePrior <: AbstractTreePrior end
+
+"""Whether a tree prior uses a stochastic (pseudo-marginal) exact likelihood."""
+is_pseudo_marginal(::AbstractTreePrior) = false
+is_pseudo_marginal(::AbstractDualFidelityTreePrior) = true
+
+"""Whether a tree prior supports HMC/NUTS height gradients inside `default_operators`."""
+supports_tree_hmc(::AbstractTreePrior) = true
+supports_tree_hmc(::AbstractDualFidelityTreePrior) = false
+
+"""
+    supports_free_fixed_height_topology(prior::AbstractTreePrior) -> Bool
+
+Whether fixed-height topology moves (`NarrowExchangeOperator`, `WideExchangeOperator`,
+`FixedNodeHeightSPROperator`) leave the exact tree prior strictly invariant (true for
+single-deme untyped MGP priors, where the density depends on the tree only through its
+lineages-through-time event times and types).
+"""
+supports_free_fixed_height_topology(::AbstractTreePrior) = false
+
+"""Allocate reusable workspace/cache for Stage-2 exact evaluation of `prior`."""
+function make_exact_eval_cache(p::AbstractDualFidelityTreePrior, tree::AbstractPhyloTree)
+    return nothing
+end
+
+"""Evaluate the Stage-2 exact (or seeded unbiased PF) log-density of `tree` under `prior`."""
+function exact_tree_logpdf!(
+    p::AbstractDualFidelityTreePrior,
+    tree::AbstractPhyloTree,
+    eval_cache,
+    seed::UInt64
+)::Float64
+    error("exact_tree_logpdf! not implemented for $(typeof(p))")
+end
+
+"""
+    mgp_input_fingerprint(p::AbstractDualFidelityTreePrior, tree)
+
+Return an equatable fingerprint of all inputs that affect `exact_tree_logpdf!`.
+When the fingerprint is unchanged between Stage-1 endpoints, Stage 2 can be
+skipped symmetrically while retaining the current exact estimate.
+"""
+function mgp_input_fingerprint(p::AbstractDualFidelityTreePrior, tree::AbstractPhyloTree)
+    error("mgp_input_fingerprint not implemented for $(typeof(p))")
+end
+
+# Guard against accidental 2(n-1) finite-difference gradient calls on dual-fidelity priors
+function tree_logpdf_and_height_gradient!(
+    grad_h::AbstractVector{Float64},
+    p::AbstractDualFidelityTreePrior,
+    tree::TimeTree;
+    eps_fd::Float64 = 1e-6
+)::Float64
+    throw(ArgumentError(
+        "tree_logpdf_and_height_gradient! is disabled for dual-fidelity / pseudo-marginal tree prior $(typeof(p)). " *
+        "Use MH/delayed-acceptance operators instead of HMC/NUTS."
+    ))
+end
+
+# ------------------------------------------------------------------------------
+# Reversibility Trait & Free-Move Classifier
+# ------------------------------------------------------------------------------
+
+"""
+    is_reversible(op::AbstractPhyloOperator) -> Bool
+
+Return `true` if `op` defines a strictly reversible transition kernel with respect
+to its target distribution (required for Stage-1 transitions inside multi-step
+delayed acceptance). Actively adapting operators (`adapt == true`) are NOT reversible.
+"""
+is_reversible(op::AbstractPhyloOperator)::Bool = true
+is_reversible(op::NUTSOperator)::Bool = !op.adapt
+is_reversible(op::AVMVNOperator)::Bool = !op.adapt
+is_reversible(op::StructuredCoalescentBlockOperator)::Bool = !op.adapt
+
+"""Return the set of all strict ancestor node names of `target` in `dag`."""
+function _dag_ancestors(dag::ModelDAG, target::Symbol)::Set{Symbol}
+    anc = Set{Symbol}()
+    stack = Symbol[target]
+    while !isempty(stack)
+        u = pop!(stack)
+        nd = dag.nodes[u]
+        if nd isa StochasticNode || nd isa DeterministicNode
+            for p in nd.parents
+                if !(p in anc)
+                    push!(anc, p)
+                    push!(stack, p)
+                end
+            end
+        end
+    end
+    return anc
+end
+
+"""
+Classify whether `op` is guaranteed not to alter `mgp_input_fingerprint` for `tree_name`.
+Such operators can run outside the DA block directly on `current_dag` with zero PF calls.
+"""
+function _is_free_mgp_operator(
+    op::AbstractPhyloOperator,
+    dag::ModelDAG,
+    tree_name::Symbol,
+    tree_ancestors::Set{Symbol},
+    free_fixed_height_topo::Bool
+)::Bool
+    # Fixed-height topology moves on m=1 untyped MGP preserve LTT event times & types
+    if free_fixed_height_topo &&
+       (op isa NarrowExchangeOperator || op isa WideExchangeOperator || op isa FixedNodeHeightSPROperator) &&
+       op.tree_name == tree_name
+        return true
+    end
+    # Multi-node operators or operators touching the tree are NOT free
+    if hasproperty(op, :tree_name) || op isa NUTSOperator || op isa AVMVNOperator ||
+       op isa StructuredCoalescentBlockOperator || op isa SkygridBlockOperator ||
+       op isa UpDownOperator || op isa BactrianUpDownOperator ||
+       op isa HeightCutoffUpDownOperator || op isa HeteroCoordinatedCrownRateOperator ||
+       op isa CoordinatedHeightRateOperator || op isa CoordinatedSubtreeRateOperator ||
+       op isa RateAgeBetaShiftOperator || op isa UCLNJointHeightRateHMCOperator
+        return false
+    end
+    # Single-node operators on non-ancestor nodes (e.g. substitution/clock parameters) are free
+    if hasproperty(op, :node_name)
+        nm = getproperty(op, :node_name)
+        if nm isa Symbol && nm != tree_name && !(nm in tree_ancestors)
+            return true
+        end
+    end
+    return false
+end
+
+# ------------------------------------------------------------------------------
+# Dual-DAG Synchronization (Zero Aliasing, Sound Pruning Caches)
+# ------------------------------------------------------------------------------
+
+"""
+Synchronize `dst::ModelDAG` to match `src::ModelDAG` without sharing any mutable
+trees, parameter arrays, or pruning caches. Preserves cached deterministic `logp`
+values and refreshes `PhyloCTMC` partial-likelihood caches on `dst`.
+"""
+function _sync_dag!(dst::ModelDAG, src::ModelDAG)
+    dst.likelihood_beta = src.likelihood_beta
+    @inbounds for i in eachindex(src.ordered_nodes)
+        snd = src.ordered_nodes[i]
+        dnd = dst.ordered_nodes[i]
+        if snd isa StochasticNode
+            sd = snd::StochasticNode
+            dd = dnd::StochasticNode
+            if !sd.clamped
+                sv = sd.value
+                if sv isa AbstractPhyloTree && dd.value isa AbstractPhyloTree
+                    copy_into!(dd.value, sv)
+                elseif sv isa AbstractArray && dd.value isa AbstractArray && size(sv) == size(dd.value) && eltype(sv) == eltype(dd.value)
+                    copyto!(dd.value, sv)
+                elseif isbitstype(typeof(sv))
+                    dd.value = sv
+                else
+                    dd.value = deepcopy(sv)
+                end
+            end
+            dd.dirty = false
+        elseif snd isa DeterministicNode
+            dd = dnd::DeterministicNode
+            dd.value = dd.fn(dst)
+            dd.dirty = false
+        end
+    end
+    # Refresh last_dist bindings on dst (never alias src's tree/parent references!)
+    # and sync logp + PhyloCTMC pruning caches cleanly.
+    @inbounds for i in eachindex(src.ordered_nodes)
+        snd = src.ordered_nodes[i]
+        dnd = dst.ordered_nodes[i]
+        if snd isa StochasticNode
+            sd = snd::StochasticNode
+            dd = dnd::StochasticNode
+            dd.last_dist = dd.dist_fn(dst)
+            dd.logp = sd.logp
+            dd.dirty = false
+            if dd.clamped && dd.last_dist isa PhyloCTMC && dd.cache !== nothing
+                if dst.likelihood_beta == 0.0
+                    _invalidate_cache_partials!(dd.cache)
+                    dd.dirty = true
+                else
+                    tr_d = dd.last_dist.tree
+                    mark_all_dirty!(tr_d)
+                    dd.logp = _eval_cached_ctmc!(dd.cache, dd.last_dist; force_full = true)
+                end
+            end
+        end
+    end
+    return dst
+end
+
+# ------------------------------------------------------------------------------
+# Diagnostics & Result Containers
+# ------------------------------------------------------------------------------
+
+"""
+    MGPDADiagnostics
+
+Diagnostic summary from [`sample_mgp_mcmc`](@ref):
+- `K`: Stage-1 transitions per outer DA iteration
+- `scan`: Stage-1 reversibility scan mode (`:random`, `:palindromic`, `:symmetric_sweep`)
+- `mode`: sampler mode (`:da`, `:surrogate`, `:pm`)
+- `stage2_proposed`, `stage2_accepted`, `stage2_skipped`: post-burn-in Stage-2 counts
+- `stage2_acceptance_rate`: conditional Stage-2 acceptance rate (`stage2_accepted / stage2_proposed`)
+- `free_moves_proposed`, `free_moves_accepted`: outer PF-free move counts
+- `exact_ll_trace`, `surr_ll_trace`, `delta_trace`: post-burn-in thinned traces of
+  `log L̂₂(x, u)`, `log p̃(x)`, and `Δ = log L̂₂ - log p̃`
+"""
+struct MGPDADiagnostics
+    K::Int
+    scan::Symbol
+    mode::Symbol
+    stage2_proposed::Int
+    stage2_accepted::Int
+    stage2_skipped::Int
+    stage2_acceptance_rate::Float64
+    free_moves_proposed::Int
+    free_moves_accepted::Int
+    exact_ll_trace::Vector{Float64}
+    surr_ll_trace::Vector{Float64}
+    delta_trace::Vector{Float64}
+end
+
+function Base.show(io::IO, d::MGPDADiagnostics)
+    print(io, "MGPDADiagnostics(mode=:$(d.mode), K=$(d.K), scan=:$(d.scan), " *
+              "stage2_acc=$(round(100 * d.stage2_acceptance_rate; digits=1))% " *
+              "($(d.stage2_accepted)/$(d.stage2_proposed), skipped=$(d.stage2_skipped)))")
+end
+
+"""
+    MGPResult
+
+Return container from [`sample_mgp_mcmc`](@ref) pairing the standard
+[`PhyloPosterior`](@ref) (compatible with `MCMCChains`, `summarize_posterior`,
+`mcc_tree`, `write_beast_log`, etc.) with [`MGPDADiagnostics`](@ref).
+"""
+struct MGPResult
+    posterior::PhyloPosterior
+    diagnostics::MGPDADiagnostics
+end
+
+Distributions.nsamples(r::MGPResult) = nsamples(r.posterior)
+trees(r::MGPResult; kwargs...) = trees(r.posterior; kwargs...)
+
+function Base.show(io::IO, r::MGPResult)
+    print(io, "MGPResult($(r.posterior), $(r.diagnostics))")
+end
+
+# ------------------------------------------------------------------------------
+# Stage-1 Reversible Block Execution
+# ------------------------------------------------------------------------------
+
+@inline function _step_stage1_block!(
+    rng::AbstractRNG,
+    dag::ModelDAG,
+    stage1_ops::Vector{AbstractPhyloOperator},
+    cum_weights::Vector{Float64},
+    K::Int,
+    scan::Symbol
+)
+    nops = length(stage1_ops)
+    if scan === :random
+        @inbounds for _ in 1:K
+            u = rand(rng)
+            idx = min(searchsortedfirst(cum_weights, u), nops)
+            step_operator!(stage1_ops[idx], dag, rng)
+        end
+    elseif scan === :palindromic
+        # K palindromic sweeps: (P_1 ... P_m P_m ... P_1)^K is strictly reversible
+        @inbounds for _ in 1:K
+            for j in 1:nops
+                step_operator!(stage1_ops[j], dag, rng)
+            end
+            for j in nops:-1:1
+                step_operator!(stage1_ops[j], dag, rng)
+            end
+        end
+    elseif scan === :symmetric_sweep
+        # Random direction 1/2 (P_1...P_m) + 1/2 (P_m...P_1), repeated K times
+        @inbounds for _ in 1:K
+            if rand(rng) < 0.5
+                for j in 1:nops
+                    step_operator!(stage1_ops[j], dag, rng)
+                end
+            else
+                for j in nops:-1:1
+                    step_operator!(stage1_ops[j], dag, rng)
+                end
+            end
+        end
+    else
+        throw(ArgumentError("Unsupported Stage-1 scan :$scan (expected :random, :palindromic, or :symmetric_sweep)"))
+    end
+    return nothing
+end
+
+# ------------------------------------------------------------------------------
+# Exact Dual-DAG Delayed-Acceptance Sampler (`sample_mgp_mcmc`)
+# ------------------------------------------------------------------------------
+
+function _find_dual_fidelity_tree_node(dag::ModelDAG)::Union{Nothing, Symbol}
+    found = Symbol[]
+    for tn in tree_nodes(dag)
+        tnd = dag.nodes[tn]::StochasticNode
+        if tnd.last_dist isa AbstractDualFidelityTreePrior
+            push!(found, tn)
+        end
+    end
+    isempty(found) && return nothing
+    length(found) == 1 || error("sample_mgp_mcmc currently supports a single AbstractDualFidelityTreePrior node (found $(found))")
+    return found[1]
+end
+
+"""
+    sample_mgp_mcmc(dag::ModelDAG;
+                    K::Int = 8,
+                    scan::Symbol = :random,
+                    mode::Symbol = :da,
+                    separate_free_moves::Bool = true,
+                    n_free_per_iter::Int = 2,
+                    n_iter::Int = 2000,
+                    burnin::Int = 500,
+                    thin::Int = 5,
+                    operators = nothing,
+                    include_topology::Bool = true,
+                    ignore_data::Bool = false,
+                    adapt_K::Bool = false,
+                    verify_cache::Bool = false,
+                    verify_tol::Float64 = 1e-6,
+                    max_init_retries::Int = 20,
+                    rng::AbstractRNG = Random.default_rng()) -> MGPResult
+
+Run exact joint Bayesian phylogenetic MCMC on a `ModelDAG` containing an
+[`AbstractDualFidelityTreePrior`](@ref) (such as `MGPPrior`) using a dual-DAG
+multi-step Delayed-Acceptance Pseudo-Marginal Metropolis–Hastings (DA-PMMH) engine.
+
+Modes:
+- `mode = :da` (default): Exact K-step delayed acceptance targeting the exact MGP
+  posterior while amortizing Stage-2 particle-filter evaluations over K cheap,
+  reversible surrogate moves.
+- `mode = :surrogate`: Fast deterministic MCMC targeting the Stage-1 surrogate only.
+- `mode = :pm`: Exact single-step (`K = 1`) delayed acceptance / pseudo-marginal reference.
+"""
+function sample_mgp_mcmc(
+    dag::ModelDAG;
+    K::Int = 8,
+    scan::Symbol = :random,
+    mode::Symbol = :da,
+    separate_free_moves::Bool = true,
+    n_free_per_iter::Int = 2,
+    n_iter::Int = 2000,
+    burnin::Int = 500,
+    thin::Int = 5,
+    operators::Union{Nothing, AbstractVector{<:AbstractPhyloOperator}} = nothing,
+    include_topology::Bool = true,
+    ignore_data::Bool = false,
+    adapt_K::Bool = false,
+    verify_cache::Bool = false,
+    verify_tol::Float64 = 1e-6,
+    max_init_retries::Int = 20,
+    rng::AbstractRNG = Random.default_rng()
+)::MGPResult
+    K >= 1 || throw(ArgumentError("K must be >= 1, got $K"))
+    mode in (:da, :surrogate, :pm) || throw(ArgumentError("mode must be :da, :surrogate, or :pm, got :$mode"))
+    scan in (:random, :palindromic, :symmetric_sweep) ||
+        throw(ArgumentError("scan must be :random, :palindromic, or :symmetric_sweep, got :$scan"))
+
+    # Fast path: surrogate-only deterministic inference
+    if mode === :surrogate
+        post = sample_mcmc(
+            dag;
+            n_iter = n_iter,
+            burnin = burnin,
+            thin = thin,
+            continuous_sampler = :MH,
+            include_topology = include_topology,
+            operators = operators,
+            ignore_data = ignore_data,
+            verify_cache = verify_cache,
+            verify_tol = verify_tol,
+            rng = rng,
+            _force_deterministic = true
+        )
+        diag = MGPDADiagnostics(1, scan, :surrogate, 0, 0, 0, 1.0, 0, 0, Float64[], Float64[], Float64[])
+        return MGPResult(post, diag)
+    end
+
+    K_eff = mode === :pm ? 1 : K
+
+    old_beta = dag.likelihood_beta
+    if ignore_data
+        dag.likelihood_beta = 0.0
+    end
+
+    try
+        # Build two completely independent deterministic DAGs (zero aliasing!)
+        current_dag = deepcopy(dag)
+        evaluate!(current_dag; force_full = true)
+        tn = _find_dual_fidelity_tree_node(current_dag)
+        tn !== nothing || throw(ArgumentError("sample_mgp_mcmc requires a tree node with an AbstractDualFidelityTreePrior"))
+
+        all_ops = operators === nothing ?
+            default_operators(current_dag; continuous_sampler = :MH, include_topology = include_topology) :
+            AbstractPhyloOperator[op for op in operators]
+        isempty(all_ops) && error("No MCMC operators available for ModelDAG")
+
+        # Validate no NUTS/HMC operators on dual-fidelity tree
+        for op in all_ops
+            if op isa NUTSOperator
+                throw(ArgumentError("NUTSOperator is not supported inside sample_mgp_mcmc; use reversible MH operators."))
+            end
+        end
+
+        curr_tnd = current_dag.nodes[tn]::StochasticNode
+        curr_prior = curr_tnd.last_dist::AbstractDualFidelityTreePrior
+        free_topo = supports_free_fixed_height_topology(curr_prior)
+        tree_anc = _dag_ancestors(current_dag, tn)
+
+        free_ops = AbstractPhyloOperator[]
+        stage1_ops = AbstractPhyloOperator[]
+        for op in all_ops
+            if separate_free_moves && _is_free_mgp_operator(op, current_dag, tn, tree_anc, free_topo)
+                push!(free_ops, op)
+            else
+                push!(stage1_ops, op)
+            end
+        end
+        # If every operator was classified as free (e.g., fixed tree & fixed epi params), keep them in free_ops
+        has_stage1 = !isempty(stage1_ops)
+        has_free = !isempty(free_ops)
+
+        cw_stage1 = if has_stage1
+            w = Float64[operator_weight(op) for op in stage1_ops]
+            cw = cumsum(w) ./ sum(w)
+            cw[end] = 1.0
+            cw
+        else
+            Float64[]
+        end
+        cw_free = if has_free
+            w = Float64[operator_weight(op) for op in free_ops]
+            cw = cumsum(w) ./ sum(w)
+            cw[end] = 1.0
+            cw
+        else
+            Float64[]
+        end
+
+        working_dag = deepcopy(current_dag)
+        evaluate!(working_dag; force_full = true)
+
+        # Initialize Stage-2 exact evaluator outside ModelDAG
+        eval_cache = make_exact_eval_cache(curr_prior, current_dag[tn])
+        curr_surr_ll = curr_tnd.logp
+        isfinite(curr_surr_ll) || error("Initial surrogate tree log-density is non-finite ($curr_surr_ll); check origin > root_height and initial parameters.")
+        curr_fp = mgp_input_fingerprint(curr_prior, current_dag[tn])
+
+        curr_seed = rand(rng, UInt64)
+        curr_exact_ll = exact_tree_logpdf!(curr_prior, current_dag[tn], eval_cache, curr_seed)
+        init_tries = 1
+        while !isfinite(curr_exact_ll) && init_tries < max_init_retries
+            curr_seed = rand(rng, UInt64)
+            curr_exact_ll = exact_tree_logpdf!(curr_prior, current_dag[tn], eval_cache, curr_seed)
+            init_tries += 1
+        end
+        isfinite(curr_exact_ll) || error("Initial exact MGP log-likelihood is non-finite after $max_init_retries attempts; increase Np or check initial tree/u0/origin.")
+
+        c_names = continuous_nodes(current_dag)
+        t_names = tree_nodes(current_dag)
+        iters = Int[]
+        lp_tr = Float64[]
+        ll_tr = Float64[]
+        lj_tr = Float64[]
+        p_traces = Dict{Symbol, Vector{Any}}(cn => Any[] for cn in c_names)
+        t_traces = Dict{Symbol, Vector{AbstractPhyloTree}}(tnm => AbstractPhyloTree[] for tnm in t_names)
+
+        exact_ll_trace = Float64[]
+        surr_ll_trace = Float64[]
+        delta_trace = Float64[]
+
+        # Track burn-in operator tuning counts
+        last_prop_s1 = zeros(Int, length(stage1_ops))
+        last_acc_s1 = zeros(Int, length(stage1_ops))
+        last_prop_fr = zeros(Int, length(free_ops))
+        last_acc_fr = zeros(Int, length(free_ops))
+
+        da_proposed_post = 0
+        da_accepted_post = 0
+        da_skipped_post = 0
+        burnin_da_prop = 0
+        burnin_da_acc = 0
+        free_prop_post = 0
+        free_acc_post = 0
+
+        working_needs_sync = false
+
+        for step_i in 1:n_iter
+            in_burnin = (step_i <= burnin)
+
+            # Burn-in tuning (every 50 outer iterations; strictly frozen at burnin + 1!)
+            if in_burnin && (step_i % 50 == 0)
+                @inbounds for j in eachindex(stage1_ops)
+                    op = stage1_ops[j]
+                    dp = op.stats.proposed - last_prop_s1[j]
+                    da = op.stats.accepted - last_acc_s1[j]
+                    if dp >= 10
+                        tune_operator!(op, da / dp)
+                        last_prop_s1[j] = op.stats.proposed
+                        last_acc_s1[j] = op.stats.accepted
+                    end
+                end
+                @inbounds for j in eachindex(free_ops)
+                    op = free_ops[j]
+                    dp = op.stats.proposed - last_prop_fr[j]
+                    da = op.stats.accepted - last_acc_fr[j]
+                    if dp >= 10
+                        tune_operator!(op, da / dp)
+                        last_prop_fr[j] = op.stats.proposed
+                        last_acc_fr[j] = op.stats.accepted
+                    end
+                end
+                if adapt_K && mode === :da && burnin_da_prop >= 15
+                    acc_r = burnin_da_acc / burnin_da_prop
+                    if acc_r > 0.55 && K_eff < 64
+                        K_eff = min(64, max(K_eff + 1, round(Int, K_eff * 1.25)))
+                    elseif acc_r < 0.25 && K_eff > 1
+                        K_eff = max(1, min(K_eff - 1, round(Int, K_eff * 0.75)))
+                    end
+                    burnin_da_prop = 0
+                    burnin_da_acc = 0
+                end
+            end
+
+            # Freeze all adaptive operators strictly before production starts!
+            if step_i == burnin + 1
+                for op in all_ops
+                    if op isa AVMVNOperator || op isa StructuredCoalescentBlockOperator
+                        op.adapt = false
+                    end
+                    is_reversible(op) || throw(ArgumentError(
+                        "Stage-1 operator $(operator_name(op)) is non-reversible in production! " *
+                        "Ensure adaptation is frozen before burn-in ends."
+                    ))
+                end
+            end
+
+            # 1. Outer PF-free exact conditional moves directly on `current_dag`
+            if has_free && n_free_per_iter > 0
+                n_fr = length(free_ops)
+                @inbounds for _ in 1:n_free_per_iter
+                    u = rand(rng)
+                    idx = min(searchsortedfirst(cw_free, u), n_fr)
+                    op = free_ops[idx]
+                    p_before = op.stats.proposed
+                    a_before = op.stats.accepted
+                    step_operator!(op, current_dag, rng)
+                    if !in_burnin
+                        free_prop_post += (op.stats.proposed - p_before)
+                        free_acc_post += (op.stats.accepted - a_before)
+                    end
+                end
+                working_needs_sync = true
+            end
+
+            # 2. Delayed-Acceptance K-step block on `working_dag`
+            if has_stage1
+                if working_needs_sync
+                    _sync_dag!(working_dag, current_dag)
+                    working_needs_sync = false
+                end
+
+                _step_stage1_block!(rng, working_dag, stage1_ops, cw_stage1, K_eff, scan)
+
+                work_tnd = working_dag.nodes[tn]::StochasticNode
+                work_prior = work_tnd.last_dist::AbstractDualFidelityTreePrior
+                prop_fp = mgp_input_fingerprint(work_prior, working_dag[tn])
+
+                if prop_fp == curr_fp
+                    # Symmetric skip: MGP inputs unchanged => keep curr_exact_ll and accept working_dag
+                    current_dag, working_dag = working_dag, current_dag
+                    working_needs_sync = true
+                    if !in_burnin
+                        da_skipped_post += 1
+                    end
+                else
+                    prop_surr_ll = work_tnd.logp
+                    prop_seed = rand(rng, UInt64)
+                    prop_exact_ll = exact_tree_logpdf!(work_prior, working_dag[tn], eval_cache, prop_seed)
+
+                    if in_burnin
+                        burnin_da_prop += 1
+                    else
+                        da_proposed_post += 1
+                    end
+
+                    # Exact Christen–Fox endpoint ratio:
+                    # log α₂ = (log L̂₂(y, u*) - log L̂₂(x, u)) - (log p̃(y) - log p̃(x))
+                    logα2 = if isfinite(prop_exact_ll) && isfinite(prop_surr_ll)
+                        (prop_exact_ll - curr_exact_ll) - (prop_surr_ll - curr_surr_ll)
+                    else
+                        -Inf
+                    end
+
+                    if isfinite(logα2) && (logα2 >= 0.0 || log(rand(rng)) < logα2)
+                        # ACCEPT: swap DAG pointers (O(1)) and update retained exact state
+                        current_dag, working_dag = working_dag, current_dag
+                        curr_exact_ll = prop_exact_ll
+                        curr_surr_ll = prop_surr_ll
+                        curr_fp = prop_fp
+                        curr_seed = prop_seed
+                        working_needs_sync = true
+                        if in_burnin
+                            burnin_da_acc += 1
+                        else
+                            da_accepted_post += 1
+                        end
+                    else
+                        # REJECT: keep current_dag and retained exact state untouched
+                        working_needs_sync = true
+                    end
+                end
+            end
+
+            # Optional cache determinism check
+            if verify_cache
+                # 1. Verify deterministic DAG cache matches fresh evaluation
+                lj_inc = logjoint(current_dag)
+                evaluate!(current_dag; force_full = true)
+                lj_ref = logjoint(current_dag)
+                if isfinite(lj_inc) && isfinite(lj_ref) && abs(lj_inc - lj_ref) > verify_tol * max(1.0, abs(lj_ref))
+                    error("verify_cache DAG mismatch at iter $step_i: cached=$lj_inc vs fresh=$lj_ref")
+                end
+                # 2. Verify seeded PF determinism: same seed must reproduce exact curr_exact_ll
+                c_tnd = current_dag.nodes[tn]::StochasticNode
+                c_pr = c_tnd.last_dist::AbstractDualFidelityTreePrior
+                ll_re = exact_tree_logpdf!(c_pr, current_dag[tn], eval_cache, curr_seed)
+                if abs(ll_re - curr_exact_ll) > verify_tol * max(1.0, abs(curr_exact_ll))
+                    error("verify_cache PF determinism mismatch at iter $step_i: cached=$curr_exact_ll vs replayed=$ll_re")
+                end
+            end
+
+            # 3. Record thinned post-burn-in sample (replacing surrogate tree logp with exact curr_exact_ll)
+            if !in_burnin && ((step_i - burnin) % thin == 0)
+                lp_surr = logprior(current_dag)
+                ll_seq = current_dag.likelihood_beta == 0.0 ? 0.0 : loglikelihood(current_dag)
+                lp_exact = lp_surr - curr_surr_ll + curr_exact_ll
+                lj_exact = lp_exact + current_dag.likelihood_beta * ll_seq
+
+                push!(iters, step_i)
+                push!(lp_tr, lp_exact)
+                push!(ll_tr, ll_seq)
+                push!(lj_tr, lj_exact)
+                for cn in c_names
+                    push!(p_traces[cn], _copy_param_val(current_dag[cn]))
+                end
+                for tnm in t_names
+                    push!(t_traces[tnm], copy(current_dag[tnm]))
+                end
+                push!(exact_ll_trace, curr_exact_ll)
+                push!(surr_ll_trace, curr_surr_ll)
+                push!(delta_trace, curr_exact_ll - curr_surr_ll)
+            end
+        end
+
+        op_stats = Tuple{String, OperatorStats}[(operator_name(op), op.stats) for op in all_ops]
+        push!(op_stats, ("DelayedAcceptanceStage2(K=$K_eff,$scan)", OperatorStats(da_proposed_post, da_accepted_post)))
+        post = PhyloPosterior(iters, lp_tr, ll_tr, lj_tr, p_traces, t_traces, op_stats)
+
+        s2_rate = da_proposed_post > 0 ? da_accepted_post / da_proposed_post : 1.0
+        diag = MGPDADiagnostics(
+            K_eff, scan, mode,
+            da_proposed_post, da_accepted_post, da_skipped_post, s2_rate,
+            free_prop_post, free_acc_post,
+            exact_ll_trace, surr_ll_trace, delta_trace
+        )
+        return MGPResult(post, diag)
+    finally
+        if ignore_data
+            dag.likelihood_beta = old_beta
+        end
+    end
+end
+
+# ------------------------------------------------------------------------------
+# Architecture D: IS^2 / PSIS Surrogate Diagnostics & Gating
+# ------------------------------------------------------------------------------
+
+"""
+    mgp_importance_diagnostics(post::PhyloPosterior, dag::ModelDAG;
+                               tree_name=nothing, max_draws::Int=200,
+                               rng::AbstractRNG=Random.default_rng()) -> NamedTuple
+
+Evaluate exact vs. surrogate MGP log-likelihood discrepancies
+`Δ_i = log L̂₂(x_i, u_i) - log p̃(x_i)` along thinned draws of a surrogate
+`PhyloPosterior` (using `dag` with an [`AbstractDualFidelityTreePrior`](@ref)).
+
+Returns a `NamedTuple` with:
+- `deltas`: vector of finite `Δ_i`
+- `exact_logliks`, `surrogate_logliks`: evaluated log-densities
+- `tau2`: sample variance `Var(Δ)` (key DA efficiency statistic)
+- `weights`: self-normalized importance weights
+- `ess`: Kish effective sample size `1 / sum(w^2)`
+- `pareto_k`: PSIS tail shape parameter `k̂` (via `_fit_gpd_k`)
+- `n_failed`: count of draws where exact PF returned `-Inf`
+- `recommendation`: `:reweighting_ok` (`k̂ < 0.7 && tau2 <= 1`),
+  `:da_large_K` (`tau2 <= 5`), or `:da_small_K` (`tau2 > 5`)
+"""
+function mgp_importance_diagnostics(
+    post::PhyloPosterior,
+    dag::ModelDAG;
+    tree_name::Union{Nothing, Symbol} = nothing,
+    max_draws::Int = 200,
+    rng::AbstractRNG = Random.default_rng()
+)
+    work = deepcopy(dag)
+    evaluate!(work; force_full = true)
+    tn = tree_name === nothing ? _find_dual_fidelity_tree_node(work) : tree_name
+    tn !== nothing || throw(ArgumentError("No AbstractDualFidelityTreePrior tree node found in dag"))
+    tnd = work.nodes[tn]::StochasticNode
+    tnd.last_dist isa AbstractDualFidelityTreePrior ||
+        throw(ArgumentError("Node :$tn does not have an AbstractDualFidelityTreePrior"))
+
+    S_tot = nsamples(post)
+    S_tot >= 5 || throw(ArgumentError("Need at least 5 posterior draws for importance diagnostics"))
+    stride = max(1, cld(S_tot, max_draws))
+    draw_idxs = collect(1:stride:S_tot)
+    S = length(draw_idxs)
+
+    c_names = [cn for cn in continuous_nodes(work) if haskey(post.params, cn)]
+    eval_cache = make_exact_eval_cache(tnd.last_dist::AbstractDualFidelityTreePrior, work[tn])
+
+    exact_lls = Vector{Float64}(undef, S)
+    surr_lls = Vector{Float64}(undef, S)
+    deltas = Vector{Float64}(undef, S)
+
+    for (k, si) in enumerate(draw_idxs)
+        for cn in c_names
+            set_value!(work, cn, _copy_param_val(post.params[cn][si]))
+        end
+        if haskey(post.trees, tn)
+            set_value!(work, tn, copy(post.trees[tn][si]))
+        end
+        evaluate!(work; skip_clamped = true)
+        pr = (work.nodes[tn]::StochasticNode).last_dist::AbstractDualFidelityTreePrior
+        tr = work[tn]
+        s_ll = (work.nodes[tn]::StochasticNode).logp
+        e_ll = exact_tree_logpdf!(pr, tr, eval_cache, rand(rng, UInt64))
+        surr_lls[k] = s_ll
+        exact_lls[k] = e_ll
+        deltas[k] = (isfinite(e_ll) && isfinite(s_ll)) ? (e_ll - s_ll) : -Inf
+    end
+
+    finite_mask = isfinite.(deltas)
+    n_failed = count(!, finite_mask)
+    fin_deltas = deltas[finite_mask]
+    if isempty(fin_deltas)
+        return (
+            deltas = deltas,
+            exact_logliks = exact_lls,
+            surrogate_logliks = surr_lls,
+            tau2 = Inf,
+            weights = zeros(Float64, S),
+            ess = 0.0,
+            pareto_k = Inf,
+            n_failed = n_failed,
+            recommendation = :da_small_K
+        )
+    end
+
+    d_max = maximum(fin_deltas)
+    w_raw = Float64[isfinite(d) ? exp(d - d_max) : 0.0 for d in deltas]
+    w_sum = sum(w_raw)
+    weights = w_sum > 0.0 ? (w_raw ./ w_sum) : zeros(Float64, S)
+    ess = w_sum > 0.0 ? 1.0 / sum(abs2, weights) : 0.0
+    tau2 = length(fin_deltas) >= 2 ? var(fin_deltas) : 0.0
+
+    # PSIS Pareto k̂ on upper tail of log-weights (Vehtari et al. 2017)
+    pareto_k = if length(fin_deltas) >= 10
+        lw = fin_deltas .- d_max
+        S_fin = length(lw)
+        M = max(5, min(floor(Int, S_fin / 5), ceil(Int, 3.0 * sqrt(S_fin))))
+        ord = sortperm(lw)
+        cutoff = S_fin - M
+        u = lw[ord[cutoff]]
+        tail_vals = Float64[exp(lw[ord[cutoff + t]]) - exp(u) for t in 1:M]
+        maximum(tail_vals) <= 0.0 ? 0.0 : _fit_gpd_k(tail_vals)[1]
+    else
+        NaN
+    end
+
+    rec = if n_failed == 0 && (isnan(pareto_k) || pareto_k < 0.7) && tau2 <= 1.0
+        :reweighting_ok
+    elseif tau2 <= 5.0
+        :da_large_K
+    else
+        :da_small_K
+    end
+
+    return (
+        deltas = deltas,
+        exact_logliks = exact_lls,
+        surrogate_logliks = surr_lls,
+        tau2 = tau2,
+        weights = weights,
+        ess = ess,
+        pareto_k = pareto_k,
+        n_failed = n_failed,
+        recommendation = rec
+    )
+end

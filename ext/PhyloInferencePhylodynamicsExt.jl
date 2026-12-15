@@ -157,14 +157,66 @@ function PhyloInference.to_dated_tree(
     )
 end
 
+function _resolve_mgp_tip_demes(
+    tree::PhyloInference.TimeTree,
+    tip_states::Union{Nothing, AbstractVector{Int}},
+    demes::Union{Nothing, AbstractVector{<:AbstractString}},
+    use_tip_states::Bool
+)::Union{Nothing, Vector{Int}}
+    nt = PhyloInference.ntips(tree)
+    if tip_states !== nothing
+        length(tip_states) == nt || error("tip_states length ($(length(tip_states))) != ntips ($nt)")
+        return Int.(tip_states)
+    end
+    if !use_tip_states && (demes === nothing || isempty(demes))
+        return nothing
+    end
+    deme_map = (demes === nothing || isempty(demes)) ? nothing : Dict{String, Int}(String(d) => i for (i, d) in enumerate(demes))
+    st = zeros(Int, nt)
+    any_obs = false
+    for i in 1:nt
+        raw = get(tree.node_metadata[i], "type", nothing)
+        if raw === nothing
+            st[i] = 0
+        elseif raw isa Integer
+            v = Int(raw)
+            st[i] = v > 0 ? v : 0
+            any_obs |= (st[i] > 0)
+        else
+            meta_str = strip(string(raw))
+            if isempty(meta_str)
+                st[i] = 0
+            elseif deme_map !== nothing && haskey(deme_map, meta_str)
+                st[i] = deme_map[meta_str]
+                any_obs = true
+            else
+                parsed = tryparse(Int, meta_str)
+                if parsed !== nothing && parsed > 0
+                    st[i] = parsed
+                    any_obs = true
+                elseif deme_map === nothing
+                    v = Phylodynamics.infer_tip_state(tree.tip_labels[i], meta_str)
+                    st[i] = v > 0 ? v : 0
+                    any_obs |= (st[i] > 0)
+                else
+                    st[i] = 0
+                end
+            end
+        end
+    end
+    return any_obs ? st : nothing
+end
+
 """
     Phylodynamics.mgp_tree(tree::TimeTree; t0 = nothing, tf = nothing, root_stem = true,
                            tip_states = nothing, use_tip_states = false,
-                           deme_names = String[]) -> Phylodynamics.MGPTree
+                           deme_names = String[], sa_tol = 1e-10,
+                           strict_bounds = false) -> Phylodynamics.MGPTree
 
 Convert a `PhyloInference.TimeTree` directly into a forward-in-time
-`Phylodynamics.MGPTree` for stochastic particle filtering (`run_rb_pf`, `run_cpm_pmmh`,
-`run_mif2`, `lbdp_exact`).
+`Phylodynamics.MGPTree` via `Phylodynamics.mgp_tree_from_arrays` (zero Newick
+serialization/parsing overhead). Unobserved tip demes are represented as `0`
+(never silently coerced to deme `1`).
 """
 function Phylodynamics.mgp_tree(
     tree::PhyloInference.TimeTree;
@@ -173,25 +225,31 @@ function Phylodynamics.mgp_tree(
     root_stem::Bool = true,
     tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
     use_tip_states::Bool = false,
-    deme_names::AbstractVector{<:AbstractString} = String[]
+    deme_names::AbstractVector{<:AbstractString} = String[],
+    sa_tol::Float64 = 1e-10,
+    strict_bounds::Bool = false
 )
     dnames = String.(collect(deme_names))
-    pt = Phylodynamics.PhyloTree(
-        tree;
-        tip_states = tip_states,
-        demes = isempty(dnames) ? nothing : dnames
-    )
-    t_root = tree.max_tip_date - PhyloInference.root_height(tree)
+    nt = PhyloInference.ntips(tree)
+    ntot = PhyloInference.ntotal_nodes(tree)
+    ntimes = Vector{Float64}(undef, ntot)
+    max_td = tree.max_tip_date
+    @inbounds for u in 1:ntot
+        ntimes[u] = max_td - tree.node_heights[u]
+    end
+    t_root = max_td - PhyloInference.root_height(tree)
     t0_val = t0 === nothing ? t_root : Float64(t0)
-    tf_val = tf === nothing ? tree.max_tip_date : Float64(tf)
-    use_st = use_tip_states || tip_states !== nothing || !isempty(dnames)
-    return Phylodynamics.mgp_tree(
-        pt;
+    tf_val = tf === nothing ? max_td : Float64(tf)
+    tdemes = _resolve_mgp_tip_demes(tree, tip_states, isempty(dnames) ? nothing : dnames, use_tip_states)
+    return Phylodynamics.mgp_tree_from_arrays(
+        tree.parent, tree.children, ntimes;
         t0 = t0_val,
         tf = tf_val,
         root_stem = root_stem,
-        use_tip_states = use_st,
-        deme_names = dnames
+        tip_demes = tdemes,
+        n_tips = nt,
+        sa_tol = sa_tol,
+        strict_bounds = strict_bounds
     )
 end
 
@@ -677,6 +735,372 @@ function PhyloInference.tree_logpdf(p::_SAASIPrior{T}, tree::PhyloInference.Time
         oriented = p.oriented,
         condition_survival = p.condition_survival
     )
+end
+
+# ------------------------------------------------------------------------------
+# 7. Marginal Genealogy Process (MGP) Priors:
+#    - LBDPExactPrior (analytical linear birth-death-sampling MGP with explicit n0)
+#    - SCMGPSurrogatePrior (deterministic Volz SC surrogate with memoized ODE)
+#    - MGPPrior (dual-fidelity SC surrogate + seeded exact particle filter)
+# ------------------------------------------------------------------------------
+
+function _timetree_to_mgp(
+    tree::PhyloInference.TimeTree,
+    origin::Float64,
+    tf::Float64,
+    tip_demes::Union{Nothing, Vector{Int}},
+    sa_tol::Float64
+)::Union{Nothing, Phylodynamics.MGPTree}
+    (isfinite(origin) && origin > 0.0 && isfinite(tf)) || return nothing
+    PhyloInference.is_valid_timetree(tree; tol = -sa_tol) || return nothing
+    max_td = tree.max_tip_date
+    (max_td <= tf + 1e-9) || return nothing
+    t0 = tf - origin
+    t_root = max_td - PhyloInference.root_height(tree)
+    (t_root > t0 + 1e-12) || return nothing
+    nt = PhyloInference.ntips(tree)
+    ntot = PhyloInference.ntotal_nodes(tree)
+    ntimes = Vector{Float64}(undef, ntot)
+    @inbounds for u in 1:ntot
+        ntimes[u] = max_td - tree.node_heights[u]
+    end
+    return Phylodynamics.mgp_tree_from_arrays(
+        tree.parent, tree.children, ntimes;
+        t0 = t0,
+        tf = tf,
+        root_stem = true,
+        tip_demes = tip_demes,
+        n_tips = nt,
+        sa_tol = sa_tol,
+        strict_bounds = true
+    )
+end
+
+function _normalize_mgp_tip_demes(
+    tip_demes::Union{Nothing, AbstractVector{Int}},
+    deme_names::Union{Nothing, AbstractVector{<:AbstractString}},
+    tree_for_demes::Union{Nothing, PhyloInference.TimeTree}
+)::Union{Nothing, Vector{Int}}
+    if tip_demes !== nothing
+        v = Int.(collect(tip_demes))
+        return all(==(0), v) ? nothing : v
+    end
+    if tree_for_demes !== nothing && deme_names !== nothing && !isempty(deme_names)
+        return _resolve_mgp_tip_demes(tree_for_demes, nothing, deme_names, true)
+    end
+    return nothing
+end
+
+# --- 7a. LBDPExactPrior ---
+
+struct _LBDPExactPrior <: PhyloInference.AbstractTreePrior
+    lambda::Float64
+    mu::Float64
+    psi::Float64
+    chi::Float64
+    origin::Float64
+    tf::Float64
+    n0::Int
+    sa_tol::Float64
+end
+
+PhyloInference.supports_ad_params(::_LBDPExactPrior) = false
+PhyloInference.supports_tree_hmc(::_LBDPExactPrior) = false
+
+"""
+    LBDPExactPrior(λ, μ, ψ, χ, origin; tf, n0::Int = 1, sa_tol::Float64 = 1e-10)
+
+Exact analytical linear birth-death-sampling Marginal Genealogy Process (MGP)
+tree prior wrapping `Phylodynamics.lbdp_exact_loglik`.
+
+- `origin`: age of epidemic start `t0 = tf - origin` before fixed surveillance end `tf`.
+  Must satisfy `origin > (tf - max_tip_date) + root_height(tree)` (enforced via `-Inf`).
+- `n0`: **explicit** integer initial infected count at `t0` (never silently profiled to MLE).
+- `tf`: fixed surveillance horizon (`tf >= max_tip_date`).
+"""
+function PhyloInference.LBDPExactPrior(
+    lambda::Real,
+    mu::Real,
+    psi::Real,
+    chi::Real,
+    origin::Real;
+    tf::Real,
+    n0::Int = 1,
+    sa_tol::Float64 = 1e-10
+)
+    n0 >= 1 || throw(ArgumentError("LBDPExactPrior requires explicit integer n0 >= 1, got $n0"))
+    return _LBDPExactPrior(
+        Float64(lambda), Float64(mu), Float64(psi), Float64(chi),
+        Float64(origin), Float64(tf), n0, Float64(sa_tol)
+    )
+end
+
+function PhyloInference.tree_logpdf(p::_LBDPExactPrior, tree::PhyloInference.TimeTree)::Float64
+    (p.lambda > 0.0 && p.mu >= 0.0 && p.psi >= 0.0 && p.chi >= 0.0 && (p.psi + p.chi) > 0.0) || return -Inf
+    mgp = _timetree_to_mgp(tree, p.origin, p.tf, nothing, p.sa_tol)
+    mgp === nothing && return -Inf
+    return Phylodynamics.lbdp_exact_loglik(mgp; λ = p.lambda, μ = p.mu, ψ = p.psi, χ = p.chi, n0 = p.n0)
+end
+
+# --- 7b. SCMGPSurrogatePrior ---
+
+struct _SCDemoCacheEntry
+    ok::Bool
+    Lambda_samp::Float64
+    ws::Phylodynamics.SCSurrogateWorkspace
+end
+
+struct _SCMGPSurrogatePrior{SK} <: PhyloInference.AbstractTreePrior
+    model::Phylodynamics.StochasticPhyloModel
+    u0_f::Vector{Float64}
+    pv_f::Vector{Float64}
+    origin::Float64
+    tf::Float64
+    tip_demes::Union{Nothing, Vector{Int}}
+    include_sampling::Bool
+    n_grid::Int
+    finite_sample_F::Bool
+    min_y::Float64
+    skyline::SK
+    sa_tol::Float64
+    demo_lock::ReentrantLock
+    demo_cache::Base.RefValue{Union{Nothing, _SCDemoCacheEntry}}
+end
+
+PhyloInference.supports_ad_params(::_SCMGPSurrogatePrior) = false
+PhyloInference.supports_tree_hmc(::_SCMGPSurrogatePrior) = false
+
+"""
+    SCMGPSurrogatePrior(model::StochasticPhyloModel, u0, params, origin;
+                        tf, tip_demes = nothing, include_sampling = true,
+                        n_grid = 129, finite_sample_F = true, min_y = 1e-6,
+                        skyline = nothing, sa_tol = 1e-10)
+
+Deterministic Volz structured-coalescent MGP surrogate tree prior backed by
+`Phylodynamics.sc_prepare_demography!` and `sc_mgp_surrogate_tree_pass`.
+
+Caches the solved forward epidemic ODE per `(u0, params, origin, tf)` instance so
+tree-only MCMC moves skip ODE re-integration completely.
+"""
+function PhyloInference.SCMGPSurrogatePrior(
+    model::Phylodynamics.StochasticPhyloModel,
+    u0,
+    params,
+    origin::Real;
+    tf::Real,
+    tip_demes::Union{Nothing, AbstractVector{Int}} = nothing,
+    include_sampling::Bool = true,
+    n_grid::Int = 129,
+    finite_sample_F::Bool = true,
+    min_y::Float64 = 1e-6,
+    skyline::Union{Nothing, Phylodynamics.SkylineSchedule} = nothing,
+    sa_tol::Float64 = 1e-10
+)
+    u0_f = u0 isa Vector{Float64} ? copy(u0) : (u0 isa AbstractVector ? Float64.(u0) : Phylodynamics.pack_state(model, u0))
+    pv_f = params isa Vector{Float64} ? copy(params) : (params isa AbstractVector ? Float64.(params) : Phylodynamics.pack_params(model, params))
+    td = tip_demes === nothing ? nothing : (all(==(0), tip_demes) ? nothing : Int.(collect(tip_demes)))
+    return _SCMGPSurrogatePrior(
+        model, u0_f, pv_f, Float64(origin), Float64(tf), td,
+        include_sampling, n_grid, finite_sample_F, min_y, skyline, Float64(sa_tol),
+        ReentrantLock(), Ref{Union{Nothing, _SCDemoCacheEntry}}(nothing)
+    )
+end
+
+function _sc_mgp_eval_with_mgp(p::_SCMGPSurrogatePrior, mgp::Phylodynamics.MGPTree)::Float64
+    t0 = p.tf - p.origin
+    return lock(p.demo_lock) do
+        entry = p.demo_cache[]
+        if entry === nothing || entry.ws.max_slots < mgp.max_slots
+            cap = max(mgp.max_slots, mgp.n_terminal + mgp.n_roots + 2)
+            ws = Phylodynamics.SCSurrogateWorkspace(p.model, cap; n_grid = p.n_grid)
+            ok, Λ_samp = Phylodynamics.sc_prepare_demography!(
+                ws, p.model, p.u0_f, p.pv_f, t0, p.tf; skyline = p.skyline
+            )
+            entry = _SCDemoCacheEntry(ok, Λ_samp, ws)
+            p.demo_cache[] = entry
+        end
+        entry.ok || return -Inf
+        return Phylodynamics.sc_mgp_surrogate_tree_pass(
+            entry.ws, p.model, mgp, p.pv_f, entry.Lambda_samp;
+            include_sampling = p.include_sampling,
+            finite_sample_F = p.finite_sample_F,
+            min_y = p.min_y,
+            skyline = p.skyline
+        )
+    end
+end
+
+function PhyloInference.tree_logpdf(p::_SCMGPSurrogatePrior, tree::PhyloInference.TimeTree)::Float64
+    mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
+    mgp === nothing && return -Inf
+    return _sc_mgp_eval_with_mgp(p, mgp)
+end
+
+# --- 7c. MGPPrior (Dual-Fidelity: Deterministic Surrogate + Seeded Exact PF) ---
+
+mutable struct _MGPPFEvalCache
+    ws::Union{Nothing, Phylodynamics.RBParticleFilterWorkspace}
+end
+
+struct _MGPPrior{SK, RP, CD} <: PhyloInference.AbstractDualFidelityTreePrior
+    model::Phylodynamics.StochasticPhyloModel
+    u0_f::Vector{Float64}
+    pv_f::Vector{Float64}
+    origin::Float64
+    tf::Float64
+    tip_demes::Union{Nothing, Vector{Int}}
+    surrogate_mode::Symbol
+    surrogate::_SCMGPSurrogatePrior{SK}
+    exact_oracle::Union{Nothing, Symbol}
+    n0_exact::Int
+    Np::Int
+    pf_mode::Symbol
+    hybrid_threshold::Float64
+    twist_strength::Float64
+    resample_threshold::Float64
+    dt_max::Float64
+    n_cle_substeps::Int
+    skyline::SK
+    rho_pulses::RP
+    case_data::CD
+    sa_tol::Float64
+end
+
+PhyloInference.supports_ad_params(::_MGPPrior) = false
+PhyloInference.supports_tree_hmc(::_MGPPrior) = false
+PhyloInference.is_pseudo_marginal(p::_MGPPrior) = (p.exact_oracle === nothing)
+PhyloInference.supports_free_fixed_height_topology(p::_MGPPrior) =
+    (p.model.n_demes == 1) && (p.tip_demes === nothing)
+
+"""
+    MGPPrior(model::StochasticPhyloModel, u0, params, origin;
+             tf, tip_demes = nothing, Np = 256, mode = :exact_jump,
+             surrogate = :sc, exact_oracle = nothing, n0 = 1,
+             include_sampling = true, n_grid = 129, finite_sample_F = true,
+             min_y = 1e-6, skyline = nothing, rho_pulses = nothing,
+             case_data = nothing, twist_strength = 0.0,
+             resample_threshold = 0.5, dt_max = 0.1, n_cle_substeps = 0,
+             sa_tol = 1e-10)
+
+Dual-fidelity stochastic Marginal Genealogy Process (MGP) tree prior for joint
+Bayesian phylogenetic reconstruction (`sample_mcmc` / `sample_mgp_mcmc`).
+
+- Stage 1 (`tree_logpdf`): evaluates the fast deterministic surrogate
+  (`surrogate = :sc` uses `SCMGPSurrogatePrior`; `surrogate = :flat` uses a
+  constant `0.0` fallback with full support on `origin > root_height`).
+- Stage 2 (`exact_tree_logpdf!`): evaluates a deterministic seeded particle filter
+  (`Phylodynamics.pf_loglik_seeded!` with `mode = :exact_jump` by default), or
+  when `exact_oracle = :lbdp`, evaluates `lbdp_exact_loglik` (requiring `n0::Int`)
+  for noise-free exactness validation.
+"""
+function PhyloInference.MGPPrior(
+    model::Phylodynamics.StochasticPhyloModel,
+    u0,
+    params,
+    origin::Real;
+    tf::Real,
+    tip_demes::Union{Nothing, AbstractVector{Int}} = nothing,
+    Np::Int = 256,
+    mode::Symbol = :exact_jump,
+    surrogate::Symbol = :sc,
+    exact_oracle::Union{Nothing, Symbol} = nothing,
+    n0::Int = 1,
+    include_sampling::Bool = true,
+    n_grid::Int = 129,
+    finite_sample_F::Bool = true,
+    min_y::Float64 = 1e-6,
+    skyline::Union{Nothing, Phylodynamics.SkylineSchedule} = nothing,
+    rho_pulses::Union{Nothing, Vector{Phylodynamics.RhoSamplePulse}} = nothing,
+    case_data::Union{Nothing, Phylodynamics.CaseCountData} = nothing,
+    twist_strength::Float64 = 0.0,
+    resample_threshold::Float64 = 0.5,
+    dt_max::Float64 = 0.1,
+    n_cle_substeps::Int = 0,
+    sa_tol::Float64 = 1e-10
+)
+    surrogate in (:sc, :flat) || throw(ArgumentError("MGPPrior surrogate must be :sc or :flat, got :$surrogate"))
+    (exact_oracle === nothing || exact_oracle === :lbdp) ||
+        throw(ArgumentError("MGPPrior exact_oracle must be nothing or :lbdp, got :$exact_oracle"))
+    sc_prior = PhyloInference.SCMGPSurrogatePrior(
+        model, u0, params, origin;
+        tf = tf, tip_demes = tip_demes, include_sampling = include_sampling,
+        n_grid = n_grid, finite_sample_F = finite_sample_F, min_y = min_y,
+        skyline = skyline, sa_tol = sa_tol
+    )
+    return _MGPPrior(
+        model, sc_prior.u0_f, sc_prior.pv_f, sc_prior.origin, sc_prior.tf,
+        sc_prior.tip_demes, surrogate, sc_prior, exact_oracle, n0,
+        Np, mode, 25.0, Float64(twist_strength), Float64(resample_threshold),
+        Float64(dt_max), n_cle_substeps, skyline, rho_pulses, case_data, Float64(sa_tol)
+    )
+end
+
+function PhyloInference.tree_logpdf(p::_MGPPrior, tree::PhyloInference.TimeTree)::Float64
+    mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
+    mgp === nothing && return -Inf
+    if p.surrogate_mode === :flat
+        return 0.0
+    end
+    return _sc_mgp_eval_with_mgp(p.surrogate, mgp)
+end
+
+function PhyloInference.make_exact_eval_cache(p::_MGPPrior, tree::PhyloInference.TimeTree)
+    return _MGPPFEvalCache(nothing)
+end
+
+function PhyloInference.exact_tree_logpdf!(
+    p::_MGPPrior,
+    tree::PhyloInference.TimeTree,
+    eval_cache::_MGPPFEvalCache,
+    seed::UInt64
+)::Float64
+    mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
+    mgp === nothing && return -Inf
+    if p.exact_oracle === :lbdp
+        pnames = p.model.param_names
+        λ_idx = findfirst(s -> s === :λ || s === :lambda || s === :β || s === :beta, pnames)
+        μ_idx = findfirst(s -> s === :μ || s === :mu || s === :γ || s === :gamma, pnames)
+        ψ_idx = findfirst(s -> s === :ψ || s === :psi, pnames)
+        χ_idx = findfirst(s -> s === :χ || s === :chi, pnames)
+        λ_v = λ_idx === nothing ? 0.0 : p.pv_f[λ_idx]
+        μ_v = μ_idx === nothing ? 0.0 : p.pv_f[μ_idx]
+        ψ_v = ψ_idx === nothing ? 0.0 : p.pv_f[ψ_idx]
+        χ_v = χ_idx === nothing ? 0.0 : p.pv_f[χ_idx]
+        return Phylodynamics.lbdp_exact_loglik(mgp; λ = λ_v, μ = μ_v, ψ = ψ_v, χ = χ_v, n0 = p.n0_exact)
+    end
+    ll, ws_out = Phylodynamics.pf_loglik_seeded!(
+        eval_cache.ws, p.model, mgp, p.u0_f, p.pv_f, seed;
+        Np = p.Np,
+        mode = p.pf_mode,
+        hybrid_threshold = p.hybrid_threshold,
+        twist_strength = p.twist_strength,
+        resample_threshold = p.resample_threshold,
+        dt_max = p.dt_max,
+        n_cle_substeps = p.n_cle_substeps,
+        skyline = p.skyline,
+        rho_pulses = p.rho_pulses,
+        case_data = p.case_data,
+        parallel = false
+    )
+    eval_cache.ws = ws_out
+    return ll
+end
+
+function PhyloInference.mgp_input_fingerprint(p::_MGPPrior, tree::PhyloInference.TimeTree)::UInt64
+    h = hash(p.origin, hash(p.tf, hash(p.u0_f, hash(p.pv_f))))
+    mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
+    mgp === nothing && return hash(:invalid_mgp, h)
+    if PhyloInference.supports_free_fixed_height_topology(p)
+        # m=1 untyped MGP depends on the tree solely through event times & types (LTT curve)
+        @inbounds for ev in mgp.events
+            h = hash(ev.type, hash(ev.tbeg, h))
+        end
+    else
+        @inbounds for ev in mgp.events
+            h = hash(ev.type, hash(ev.tbeg, hash(ev.parlin, hash(ev.chillins, hash(ev.deme_hint, h)))))
+        end
+    end
+    return h
 end
 
 end # module PhyloInferencePhylodynamicsExt
