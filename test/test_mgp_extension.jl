@@ -253,6 +253,30 @@ using Phylodynamics
         )
         @test nsamples(res_seir) == 60
         @test all(isfinite, res_seir.posterior.logjoint)
+
+        # Strictly exact discrete-lineage mode (m=2, King-Lin-Ionides, zero Boyen-Koller bias)
+        @test_throws ArgumentError MGPPrior(
+            seir, u0_seir, (β=1.6, σ=0.8, γ=0.35, ω=0.0, ψ=0.1, χ=0.05, pop=500.0), 5.0;
+            tf=tf_fixed, Np=64, mode=:hybrid, lineage_mode=:discrete
+        )
+        dag_seir_disc = @phylomodel begin
+            beta ~ LogNormal(log(1.6), 0.25)
+            orig ~ Uniform(4.2, 6.5)
+            kappa ~ LogNormal(log(2.5), 0.3)
+            tree ~ MGPPrior(
+                seir, u0_seir, (β=beta, σ=0.8, γ=0.35, ω=0.0, ψ=0.1, χ=0.05, pop=500.0), orig;
+                tf=tf_fixed, Np=96, mode=:exact_jump, lineage_mode=:discrete
+            ) => copy(tr6)
+            seq ~ PhyloCTMC(tree, HKY85(kappa, [0.28, 0.22, 0.24, 0.26]); clock=StrictClock(0.05))
+            clamp!(seq, aln6)
+        end
+        res_seir_disc = sample_mgp_mcmc(
+            dag_seir_disc; K=3, scan=:random, mode=:da,
+            n_iter=120, burnin=30, thin=2,
+            verify_cache=true, rng=MersenneTwister(807)
+        )
+        @test nsamples(res_seir_disc) == 45
+        @test all(isfinite, res_seir_disc.posterior.logjoint)
     end
 
     @testset "V6: Negative Control — Non-Reversible Deterministic Scan Breaks Simple Endpoint Ratio" begin

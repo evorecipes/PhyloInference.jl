@@ -49,6 +49,10 @@ traj = to_demographic_trajectory(tfgy)
 #   tree ~ MGPPrior(sir_model, u0, (β=beta, γ=0.3, ψ=0.15, χ=0.05, pop=250.0), orig;
 #                   tf=6.0, Np=128, mode=:exact_jump, case_data=cd) => init_tree
 #   res  = sample_mgp_mcmc(dag; K=5, scan=:random, mode=:da, n_iter=2000, burnin=400)
+#
+# For multi-deme models (`n_demes > 1`), pass `lineage_mode=:discrete` (with `mode=:exact_jump`)
+# for strictly exact King–Lin–Ionides discrete-lineage tracking (zero Boyen–Koller factorization
+# across concurrent lineages), or keep the default `lineage_mode=:marginal` for lower particle variance.
 ```
 
 See [Vignette 09: MGP Phylodynamics](@ref vignettes) for a complete worked example with `SCMGPSurrogatePrior`, `LBDPExactPrior`, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains`, and `PairPlots`.

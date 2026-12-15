@@ -980,6 +980,7 @@ struct _MGPPrior{SK, RP, CD} <: PhyloInference.AbstractDualFidelityTreePrior
     n0_exact::Int
     Np::Int
     pf_mode::Symbol
+    lineage_mode::Symbol
     use_prefix_checkpoint::Bool
     hybrid_threshold::Float64
     twist_strength::Float64
@@ -1028,6 +1029,7 @@ function PhyloInference.MGPPrior(
     tip_demes::Union{Nothing, AbstractVector{Int}} = nothing,
     Np::Int = 256,
     mode::Symbol = :exact_jump,
+    lineage_mode::Symbol = :marginal,
     use_prefix_checkpoint::Bool = true,
     surrogate::Symbol = :sc,
     exact_oracle::Union{Nothing, Symbol} = nothing,
@@ -1046,6 +1048,11 @@ function PhyloInference.MGPPrior(
     sa_tol::Float64 = 1e-10
 )
     surrogate in (:sc, :flat) || throw(ArgumentError("MGPPrior surrogate must be :sc or :flat, got :$surrogate"))
+    lineage_mode in (:marginal, :discrete) ||
+        throw(ArgumentError("MGPPrior lineage_mode must be :marginal or :discrete, got :$lineage_mode"))
+    if lineage_mode === :discrete && mode !== :exact_jump && exact_oracle === nothing
+        throw(ArgumentError("MGPPrior lineage_mode = :discrete requires mode = :exact_jump (got :$mode)"))
+    end
     (exact_oracle === nothing || exact_oracle === :lbdp) ||
         throw(ArgumentError("MGPPrior exact_oracle must be nothing or :lbdp, got :$exact_oracle"))
     sc_prior = PhyloInference.SCMGPSurrogatePrior(
@@ -1057,7 +1064,7 @@ function PhyloInference.MGPPrior(
     return _MGPPrior(
         model, sc_prior.u0_f, sc_prior.pv_f, sc_prior.origin, sc_prior.tf,
         sc_prior.tip_demes, surrogate, sc_prior, exact_oracle, n0,
-        Np, mode, use_prefix_checkpoint, 25.0, Float64(twist_strength), Float64(resample_threshold),
+        Np, mode, lineage_mode, use_prefix_checkpoint, 25.0, Float64(twist_strength), Float64(resample_threshold),
         Float64(dt_max), n_cle_substeps, skyline, rho_pulses, case_data, Float64(sa_tol)
     )
 end
@@ -1117,6 +1124,7 @@ function PhyloInference.exact_tree_logpdf!(
             eval_cache.ws, eval_cache.curr_ckpt, p.model, mgp, p.u0_f, p.pv_f, seed;
             Np = p.Np,
             mode = p.pf_mode,
+            lineage_mode = p.lineage_mode,
             hybrid_threshold = p.hybrid_threshold,
             twist_strength = p.twist_strength,
             resample_threshold = p.resample_threshold,
@@ -1137,6 +1145,7 @@ function PhyloInference.exact_tree_logpdf!(
         eval_cache.ws, p.model, mgp, p.u0_f, p.pv_f, seed;
         Np = p.Np,
         mode = p.pf_mode,
+        lineage_mode = p.lineage_mode,
         hybrid_threshold = p.hybrid_threshold,
         twist_strength = p.twist_strength,
         resample_threshold = p.resample_threshold,
@@ -1164,6 +1173,7 @@ function PhyloInference.verify_exact_determinism(
             eval_cache.ws, nothing, p.model, mgp, p.u0_f, p.pv_f, seed;
             Np = p.Np,
             mode = p.pf_mode,
+            lineage_mode = p.lineage_mode,
             hybrid_threshold = p.hybrid_threshold,
             twist_strength = p.twist_strength,
             resample_threshold = p.resample_threshold,
