@@ -6,8 +6,8 @@ Simon Frost
 
 For structured multi-stage epidemic models ($m > 1$ infected compartments, such as SEIR with exposed $E$ and infectious $I$ hosts), `Phylodynamics.jl` and `PhyloInference.jl` (`MGPPrior`) support two exact-jump lineage-tracking modes under `mode = :exact_jump`:
 
-- **`lineage_mode = :marginal` (default):** simulates the **exact discrete stochastic epidemic jump process** on host counts $X(t) \in \mathbb{Z}_{\ge 0}^{n_{\text{sp}}}$ (not Volz's deterministic ODE), while Rao–Blackwellizing each active lineage's deme distribution into an independent marginal column of $Q \in \mathbb{R}^{m \times \ell}$ using an exact $O(\ell \cdot \text{cap})$ Poisson-binomial prefix–suffix dynamic program whenever compartment capacities bind. This is strictly exact whenever $m = 1$ or $\ell \le 1$, and constitutes a **Boyen–Koller (1998) assumed-density filter** when $m > 1$ and $\ell > 1$.
-- **`lineage_mode = :discrete` (requires `mode = :exact_jump`):** implements the strictly exact **King, Lin & Ionides** discrete-lineage MGP particle filter, maintaining exact one-hot deme vectors $Q[:, j] = e_{d_j}$ with zero factorization across concurrent lineages and exact combinatorial jump weights. It requires `mode = :exact_jump` because continuous-state Chemical Langevin (`:cle` / `:hybrid`) substeps already approximate the jump process and evolve fractional lineage probabilities via $\exp(h A)\, Q[:, j]$.
+- **`lineage_mode = :discrete` (default in `PhyloInference.MGPPrior` when `mode = :exact_jump`, opt-in in `Phylodynamics.run_rb_pf`; requires `mode = :exact_jump`):** implements the strictly exact **King, Lin & Ionides** discrete-lineage MGP particle filter, maintaining exact one-hot deme vectors $Q[:, j] = e_{d_j}$ with zero factorization across concurrent lineages and exact combinatorial jump weights. It requires `mode = :exact_jump` because continuous-state Chemical Langevin (`:cle` / `:hybrid`) substeps already approximate the jump process and evolve fractional lineage probabilities via $\exp(h A)\, Q[:, j]$.
+- **`lineage_mode = :marginal` (default in `Phylodynamics.run_rb_pf` and `mode = :hybrid` / `:cle`):** simulates the **exact discrete stochastic epidemic jump process** on host counts $X(t) \in \mathbb{Z}_{\ge 0}^{n_{\text{sp}}}$ (not Volz's deterministic ODE), while Rao–Blackwellizing each active lineage's deme distribution into an independent marginal column of $Q \in \mathbb{R}^{m \times \ell}$ using an exact $O(\ell \cdot \text{cap})$ Poisson-binomial prefix–suffix dynamic program whenever compartment capacities bind. This is strictly exact whenever $m = 1$ or $\ell \le 1$, and constitutes a **Boyen–Koller (1998) assumed-density filter** when $m > 1$ and $\ell > 1$. When `:marginal` encounters frequent low-compartment capacity-binding jumps ($n_k \le 1, \ell \ge 2$), `run_rb_pf` automatically emits an actionable Boyen–Koller warning (`warn_bk = true`) recommending `lineage_mode = :discrete`.
 
 In this vignette we benchmark `:discrete` vs. `:marginal` (both using `mode = :exact_jump`) across four regimes:
 
@@ -167,8 +167,8 @@ end
 
 ```
 Exact matrix-exponential log-likelihood = -2.485373
-  marginal (Np=1024, 80 reps): mean(L̂/L) = 1.03698 ± 0.00458 (z = +8.07) | Δlog L = +0.03631 | SD(log L̂) = 0.0393 | 1.49 ms/eval
-  discrete (Np=1024, 80 reps): mean(L̂/L) = 0.99735 ± 0.01387 (z = -0.19) | Δlog L = -0.00265 | SD(log L̂) = 0.1169 | 0.38 ms/eval
+  marginal (Np=1024, 80 reps): mean(L̂/L) = 1.03698 ± 0.00458 (z = +8.07) | Δlog L = +0.03631 | SD(log L̂) = 0.0393 | 1.64 ms/eval
+  discrete (Np=1024, 80 reps): mean(L̂/L) = 0.99735 ± 0.01387 (z = -0.19) | Δlog L = -0.00265 | SD(log L̂) = 0.1169 | 0.87 ms/eval
 ```
 
 Even at $N = 6$, the two key signatures appear immediately:
@@ -422,11 +422,11 @@ end
 ```
 
 ```
-N= 100 n=12 Np= 256 | marg: lme= -35.53 SD=0.36   3.9ms surv=0.962 | disc: lme= -34.66 SD=1.11   1.6ms surv=0.619 | eff(m/d)=  4.0x
-N= 250 n=19 Np= 256 | marg: lme= -58.06 SD=0.56  10.0ms surv=0.957 | disc: lme= -56.74 SD=1.86   4.2ms surv=0.612 | eff(m/d)=  4.5x
-N= 500 n=38 Np= 256 | marg: lme=-121.36 SD=0.78  48.6ms surv=0.966 | disc: lme=-119.17 SD=2.94  12.1ms surv=0.576 | eff(m/d)=  3.5x
-N=1000 n=59 Np= 256 | marg: lme=-195.60 SD=0.62 124.8ms surv=0.971 | disc: lme=-197.16 SD=5.90  28.9ms surv=0.584 | eff(m/d)= 20.8x
-N=1000 n=59 Np=1024 | marg: lme=-195.08 SD=0.67 514.6ms surv=0.970 | disc: lme=-194.59 SD=2.43  99.2ms surv=0.543 | eff(m/d)=  2.5x
+N= 100 n=12 Np= 256 | marg: lme= -35.53 SD=0.36   4.8ms surv=0.962 | disc: lme= -34.66 SD=1.11   1.9ms surv=0.619 | eff(m/d)=  3.8x
+N= 250 n=19 Np= 256 | marg: lme= -58.06 SD=0.56  11.9ms surv=0.957 | disc: lme= -56.74 SD=1.86   5.1ms surv=0.612 | eff(m/d)=  4.7x
+N= 500 n=38 Np= 256 | marg: lme=-121.36 SD=0.78  58.2ms surv=0.966 | disc: lme=-119.17 SD=2.94  13.9ms surv=0.576 | eff(m/d)=  3.4x
+N=1000 n=59 Np= 256 | marg: lme=-195.60 SD=0.62 147.1ms surv=0.971 | disc: lme=-197.16 SD=5.90  33.9ms surv=0.584 | eff(m/d)= 20.7x
+N=1000 n=59 Np=1024 | marg: lme=-195.08 SD=0.67 583.7ms surv=0.970 | disc: lme=-194.59 SD=2.43 110.2ms surv=0.543 | eff(m/d)=  2.5x
 ```
 
 ``` julia
@@ -555,8 +555,8 @@ println()
 ```
 
 ```
-Marginal (Np=256): 8.5s | Stage-2 acc = 17.2% (112/653)
-Discrete (Np=512): 4.4s | Stage-2 acc = 37.6% (245/652)
+Marginal (Np=256): 9.6s | Stage-2 acc = 17.2% (112/653)
+Discrete (Np=512): 4.9s | Stage-2 acc = 37.6% (245/652)
 
 --- Marginal (:exact_jump, lineage_mode = :marginal) ---
 

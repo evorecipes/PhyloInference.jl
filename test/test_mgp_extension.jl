@@ -239,7 +239,7 @@ using Phylodynamics
             kappa ~ LogNormal(log(2.5), 0.3)
             tree ~ MGPPrior(
                 seir, u0_seir, (β=beta, σ=0.8, γ=0.35, ω=0.0, ψ=0.1, χ=0.05, pop=500.0), orig;
-                tf=tf_fixed, Np=64, mode=:exact_jump
+                tf=tf_fixed, Np=64, mode=:exact_jump, lineage_mode=:marginal
             ) => copy(tr6)
             seq ~ PhyloCTMC(tree, HKY85(kappa, [0.28, 0.22, 0.24, 0.26]); clock=StrictClock(0.05))
             clamp!(seq, aln6)
@@ -254,7 +254,11 @@ using Phylodynamics
         @test nsamples(res_seir) == 60
         @test all(isfinite, res_seir.posterior.logjoint)
 
-        # Strictly exact discrete-lineage mode (m=2, King-Lin-Ionides, zero Boyen-Koller bias)
+        # Strictly exact discrete-lineage mode is now the default for mode=:exact_jump!
+        p_def_ex = MGPPrior(seir, u0_seir, (β=1.6, σ=0.8, γ=0.35, ω=0.0, ψ=0.1, χ=0.05, pop=500.0), 5.0; tf=tf_fixed, Np=64)
+        p_def_hy = MGPPrior(seir, u0_seir, (β=1.6, σ=0.8, γ=0.35, ω=0.0, ψ=0.1, χ=0.05, pop=500.0), 5.0; tf=tf_fixed, Np=64, mode=:hybrid)
+        @test p_def_ex.lineage_mode === :discrete
+        @test p_def_hy.lineage_mode === :marginal
         @test_throws ArgumentError MGPPrior(
             seir, u0_seir, (β=1.6, σ=0.8, γ=0.35, ω=0.0, ψ=0.1, χ=0.05, pop=500.0), 5.0;
             tf=tf_fixed, Np=64, mode=:hybrid, lineage_mode=:discrete

@@ -50,9 +50,12 @@ traj = to_demographic_trajectory(tfgy)
 #                   tf=6.0, Np=128, mode=:exact_jump, case_data=cd) => init_tree
 #   res  = sample_mgp_mcmc(dag; K=5, scan=:random, mode=:da, n_iter=2000, burnin=400)
 #
-# For multi-deme models (`n_demes > 1`), pass `lineage_mode=:discrete` (with `mode=:exact_jump`)
-# for strictly exact King–Lin–Ionides discrete-lineage tracking (zero Boyen–Koller factorization
-# across concurrent lineages), or keep the default `lineage_mode=:marginal` for lower particle variance.
+# For multi-deme models (`n_demes > 1`), `MGPPrior` defaults to `lineage_mode=:discrete`
+# when `mode=:exact_jump` (strictly exact King–Lin–Ionides discrete-lineage tracking, immune
+# to Boyen–Koller `E → 0` stiff-rate bias). Pass `lineage_mode=:marginal` (or `mode=:hybrid`)
+# for lower particle variance on large/homochronous trees with fixed or tightly constrained
+# stage-exit rates; `run_rb_pf` automatically warns (`warn_bk=true`) if `:marginal` enters
+# the low-compartment Boyen–Koller danger zone (`n_k ≤ 1, ℓ ≥ 2`).
 ```
 
 See [Vignette 09: MGP Phylodynamics](@ref vignettes) for a complete worked example with `SCMGPSurrogatePrior`, `LBDPExactPrior`, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains`, and `PairPlots`, and [Vignette 10: Discrete vs. Marginal MGP](@ref vignettes) for head-to-head benchmarks of `lineage_mode = :discrete` vs. `:marginal` under `mode = :exact_jump`.

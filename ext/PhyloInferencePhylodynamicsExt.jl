@@ -981,6 +981,7 @@ struct _MGPPrior{SK, RP, CD} <: PhyloInference.AbstractDualFidelityTreePrior
     Np::Int
     pf_mode::Symbol
     lineage_mode::Symbol
+    warn_bk::Bool
     use_prefix_checkpoint::Bool
     hybrid_threshold::Float64
     twist_strength::Float64
@@ -1002,7 +1003,8 @@ PhyloInference.supports_free_fixed_height_topology(p::_MGPPrior) =
 """
     MGPPrior(model::StochasticPhyloModel, u0, params, origin;
              tf, tip_demes = nothing, Np = 256, mode = :exact_jump,
-             surrogate = :sc, exact_oracle = nothing, n0 = 1,
+             lineage_mode = (mode === :exact_jump ? :discrete : :marginal),
+             warn_bk = true, surrogate = :sc, exact_oracle = nothing, n0 = 1,
              include_sampling = true, n_grid = 129, finite_sample_F = true,
              min_y = 1e-6, skyline = nothing, rho_pulses = nothing,
              case_data = nothing, twist_strength = 0.0,
@@ -1016,9 +1018,15 @@ Bayesian phylogenetic reconstruction (`sample_mcmc` / `sample_mgp_mcmc`).
   (`surrogate = :sc` uses `SCMGPSurrogatePrior`; `surrogate = :flat` uses a
   constant `0.0` fallback with full support on `origin > root_height`).
 - Stage 2 (`exact_tree_logpdf!`): evaluates a deterministic seeded particle filter
-  (`Phylodynamics.pf_loglik_seeded!` with `mode = :exact_jump` by default), or
-  when `exact_oracle = :lbdp`, evaluates `lbdp_exact_loglik` (requiring `n0::Int`)
-  for noise-free exactness validation.
+  (`Phylodynamics.pf_loglik_prefix!` / `pf_loglik_seeded!` with `mode = :exact_jump`
+  by default), or when `exact_oracle = :lbdp`, evaluates `lbdp_exact_loglik`
+  (requiring `n0::Int`) for noise-free exactness validation.
+- For multi-deme models (`model.n_demes > 1`), `lineage_mode` defaults to `:discrete`
+  when `mode = :exact_jump` (strictly unbiased King–Lin–Ionides discrete-lineage
+  tracking, immune to Boyen–Koller `E → 0` stiff-rate bias). Pass `lineage_mode = :marginal`
+  for lower-variance Rao–Blackwellized tracking on large/homochronous trees when stage-exit
+  rates are fixed or tightly constrained so compartments remain populated (`warn_bk = true`
+  warns automatically if `:marginal` enters the `n_k ≤ 1, ℓ ≥ 2` Boyen–Koller danger zone).
 """
 function PhyloInference.MGPPrior(
     model::Phylodynamics.StochasticPhyloModel,
@@ -1029,7 +1037,8 @@ function PhyloInference.MGPPrior(
     tip_demes::Union{Nothing, AbstractVector{Int}} = nothing,
     Np::Int = 256,
     mode::Symbol = :exact_jump,
-    lineage_mode::Symbol = :marginal,
+    lineage_mode::Symbol = (mode === :exact_jump ? :discrete : :marginal),
+    warn_bk::Bool = true,
     use_prefix_checkpoint::Bool = true,
     surrogate::Symbol = :sc,
     exact_oracle::Union{Nothing, Symbol} = nothing,
@@ -1064,7 +1073,7 @@ function PhyloInference.MGPPrior(
     return _MGPPrior(
         model, sc_prior.u0_f, sc_prior.pv_f, sc_prior.origin, sc_prior.tf,
         sc_prior.tip_demes, surrogate, sc_prior, exact_oracle, n0,
-        Np, mode, lineage_mode, use_prefix_checkpoint, 25.0, Float64(twist_strength), Float64(resample_threshold),
+        Np, mode, lineage_mode, warn_bk, use_prefix_checkpoint, 25.0, Float64(twist_strength), Float64(resample_threshold),
         Float64(dt_max), n_cle_substeps, skyline, rho_pulses, case_data, Float64(sa_tol)
     )
 end
@@ -1125,6 +1134,7 @@ function PhyloInference.exact_tree_logpdf!(
             Np = p.Np,
             mode = p.pf_mode,
             lineage_mode = p.lineage_mode,
+            warn_bk = p.warn_bk,
             hybrid_threshold = p.hybrid_threshold,
             twist_strength = p.twist_strength,
             resample_threshold = p.resample_threshold,
@@ -1174,6 +1184,7 @@ function PhyloInference.verify_exact_determinism(
             Np = p.Np,
             mode = p.pf_mode,
             lineage_mode = p.lineage_mode,
+            warn_bk = p.warn_bk,
             hybrid_threshold = p.hybrid_threshold,
             twist_strength = p.twist_strength,
             resample_threshold = p.resample_threshold,
