@@ -35,7 +35,7 @@ jobs:
           JULIA_NUM_THREADS: 4
         working-directory: vignettes
         run: |
-          for q in 0*/*.qmd; do
+          for q in [0-9]*/*.qmd; do
             echo "Rendering $q ..."
             quarto render "$q" --to html
           done

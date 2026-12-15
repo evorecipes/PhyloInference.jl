@@ -55,4 +55,4 @@ traj = to_demographic_trajectory(tfgy)
 # across concurrent lineages), or keep the default `lineage_mode=:marginal` for lower particle variance.
 ```
 
-See [Vignette 09: MGP Phylodynamics](@ref vignettes) for a complete worked example with `SCMGPSurrogatePrior`, `LBDPExactPrior`, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains`, and `PairPlots`.
+See [Vignette 09: MGP Phylodynamics](@ref vignettes) for a complete worked example with `SCMGPSurrogatePrior`, `LBDPExactPrior`, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains`, and `PairPlots`, and [Vignette 10: Discrete vs. Marginal MGP](@ref vignettes) for head-to-head benchmarks of `lineage_mode = :discrete` vs. `:marginal` under `mode = :exact_jump`.
