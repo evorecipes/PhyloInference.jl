@@ -309,5 +309,107 @@ using Phylodynamics
         # Negative control: fixed non-palindromic sweep MUST fail invariance!
         @test stationary_err(T_broken_det)  > 1e-3
     end
+
+    @testset "V7: Phase 3 — Prefix-Checkpointed PF, Exact-Jump MNRM CRN, Case/Rho Surrogate" begin
+        lbdp = make_lbdp_model()
+        λ0, μ0, ψ0, χ0 = 0.9, 0.3, 0.2, 0.1
+        u0_lbdp = pack_state(lbdp, (I=1.0,))
+        pv_lbdp = pack_params(lbdp, (λ=λ0, μ=μ0, ψ=ψ0, χ=χ0))
+
+        # 7a. Prefix-checkpointed PF: shallow height move reuses prefix & matches full replay BIT-IDENTICALLY!
+        tr_p1 = copy(tr6)
+        tr_p2 = copy(tr6)
+        # Find the shallowest (most recent, smallest height) internal node
+        nt = ntips(tr_p1)
+        shallow_u = argmin([tr_p1.node_heights[u] for u in (nt + 1):ntotal_nodes(tr_p1)]) + nt
+        max_ch_h = maximum(tr_p1.node_heights[c] for c in tr_p1.children[shallow_u])
+        par_h = tr_p1.node_heights[tr_p1.parent[shallow_u]]
+        tr_p2.node_heights[shallow_u] = 0.5 * (tr_p1.node_heights[shallow_u] + 0.5 * (max_ch_h + par_h)) + 0.03
+        if tr_p2.node_heights[shallow_u] >= par_h - 1e-3
+            tr_p2.node_heights[shallow_u] = 0.5 * (max_ch_h + par_h)
+        end
+        sync_branch_lengths!(tr_p2)
+
+        mgp1 = Phylodynamics.mgp_tree(tr_p1; t0=0.0, tf=tf_fixed, root_stem=true)
+        mgp2 = Phylodynamics.mgp_tree(tr_p2; t0=0.0, tf=tf_fixed, root_stem=true)
+
+        ll1, ws_p, ckpt1, k0 = pf_loglik_prefix!(nothing, nothing, lbdp, mgp1, u0_lbdp, pv_lbdp, UInt64(111); Np=128, mode=:exact_jump)
+        @test k0 == 0 && isfinite(ll1)
+
+        ll2_pref, ws_p, ckpt2, k_reused = pf_loglik_prefix!(ws_p, ckpt1, lbdp, mgp2, u0_lbdp, pv_lbdp, UInt64(222); Np=128, mode=:exact_jump)
+        @test k_reused >= 3 && isfinite(ll2_pref)
+
+        # Full replay from event 1 using ckpt2.event_seeds MUST be BIT-IDENTICAL!
+        ll2_full, _, _, k_full = pf_loglik_prefix!(
+            ws_p, nothing, lbdp, mgp2, u0_lbdp, pv_lbdp, UInt64(222);
+            Np=128, mode=:exact_jump, force_full_replay=true, override_event_seeds=ckpt2.event_seeds
+        )
+        @test k_full == 0
+        @test ll2_pref === ll2_full
+
+        # Symmetry of prefix match index: pf_prefix_match_index(ckpt1, mgp2) == pf_prefix_match_index(ckpt2, mgp1)
+        @test pf_prefix_match_index(ckpt1, mgp2, u0_lbdp, pv_lbdp, 128, :exact_jump) ==
+              pf_prefix_match_index(ckpt2, mgp1, u0_lbdp, pv_lbdp, 128, :exact_jump)
+
+        # 7b. Exact-Jump MNRM CRN: unbiasedness vs lbdp_exact_loglik AND positive correlation at ρ=0.98
+        ll_ex = lbdp_exact_loglik(mgp1; λ=λ0, μ=μ0, ψ=ψ0, χ=χ0, n0=1)
+        n_rep = 80
+        ratios_mnrm = Float64[]
+        ll_base = Float64[]
+        ll_pert = Float64[]
+        pv_pert = pack_params(lbdp, (λ=λ0 * 1.03, μ=μ0, ψ=ψ0, χ=χ0))
+        rng_crn = MersenneTwister(909)
+        ws_crn = RBParticleFilterWorkspace(lbdp, mgp1, 128)
+        for rep in 1:n_rep
+            crn1 = ExactJumpCRNNoise(128, length(mgp1.events), length(lbdp.reactions); max_jumps=16, rng=rng_crn)
+            crn2 = propose_correlated_ssa_noise(crn1, 0.98, rng_crn)
+            r1 = run_rb_pf(lbdp, mgp1, u0_lbdp, pv_lbdp; Np=128, mode=:exact_jump, ssa_crn=crn1, workspace=ws_crn, rng=MersenneTwister(rep))
+            r2 = run_rb_pf(lbdp, mgp1, u0_lbdp, pv_pert; Np=128, mode=:exact_jump, ssa_crn=crn2, workspace=ws_crn, rng=MersenneTwister(rep + 10_000))
+            push!(ratios_mnrm, isfinite(r1.loglik) ? exp(r1.loglik - ll_ex) : 0.0)
+            if isfinite(r1.loglik) && isfinite(r2.loglik)
+                push!(ll_base, r1.loglik)
+                push!(ll_pert, r2.loglik)
+            end
+        end
+        mean_mnrm = mean(ratios_mnrm)
+        se_mnrm = std(ratios_mnrm) / sqrt(n_rep)
+        corr_mnrm = cor(ll_base, ll_pert)
+        println("V7 MNRM CRN: mean(L̂/L)=$(round(mean_mnrm; digits=3))±$(round(se_mnrm; digits=3)), corr(ρ=0.98)=$(round(corr_mnrm; digits=3))")
+        @test abs(mean_mnrm - 1.0) < 3.5 * se_mnrm + 0.06
+        @test corr_mnrm > 0.50
+
+        # 7c. Case-count & rho-pulse deterministic surrogate terms in SC surrogate + MGPPrior DA
+        sir = make_sir_model()
+        u0_sir = pack_state(sir, (S=199.0, I=1.0, R=0.0))
+        pv_sir = pack_params(sir, (β=1.2, γ=0.3, ψ=0.15, χ=0.05, pop=200.0))
+        cd = CaseCountData([1.0, 2.5, 4.0], [5, 18]; reporting_rate=0.5, obs_model=:poisson, count_role=ROLE_TRANSMISSION)
+        rp = [RhoSamplePulse(4.8, [0.25]; destructive=false)]
+
+        sc_base = sc_mgp_surrogate_loglik(sir, mgp1, u0_sir, pv_sir)
+        sc_case = sc_mgp_surrogate_loglik(sir, mgp1, u0_sir, pv_sir; case_data=cd)
+        sc_rho  = sc_mgp_surrogate_loglik(sir, mgp1, u0_sir, pv_sir; rho_pulses=rp)
+        @test isfinite(sc_base) && isfinite(sc_case) && isfinite(sc_rho)
+        @test sc_case != sc_base
+        @test sc_rho  != sc_base
+
+        # End-to-end joint DA MCMC with case_data + rho_pulses + prefix checkpointing + verify_cache=true!
+        dag_fused = @phylomodel begin
+            beta ~ LogNormal(log(1.2), 0.25)
+            orig ~ Uniform(4.3, 6.2)
+            tree ~ MGPPrior(
+                sir, u0_sir, (β=beta, γ=0.3, ψ=0.15, χ=0.05, pop=200.0), orig;
+                tf=tf_fixed, Np=96, mode=:exact_jump,
+                use_prefix_checkpoint=true, case_data=cd, rho_pulses=rp
+            ) => copy(tr6)
+        end
+        res_fused = sample_mgp_mcmc(
+            dag_fused; K=3, scan=:random, mode=:da,
+            n_iter=150, burnin=30, thin=2,
+            verify_cache=true, rng=MersenneTwister(910)
+        )
+        @test nsamples(res_fused) == 60
+        @test all(isfinite, res_fused.posterior.logjoint)
+        @test res_fused.diagnostics.stage2_acceptance_rate > 0.15
+    end
 end
 println("ALL MGP EXTENSION EXACTNESS TESTS PASSED!")

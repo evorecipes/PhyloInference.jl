@@ -850,7 +850,7 @@ struct _SCDemoCacheEntry
     ws::Phylodynamics.SCSurrogateWorkspace
 end
 
-struct _SCMGPSurrogatePrior{SK} <: PhyloInference.AbstractTreePrior
+struct _SCMGPSurrogatePrior{SK, RP, CD} <: PhyloInference.AbstractTreePrior
     model::Phylodynamics.StochasticPhyloModel
     u0_f::Vector{Float64}
     pv_f::Vector{Float64}
@@ -862,6 +862,8 @@ struct _SCMGPSurrogatePrior{SK} <: PhyloInference.AbstractTreePrior
     finite_sample_F::Bool
     min_y::Float64
     skyline::SK
+    rho_pulses::RP
+    case_data::CD
     sa_tol::Float64
     demo_lock::ReentrantLock
     demo_cache::Base.RefValue{Union{Nothing, _SCDemoCacheEntry}}
@@ -874,10 +876,12 @@ PhyloInference.supports_tree_hmc(::_SCMGPSurrogatePrior) = false
     SCMGPSurrogatePrior(model::StochasticPhyloModel, u0, params, origin;
                         tf, tip_demes = nothing, include_sampling = true,
                         n_grid = 129, finite_sample_F = true, min_y = 1e-6,
-                        skyline = nothing, sa_tol = 1e-10)
+                        skyline = nothing, rho_pulses = nothing,
+                        case_data = nothing, sa_tol = 1e-10)
 
 Deterministic Volz structured-coalescent MGP surrogate tree prior backed by
-`Phylodynamics.sc_prepare_demography!` and `sc_mgp_surrogate_tree_pass`.
+`Phylodynamics.sc_prepare_demography!` and `sc_mgp_surrogate_tree_pass`
+(including deterministic `rho_pulses` and `case_data` observation terms).
 
 Caches the solved forward epidemic ODE per `(u0, params, origin, tf)` instance so
 tree-only MCMC moves skip ODE re-integration completely.
@@ -894,6 +898,8 @@ function PhyloInference.SCMGPSurrogatePrior(
     finite_sample_F::Bool = true,
     min_y::Float64 = 1e-6,
     skyline::Union{Nothing, Phylodynamics.SkylineSchedule} = nothing,
+    rho_pulses::Union{Nothing, Vector{Phylodynamics.RhoSamplePulse}} = nothing,
+    case_data::Union{Nothing, Phylodynamics.CaseCountData} = nothing,
     sa_tol::Float64 = 1e-10
 )
     u0_f = u0 isa Vector{Float64} ? copy(u0) : (u0 isa AbstractVector ? Float64.(u0) : Phylodynamics.pack_state(model, u0))
@@ -901,13 +907,26 @@ function PhyloInference.SCMGPSurrogatePrior(
     td = tip_demes === nothing ? nothing : (all(==(0), tip_demes) ? nothing : Int.(collect(tip_demes)))
     return _SCMGPSurrogatePrior(
         model, u0_f, pv_f, Float64(origin), Float64(tf), td,
-        include_sampling, n_grid, finite_sample_F, min_y, skyline, Float64(sa_tol),
+        include_sampling, n_grid, finite_sample_F, min_y, skyline, rho_pulses, case_data, Float64(sa_tol),
         ReentrantLock(), Ref{Union{Nothing, _SCDemoCacheEntry}}(nothing)
     )
 end
 
+function _check_mgp_aux_bounds(t0::Float64, tf::Float64, rho_pulses, case_data)::Bool
+    if case_data !== nothing
+        (case_data.t_edges[1] >= t0 - 1e-9 && case_data.t_edges[end] <= tf + 1e-9) || return false
+    end
+    if rho_pulses !== nothing && !isempty(rho_pulses)
+        for rp in rho_pulses
+            (t0 - 1e-9 <= rp.time <= tf + 1e-9) || return false
+        end
+    end
+    return true
+end
+
 function _sc_mgp_eval_with_mgp(p::_SCMGPSurrogatePrior, mgp::Phylodynamics.MGPTree)::Float64
     t0 = p.tf - p.origin
+    _check_mgp_aux_bounds(t0, p.tf, p.rho_pulses, p.case_data) || return -Inf
     return lock(p.demo_lock) do
         entry = p.demo_cache[]
         if entry === nothing || entry.ws.max_slots < mgp.max_slots
@@ -925,7 +944,9 @@ function _sc_mgp_eval_with_mgp(p::_SCMGPSurrogatePrior, mgp::Phylodynamics.MGPTr
             include_sampling = p.include_sampling,
             finite_sample_F = p.finite_sample_F,
             min_y = p.min_y,
-            skyline = p.skyline
+            skyline = p.skyline,
+            rho_pulses = p.rho_pulses,
+            case_data = p.case_data
         )
     end
 end
@@ -940,6 +961,10 @@ end
 
 mutable struct _MGPPFEvalCache
     ws::Union{Nothing, Phylodynamics.RBParticleFilterWorkspace}
+    curr_ckpt::Union{Nothing, Phylodynamics.PFPrefixCheckpoint}
+    prop_ckpt::Union{Nothing, Phylodynamics.PFPrefixCheckpoint}
+    prefix_reused_events::Int
+    prefix_total_events::Int
 end
 
 struct _MGPPrior{SK, RP, CD} <: PhyloInference.AbstractDualFidelityTreePrior
@@ -950,11 +975,12 @@ struct _MGPPrior{SK, RP, CD} <: PhyloInference.AbstractDualFidelityTreePrior
     tf::Float64
     tip_demes::Union{Nothing, Vector{Int}}
     surrogate_mode::Symbol
-    surrogate::_SCMGPSurrogatePrior{SK}
+    surrogate::_SCMGPSurrogatePrior{SK, RP, CD}
     exact_oracle::Union{Nothing, Symbol}
     n0_exact::Int
     Np::Int
     pf_mode::Symbol
+    use_prefix_checkpoint::Bool
     hybrid_threshold::Float64
     twist_strength::Float64
     resample_threshold::Float64
@@ -1002,6 +1028,7 @@ function PhyloInference.MGPPrior(
     tip_demes::Union{Nothing, AbstractVector{Int}} = nothing,
     Np::Int = 256,
     mode::Symbol = :exact_jump,
+    use_prefix_checkpoint::Bool = true,
     surrogate::Symbol = :sc,
     exact_oracle::Union{Nothing, Symbol} = nothing,
     n0::Int = 1,
@@ -1025,17 +1052,19 @@ function PhyloInference.MGPPrior(
         model, u0, params, origin;
         tf = tf, tip_demes = tip_demes, include_sampling = include_sampling,
         n_grid = n_grid, finite_sample_F = finite_sample_F, min_y = min_y,
-        skyline = skyline, sa_tol = sa_tol
+        skyline = skyline, rho_pulses = rho_pulses, case_data = case_data, sa_tol = sa_tol
     )
     return _MGPPrior(
         model, sc_prior.u0_f, sc_prior.pv_f, sc_prior.origin, sc_prior.tf,
         sc_prior.tip_demes, surrogate, sc_prior, exact_oracle, n0,
-        Np, mode, 25.0, Float64(twist_strength), Float64(resample_threshold),
+        Np, mode, use_prefix_checkpoint, 25.0, Float64(twist_strength), Float64(resample_threshold),
         Float64(dt_max), n_cle_substeps, skyline, rho_pulses, case_data, Float64(sa_tol)
     )
 end
 
 function PhyloInference.tree_logpdf(p::_MGPPrior, tree::PhyloInference.TimeTree)::Float64
+    t0 = p.tf - p.origin
+    _check_mgp_aux_bounds(t0, p.tf, p.rho_pulses, p.case_data) || return -Inf
     mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
     mgp === nothing && return -Inf
     if p.surrogate_mode === :flat
@@ -1045,7 +1074,20 @@ function PhyloInference.tree_logpdf(p::_MGPPrior, tree::PhyloInference.TimeTree)
 end
 
 function PhyloInference.make_exact_eval_cache(p::_MGPPrior, tree::PhyloInference.TimeTree)
-    return _MGPPFEvalCache(nothing)
+    return _MGPPFEvalCache(nothing, nothing, nothing, 0, 0)
+end
+
+function PhyloInference.accept_exact_proposal!(eval_cache::_MGPPFEvalCache)
+    if eval_cache.prop_ckpt !== nothing
+        eval_cache.curr_ckpt = eval_cache.prop_ckpt
+        eval_cache.prop_ckpt = nothing
+    end
+    return nothing
+end
+
+function PhyloInference.reject_exact_proposal!(eval_cache::_MGPPFEvalCache)
+    eval_cache.prop_ckpt = nothing
+    return nothing
 end
 
 function PhyloInference.exact_tree_logpdf!(
@@ -1054,6 +1096,8 @@ function PhyloInference.exact_tree_logpdf!(
     eval_cache::_MGPPFEvalCache,
     seed::UInt64
 )::Float64
+    t0 = p.tf - p.origin
+    _check_mgp_aux_bounds(t0, p.tf, p.rho_pulses, p.case_data) || return -Inf
     mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
     mgp === nothing && return -Inf
     if p.exact_oracle === :lbdp
@@ -1067,6 +1111,27 @@ function PhyloInference.exact_tree_logpdf!(
         ψ_v = ψ_idx === nothing ? 0.0 : p.pv_f[ψ_idx]
         χ_v = χ_idx === nothing ? 0.0 : p.pv_f[χ_idx]
         return Phylodynamics.lbdp_exact_loglik(mgp; λ = λ_v, μ = μ_v, ψ = ψ_v, χ = χ_v, n0 = p.n0_exact)
+    end
+    if p.use_prefix_checkpoint
+        ll, ws_out, new_ckpt, k_reused = Phylodynamics.pf_loglik_prefix!(
+            eval_cache.ws, eval_cache.curr_ckpt, p.model, mgp, p.u0_f, p.pv_f, seed;
+            Np = p.Np,
+            mode = p.pf_mode,
+            hybrid_threshold = p.hybrid_threshold,
+            twist_strength = p.twist_strength,
+            resample_threshold = p.resample_threshold,
+            dt_max = p.dt_max,
+            n_cle_substeps = p.n_cle_substeps,
+            skyline = p.skyline,
+            rho_pulses = p.rho_pulses,
+            case_data = p.case_data,
+            parallel = false
+        )
+        eval_cache.ws = ws_out
+        eval_cache.prop_ckpt = new_ckpt
+        eval_cache.prefix_reused_events += k_reused
+        eval_cache.prefix_total_events += length(new_ckpt.event_keys)
+        return ll
     end
     ll, ws_out = Phylodynamics.pf_loglik_seeded!(
         eval_cache.ws, p.model, mgp, p.u0_f, p.pv_f, seed;
@@ -1084,6 +1149,37 @@ function PhyloInference.exact_tree_logpdf!(
     )
     eval_cache.ws = ws_out
     return ll
+end
+
+function PhyloInference.verify_exact_determinism(
+    p::_MGPPrior,
+    tree::PhyloInference.TimeTree,
+    eval_cache::_MGPPFEvalCache,
+    seed::UInt64
+)::Float64
+    if p.use_prefix_checkpoint && p.exact_oracle === nothing && eval_cache.curr_ckpt !== nothing
+        mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
+        mgp === nothing && return -Inf
+        ll, ws_out, _, _ = Phylodynamics.pf_loglik_prefix!(
+            eval_cache.ws, nothing, p.model, mgp, p.u0_f, p.pv_f, seed;
+            Np = p.Np,
+            mode = p.pf_mode,
+            hybrid_threshold = p.hybrid_threshold,
+            twist_strength = p.twist_strength,
+            resample_threshold = p.resample_threshold,
+            dt_max = p.dt_max,
+            n_cle_substeps = p.n_cle_substeps,
+            skyline = p.skyline,
+            rho_pulses = p.rho_pulses,
+            case_data = p.case_data,
+            force_full_replay = true,
+            override_event_seeds = eval_cache.curr_ckpt.event_seeds,
+            parallel = false
+        )
+        eval_cache.ws = ws_out
+        return ll
+    end
+    return PhyloInference.exact_tree_logpdf!(p, tree, eval_cache, seed)
 end
 
 function PhyloInference.mgp_input_fingerprint(p::_MGPPrior, tree::PhyloInference.TimeTree)::UInt64

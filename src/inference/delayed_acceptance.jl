@@ -66,6 +66,22 @@ function exact_tree_logpdf!(
     error("exact_tree_logpdf! not implemented for $(typeof(p))")
 end
 
+"""Promote proposed exact evaluator state (e.g. prefix PF checkpoint) after Stage-2 acceptance."""
+accept_exact_proposal!(eval_cache) = nothing
+
+"""Discard proposed exact evaluator state after Stage-2 rejection."""
+reject_exact_proposal!(eval_cache) = nothing
+
+"""Deterministic full replay of the current accepted Stage-2 evaluation for `verify_cache`."""
+function verify_exact_determinism(
+    p::AbstractDualFidelityTreePrior,
+    tree::AbstractPhyloTree,
+    eval_cache,
+    seed::UInt64
+)::Float64
+    return exact_tree_logpdf!(p, tree, eval_cache, seed)
+end
+
 """
     mgp_input_fingerprint(p::AbstractDualFidelityTreePrior, tree)
 
@@ -498,6 +514,7 @@ function sample_mgp_mcmc(
             init_tries += 1
         end
         isfinite(curr_exact_ll) || error("Initial exact MGP log-likelihood is non-finite after $max_init_retries attempts; increase Np or check initial tree/u0/origin.")
+        accept_exact_proposal!(eval_cache)
 
         c_names = continuous_nodes(current_dag)
         t_names = tree_nodes(current_dag)
@@ -642,6 +659,7 @@ function sample_mgp_mcmc(
                         curr_surr_ll = prop_surr_ll
                         curr_fp = prop_fp
                         curr_seed = prop_seed
+                        accept_exact_proposal!(eval_cache)
                         working_needs_sync = true
                         if in_burnin
                             burnin_da_acc += 1
@@ -650,6 +668,7 @@ function sample_mgp_mcmc(
                         end
                     else
                         # REJECT: keep current_dag and retained exact state untouched
+                        reject_exact_proposal!(eval_cache)
                         working_needs_sync = true
                     end
                 end
@@ -664,10 +683,10 @@ function sample_mgp_mcmc(
                 if isfinite(lj_inc) && isfinite(lj_ref) && abs(lj_inc - lj_ref) > verify_tol * max(1.0, abs(lj_ref))
                     error("verify_cache DAG mismatch at iter $step_i: cached=$lj_inc vs fresh=$lj_ref")
                 end
-                # 2. Verify seeded PF determinism: same seed must reproduce exact curr_exact_ll
+                # 2. Verify seeded PF / prefix-checkpoint determinism: full replay must match curr_exact_ll
                 c_tnd = current_dag.nodes[tn]::StochasticNode
                 c_pr = c_tnd.last_dist::AbstractDualFidelityTreePrior
-                ll_re = exact_tree_logpdf!(c_pr, current_dag[tn], eval_cache, curr_seed)
+                ll_re = verify_exact_determinism(c_pr, current_dag[tn], eval_cache, curr_seed)
                 if abs(ll_re - curr_exact_ll) > verify_tol * max(1.0, abs(curr_exact_ll))
                     error("verify_cache PF determinism mismatch at iter $step_i: cached=$curr_exact_ll vs replayed=$ll_re")
                 end

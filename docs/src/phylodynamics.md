@@ -44,4 +44,11 @@ bdt = to_dated_tree(time_tree; demes = ["Y1", "Y2"], tip_states = states)
 traj = to_demographic_trajectory(tfgy)
 
 # Or use Phylodynamics.colik directly inside @phylomodel via StructuredCoalescentPrior
+
+# Or run exact joint sequence + stochastic epidemic MCMC via MGPPrior + dual-DAG delayed acceptance:
+#   tree ~ MGPPrior(sir_model, u0, (β=beta, γ=0.3, ψ=0.15, χ=0.05, pop=250.0), orig;
+#                   tf=6.0, Np=128, mode=:exact_jump, case_data=cd) => init_tree
+#   res  = sample_mgp_mcmc(dag; K=5, scan=:random, mode=:da, n_iter=2000, burnin=400)
 ```
+
+See [Vignette 09: MGP Phylodynamics](@ref vignettes) for a complete worked example with `SCMGPSurrogatePrior`, `LBDPExactPrior`, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains`, and `PairPlots`.

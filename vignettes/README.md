@@ -12,6 +12,7 @@ Each numbered subdirectory contains a self-contained [Quarto](https://quarto.org
 | [`06_discrete_phylogeography`](06_discrete_phylogeography/06_discrete_phylogeography.md) | Discrete trait CTMC, BSSVS Bayes factors, GLM phylogeography, ancestral sampling & analytical Van Loan Markov jumps/skyline |
 | [`07_continuous_rrw_phylogeography`](07_continuous_rrw_phylogeography/07_continuous_rrw_phylogeography.md) | Continuous Brownian & Cauchy RRW phylogeography, missing/partial tip coordinates & ancestral `(lat, lon)` reconstruction |
 | [`08_backends_and_performance`](08_backends_and_performance/08_backends_and_performance.md) | `AutoBackend`, `ExactRepeatBackend`, `Float32Backend`, `warmstart_timetree`, `LorentzSPROperator` & `sample_nrpt` |
+| [`09_mgp_phylodynamics`](09_mgp_phylodynamics/09_mgp_phylodynamics.md) | Joint sequence + outbreak reconstruction with `MGPPrior`, `SCMGPSurrogatePrior`, `LBDPExactPrior`, `sample_mgp_mcmc`, prefix-checkpointed PF, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains` & `PairPlots` |
 
 ## Rendering with Quarto
 

@@ -57,5 +57,10 @@ Adopt a **"Best of Both Worlds" Dual-DAG Delayed-Acceptance Architecture** spann
   - V5: Joint sequence + tree + MGP inference passed for both 1-deme SIR and 2-deme SEIR with `verify_cache = true`.
   - V6 (negative control): Non-reversible fixed scan demonstrably broke invariance (`err > 1e-3`), while `:random`, `:palindromic`, and `:symmetric_sweep` were exact (`err < 1e-14`).
 - **Full `PhyloInference.jl` regression suite**: 35,861/35,861 tests passed under `--warn-overwrite=yes`.
+- **Phase 3 optimizations (`Phylodynamics v0.2.0` / `PhyloInference v0.3.0`)**:
+  - **Prefix-checkpointed PF (`PFPrefixCheckpoint`, `pf_loglik_prefix!`)**: Per-event independent RNG seeds (`StableRNG(event_seeds[i])`) with symmetric prefix matching (`pf_prefix_match_index`) skip unchanged prefix events on shallow tree-height moves while preserving bit-identical (`===`) full-replay equivalence (`verify_cache = true`); V4 Stage-2 acceptance increased from 66.8% to 70.3%.
+  - **Exact-Jump MNRM CRN (`ExactJumpCRNNoise`, `propose_correlated_ssa_noise!`)**: Anderson (2007) Modified Next Reaction Method coupled via Gaussian Crank–Nicolson gives unbiased `mean(L̂/L) = 1.005 ± 0.032` and `Corr(ρ = 0.98) = 0.536` in `:exact_jump` mode.
+  - **Deterministic `case_data` & `rho_pulses` SC surrogate terms**: `sc_case_data_loglik` (Poisson / Negative Binomial ODE incidence) and contemporaneous `RhoSamplePulse` sampling terms wired into `SCMGPSurrogatePrior` and `MGPPrior`, with out-of-support `t0` bounds returning `-Inf`.
+  - **Vignette 09**: Added `vignettes/09_mgp_phylodynamics/09_mgp_phylodynamics.qmd` & `.md` demonstrating joint SIR + `CaseCountData` + `HKY85` + `StrictClock` reconstruction with `MCMCChains`, `CairoMakie`, and `PairPlots`.
 
 [^phylodynamics-jl]: evorecipes/Phylodynamics.jl (`src/stochastic_pf/mgp_tree.jl`, `rb_guided_pf.jl`, `sc_da_proposal.jl`, `mif2.jl`).

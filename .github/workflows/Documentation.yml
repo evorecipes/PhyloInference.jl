@@ -28,8 +28,8 @@ jobs:
         uses: quarto-dev/quarto-actions/setup@v2
       - name: Instantiate vignettes environment & precompile
         run: |
-          julia --project=vignettes -e 'using Pkg; Pkg.add(url="https://github.com/evorecipes/PhyloInterfaces.jl"); Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
-          julia --project=vignettes -e 'using PhyloInference, MCMCChains, CairoMakie, PairPlots, Distributions, ForwardDiff, LinearAlgebra, Printf, Random, Statistics'
+          julia --project=vignettes -e 'using Pkg; Pkg.add(url="https://github.com/evorecipes/PhyloInterfaces.jl"); Pkg.add(url="https://github.com/evorecipes/Phylodynamics.jl"); Pkg.develop(PackageSpec(path=pwd())); Pkg.instantiate()'
+          julia --project=vignettes -e 'using PhyloInference, Phylodynamics, MCMCChains, CairoMakie, PairPlots, Distributions, ForwardDiff, LinearAlgebra, Printf, Random, Statistics'
       - name: Render Quarto vignettes to self-contained HTML
         env:
           JULIA_NUM_THREADS: 4
