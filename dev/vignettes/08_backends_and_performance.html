@@ -2443,9 +2443,9 @@ window.Quarto = {
 <span id="cb3-27"><a href="#cb3-27" aria-hidden="true" tabindex="-1"></a>        ll_f32, <span class="fu">abs</span>(ll_f32 <span class="op">-</span> ll_nat) <span class="op">/</span> <span class="fu">abs</span>(ll_nat))</span>
 <span id="cb3-28"><a href="#cb3-28" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;libhmsbeagle available on this system: %s</span><span class="sc">\n</span><span class="st">&quot;</span>, <span class="fu">string</span>(<span class="fu">beagle_available</span>()))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>NativeBackend      logL = -5214.65979697
-ExactRepeatBackend logL = -5214.65979697 (|diff| = 0.00e+00, compression = 5.40×)
-Float32Backend     logL = -5214.66027864 (rel_diff = 9.24e-08)
+<pre><code>NativeBackend      logL = -5262.79042771
+ExactRepeatBackend logL = -5262.79042771 (|diff| = 0.00e+00, compression = 5.48×)
+Float32Backend     logL = -5262.79090685 (rel_diff = 9.10e-08)
 libhmsbeagle available on this system: false</code></pre>
 </div>
 </div>
@@ -2476,8 +2476,8 @@ libhmsbeagle available on this system: false</code></pre>
 <span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a>post32 <span class="op">=</span> <span class="fu">sample_mcmc</span>(dag32; n_iter <span class="op">=</span> <span class="fl">1000</span>, burnin <span class="op">=</span> <span class="fl">250</span>, thin <span class="op">=</span> <span class="fl">5</span>, operators <span class="op">=</span> ops_spr, rng <span class="op">=</span> <span class="fu">MersenneTwister</span>(<span class="fl">7</span>))</span>
 <span id="cb5-21"><a href="#cb5-21" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;MCMC with Bit-Plane Fitch SPR completed: mean logL = %.2f</span><span class="sc">\n</span><span class="st">&quot;</span>, <span class="fu">mean</span>(post32.loglikelihood))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Warm-start result: WarmStartResult(rate=0.05, Ne=0.001, kappa=4.052, alpha=0.05, dated_ll=-5327.12, elapsed=8.505s)
-MCMC with Bit-Plane Fitch SPR completed: mean logL = -5826.39</code></pre>
+<pre><code>Warm-start result: WarmStartResult(rate=0.05, Ne=0.001, kappa=4.366, alpha=0.05, dated_ll=-5522.58, elapsed=9.613s)
+MCMC with Bit-Plane Fitch SPR completed: mean logL = -5955.92</code></pre>
 </div>
 </div>
 </section>
