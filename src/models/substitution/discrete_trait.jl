@@ -135,31 +135,6 @@ function _is_undirected_connected(S::Matrix{Float64})::Bool
     return nvis == K
 end
 
-"""
-    DiscreteTraitModel(rates::AbstractVector{<:Real},
-                       freqs::Union{Nothing, AbstractVector{<:Real}} = nothing;
-                       alphabet::DiscreteTraitAlphabet,
-                       symmetric::Bool = true,
-                       normalize::Bool = true,
-                       indicators::Union{Nothing, AbstractVector{<:Real}} = nothing,
-                       check_connected::Bool = true) <: AbstractSubstitutionModel
-
-Discrete-trait CTMC model for phylogeography and host-jump inference
-(Lemey et al. 2009, *PLoS Comput Biol*), matching BEAST `<generalSubstitutionModel>`:
-- `symmetric = true` (default): `K*(K-1)÷2` upper-triangular exchangeability rates
-  `(1,2), (1,3), ..., (K-1,K)` with equilibrium frequencies `freqs` (default uniform
-  `1/K`), reversible eigendecomposition `ReversibleEigenCache`.
-- `symmetric = false`: `K*(K-1)` off-diagonal transition rates in row-major order
-  `(1,2), (1,3), ..., (1,K), (2,1), ..., (K,K-1)` with exact stationary distribution
-  `π' Q = 0` (or user-supplied root `freqs` when `freqs !== nothing`) and exact
-  matrix exponential `P(t) = exp(Q t)`.
-- Optional `indicators` (`0`/`1` vector matching `rates` length) enables **BSSVS**
-  (Bayesian Stochastic Search Variable Selection, Lemey et al. 2009): routes with
-  `indicators[e] == 0` are masked off (`r_eff[e] = 0`). When `check_connected = true`
-  on symmetric models, disconnected graphs mark `is_valid = false` (yielding `-Inf`
-  likelihood, matching BEAST `SVSGeneralSubstitutionModel-connectedness`).
-- When `normalize = true` (default), `Q` is scaled so `-sum(π_i Q_{ii}) == 1.0`.
-"""
 # Cached spectral eigendecomposition for diagonalizable non-reversible (asymmetric) CTMC Q matrices.
 # Avoids per-branch Padé-13 exp(Q*t) and enables O(K^2) rank-1 Daleckii-Krein Markov jumps.
 struct NonReversibleEigenCache
@@ -288,6 +263,31 @@ function _transition_matrix_nonrev!(P::AbstractMatrix{Float64}, c::NonReversible
     return P
 end
 
+"""
+    DiscreteTraitModel(rates::AbstractVector{<:Real},
+                       freqs::Union{Nothing, AbstractVector{<:Real}} = nothing;
+                       alphabet::DiscreteTraitAlphabet,
+                       symmetric::Bool = true,
+                       normalize::Bool = true,
+                       indicators::Union{Nothing, AbstractVector{<:Real}} = nothing,
+                       check_connected::Bool = true) <: AbstractSubstitutionModel
+
+Discrete-trait CTMC model for phylogeography and host-jump inference
+(Lemey et al. 2009, *PLoS Comput Biol*), matching BEAST `<generalSubstitutionModel>`:
+- `symmetric = true` (default): `K*(K-1)÷2` upper-triangular exchangeability rates
+  `(1,2), (1,3), ..., (K-1,K)` with equilibrium frequencies `freqs` (default uniform
+  `1/K`), reversible eigendecomposition `ReversibleEigenCache`.
+- `symmetric = false`: `K*(K-1)` off-diagonal transition rates in row-major order
+  `(1,2), (1,3), ..., (1,K), (2,1), ..., (K,K-1)` with exact stationary distribution
+  `π' Q = 0` (or user-supplied root `freqs` when `freqs !== nothing`) and exact
+  matrix exponential `P(t) = exp(Q t)`.
+- Optional `indicators` (`0`/`1` vector matching `rates` length) enables **BSSVS**
+  (Bayesian Stochastic Search Variable Selection, Lemey et al. 2009): routes with
+  `indicators[e] == 0` are masked off (`r_eff[e] = 0`). When `check_connected = true`
+  on symmetric models, disconnected graphs mark `is_valid = false` (yielding `-Inf`
+  likelihood, matching BEAST `SVSGeneralSubstitutionModel-connectedness`).
+- When `normalize = true` (default), `Q` is scaled so `-sum(π_i Q_{ii}) == 1.0`.
+"""
 struct DiscreteTraitModel <: AbstractSubstitutionModel
     alpha::DiscreteTraitAlphabet
     symmetric::Bool

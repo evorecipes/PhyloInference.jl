@@ -9,6 +9,7 @@
 # - ConstrainedTreePrior(base_prior, constraints) (<: AbstractTreePrior, zero overhead when unused)
 # ==============================================================================
 
+"""Abstract supertype for phylogenetic topology and node-age calibration constraints."""
 abstract type AbstractTreeConstraint end
 
 """
@@ -250,7 +251,7 @@ end
 """
     ConstrainedTreePrior(base_prior::AbstractTreePrior, constraints::Vector{<:AbstractTreeConstraint})
 
-Wraps any [`AbstractTreePrior`](@ref) with topology (`CladeConstraint`,
+Wraps any `AbstractTreePrior` with topology (`CladeConstraint`,
 `BackboneConstraint`) and/or node-age calibration (`MRCAPrior`) constraints.
 Returns `-Inf` immediately whenever any topology constraint is violated, and adds
 the log-densities of all `MRCAPrior` calibrations when satisfied.

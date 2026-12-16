@@ -11,6 +11,7 @@
 # 1. Atomic Checkpointing & Resume
 # ------------------------------------------------------------------------------
 
+"""Serializable snapshot of an in-progress MCMC chain (state, operator stats, traces, and RNG) for atomic checkpointing and resume."""
 struct MCMCCheckpoint
     step::Int
     param_values::Dict{Symbol, Any}
