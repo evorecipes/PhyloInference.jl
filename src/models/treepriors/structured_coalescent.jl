@@ -347,7 +347,8 @@ end
     m::Int,
     min_y::Float64,
     is_mascot::Bool,
-    enforce_pop_bound::Bool
+    enforce_pop_bound::Bool,
+    finite_sample_F::Bool = false
 )::R where {R<:Real}
     # 1. Aggregate extant counts A[k] = sum_z P[k, z]
     @inbounds for k in 1:m
@@ -375,8 +376,15 @@ end
                 uvec[k] = zero(R)
             end
         else
-            Yeff[k] = yk > min_y ? yk : R(min_y)
-            uvec[k] = one(R)
+            ye = yk > min_y ? yk : R(min_y)
+            Yeff[k] = ye
+            if finite_sample_F
+                uk_raw = (ye - ak) / ye
+                uk_p = ForwardDiff.value(uk_raw)
+                uvec[k] = uk_p <= 0.0 ? zero(R) : (uk_p >= 1.0 ? one(R) : uk_raw)
+            else
+                uvec[k] = one(R)
+            end
         end
     end
 
@@ -519,7 +527,8 @@ function _integrate_pl_rk4!(
     # Preallocated scratch buffers
     K1::Matrix{R}, K2::Matrix{R}, K3::Matrix{R}, K4::Matrix{R}, Ptmp::Matrix{R},
     Rmat::Matrix{R}, phi::Matrix{R}, A::Vector{R}, Yeff::Vector{R}, uvec::Vector{R},
-    Fbuf::Matrix{R}, Gbuf::Matrix{R}, Ybuf::Vector{R}
+    Fbuf::Matrix{R}, Gbuf::Matrix{R}, Ybuf::Vector{R};
+    finite_sample_F::Bool = false
 )::R where {R<:Real, T<:Real, S<:Real}
     h0_v = ForwardDiff.value(h0)
     h1_v = ForwardDiff.value(h1)
@@ -538,27 +547,27 @@ function _integrate_pl_rk4!(
 
         # Stage 1 at ha
         _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, ha)
-        l1 = _sc_pl_rhs!(K1, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, P, n_ext, m, min_y, is_mascot, enforce_pop_bound)
+        l1 = _sc_pl_rhs!(K1, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, P, n_ext, m, min_y, is_mascot, enforce_pop_bound, finite_sample_F)
 
         # Stage 2 at hm
         @inbounds for z in 1:n_ext, k in 1:m
             Ptmp[k, z] = P[k, z] + half_dh * K1[k, z]
         end
         _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hm)
-        l2 = _sc_pl_rhs!(K2, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, Ptmp, n_ext, m, min_y, is_mascot, enforce_pop_bound)
+        l2 = _sc_pl_rhs!(K2, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, Ptmp, n_ext, m, min_y, is_mascot, enforce_pop_bound, finite_sample_F)
 
         # Stage 3 at hm (reuses interpolated Fbuf, Gbuf, Ybuf at hm!)
         @inbounds for z in 1:n_ext, k in 1:m
             Ptmp[k, z] = P[k, z] + half_dh * K2[k, z]
         end
-        l3 = _sc_pl_rhs!(K3, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, Ptmp, n_ext, m, min_y, is_mascot, enforce_pop_bound)
+        l3 = _sc_pl_rhs!(K3, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, Ptmp, n_ext, m, min_y, is_mascot, enforce_pop_bound, finite_sample_F)
 
         # Stage 4 at hb
         @inbounds for z in 1:n_ext, k in 1:m
             Ptmp[k, z] = P[k, z] + dh * K3[k, z]
         end
         _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hb)
-        l4 = _sc_pl_rhs!(K4, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, Ptmp, n_ext, m, min_y, is_mascot, enforce_pop_bound)
+        l4 = _sc_pl_rhs!(K4, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, Ptmp, n_ext, m, min_y, is_mascot, enforce_pop_bound, finite_sample_F)
 
         # RK4 update (analytically preserves column sums == 1!)
         @inbounds for z in 1:n_ext
@@ -1039,12 +1048,20 @@ end
     if enforce_pop_bound
         ye1 = Y1 > A1 ? Y1 : A1
         ye1 = ye1 > min_y ? ye1 : R(min_y)
+        if ForwardDiff.value(Y1 - A1) > 0.0
+            uv1 = (Y1 - A1) / (ye1 > one(R) ? ye1 : one(R))
+            u1 = uv1 > one(R) ? one(R) : uv1
+        else
+            u1 = zero(R)
+        end
         ye2 = Y2 > A2 ? Y2 : A2
         ye2 = ye2 > min_y ? ye2 : R(min_y)
-        uv1 = (ye1 - A1) / ye1
-        u1 = ForwardDiff.value(uv1) > 0.0 ? (uv1 > one(R) ? one(R) : uv1) : zero(R)
-        uv2 = (ye2 - A2) / ye2
-        u2 = ForwardDiff.value(uv2) > 0.0 ? (uv2 > one(R) ? one(R) : uv2) : zero(R)
+        if ForwardDiff.value(Y2 - A2) > 0.0
+            uv2 = (Y2 - A2) / (ye2 > one(R) ? ye2 : one(R))
+            u2 = uv2 > one(R) ? one(R) : uv2
+        else
+            u2 = zero(R)
+        end
     else
         ye1 = Y1 > min_y ? Y1 : R(min_y)
         ye2 = Y2 > min_y ? Y2 : R(min_y)
@@ -2200,18 +2217,21 @@ Supported approximations:
 function structured_coalescent_logpdf(
     heights::AbstractVector{S},
     tree::TimeTree,
-    sample_states::AbstractMatrix{Float64},
+    sample_states::AbstractMatrix{SS},
     traj::DemographicTrajectory{T};
     likelihood::Symbol = :PL2,
     min_substeps::Int = 4,
     step_size_res::Float64 = 2.0,
     min_y::Float64 = 1e-6,
     time_of_origin_boundary_condition::Bool = false,
-    enforce_pop_bound::Bool = true,
+    enforce_pop_bound::Union{Nothing, Bool} = nothing,
+    finite_sample_F::Bool = false,
     use_2deme_fast::Bool = true,
     node_probs_out::Union{Nothing, Matrix{Float64}} = nothing
-) where {S<:Real, T<:Real}
-    R = promote_type(typeof(float(zero(S))), typeof(float(zero(T))))
+) where {S<:Real, SS<:Real, T<:Real}
+    likelihood in (:PL2, :PL1, :MASCOT, :SC, :QL) ||
+        throw(ArgumentError("Unsupported structured coalescent likelihood :$likelihood; expected :PL2, :PL1, :MASCOT, :SC, or :QL"))
+    R = promote_type(typeof(float(zero(S))), typeof(float(zero(SS))), typeof(float(zero(T))))
     nt = ntips(tree)
     ntot = ntotal_nodes(tree)
     m = ndemes(traj)
@@ -2232,13 +2252,17 @@ function structured_coalescent_logpdf(
     end
 
     is_ql = (likelihood === :QL)
-    is_mascot = (likelihood === :MASCOT || likelihood === :PL1)
+    is_mascot = (likelihood === :MASCOT || likelihood === :PL1 || likelihood === :SC)
+    # :SC matches Phylodynamics.solvePikSC (non-coalescence conditioning, no A[k] clamping on Y[k]);
+    # :PL1 matches Phylodynamics.solvePikL0 (no A[k] clamping in ODE R/phi, clamped Y_eff at coalescent).
+    ode_epb = enforce_pop_bound === nothing ? !(likelihood === :SC || likelihood === :PL1) : enforce_pop_bound
+    coal_epb = enforce_pop_bound === nothing ? (likelihood !== :SC) : enforce_pop_bound
 
     # K5 specialized zero-allocation D = 2 kernel (exact closed-form for constant :PL2; scalar @simd RK4 otherwise)
-    if use_2deme_fast && m == 2 && !is_ql
+    if use_2deme_fast && m == 2 && !is_ql && !finite_sample_F && (ode_epb == coal_epb)
         all_sum1 = true
         @inbounds for i in 1:nt
-            if abs((sample_states[i, 1] + sample_states[i, 2]) - 1.0) > 1e-12
+            if abs(Float64(ForwardDiff.value(sample_states[i, 1])) + Float64(ForwardDiff.value(sample_states[i, 2])) - 1.0) > 1e-12
                 all_sum1 = false
                 break
             end
@@ -2246,14 +2270,14 @@ function structured_coalescent_logpdf(
         if all_sum1
             return _structured_coalescent_logpdf_2deme(
                 R, heights, tree, sample_states, traj, nothing,
-                is_mascot, min_substeps, step_size_res, min_y, enforce_pop_bound;
+                is_mascot, min_substeps, step_size_res, min_y, ode_epb;
                 node_probs_out = node_probs_out
             )
         end
     end
 
     # L1a specialized M0-collapsed matrix-exponential Boole kernel for constant D >= 3 :PL2
-    if use_2deme_fast && m >= 3 && (traj.constant || length(traj.heights) == 1) && !is_ql && !is_mascot && !enforce_pop_bound
+    if use_2deme_fast && m >= 3 && (traj.constant || length(traj.heights) == 1) && !is_ql && !is_mascot && !ode_epb && !coal_epb && !finite_sample_F
         return _structured_coalescent_logpdf_const_general_d(
             R, heights, tree, sample_states, m, traj.Fs[1], traj.Gs[1], traj.Ys[1], min_y;
             node_probs_out = node_probs_out
@@ -2316,14 +2340,15 @@ function structured_coalescent_logpdf(
             dL = if is_ql
                 _integrate_ql_rk4!(
                     P, traj, h_prev, h_cur, n_ext, m,
-                    min_substeps, step_size_res, min_y, enforce_pop_bound, Fbuf, Gbuf, Ybuf,
+                    min_substeps, step_size_res, min_y, ode_epb, Fbuf, Gbuf, Ybuf,
                     Q_ql, K1Q, K2Q, K3Q, K4Q, Qtmp, A, K1A, K2A, K3A, K4A, Atmp, col_buf
                 )
             else
                 _integrate_pl_rk4!(
                     P, traj, h_prev, h_cur, n_ext, m,
-                    min_substeps, step_size_res, min_y, is_mascot, enforce_pop_bound,
-                    K1, K2, K3, K4, Ptmp, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf
+                    min_substeps, step_size_res, min_y, is_mascot, ode_epb,
+                    K1, K2, K3, K4, Ptmp, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf;
+                    finite_sample_F = finite_sample_F
                 )
             end
             L_accum += dL
@@ -2338,7 +2363,7 @@ function structured_coalescent_logpdf(
                 pk = sample_states[u, k]
                 P[k, n_ext] = R(pk)
                 if node_probs_out !== nothing
-                    node_probs_out[u, k] = pk
+                    node_probs_out[u, k] = Float64(ForwardDiff.value(pk))
                 end
             end
         else
@@ -2358,7 +2383,7 @@ function structured_coalescent_logpdf(
                 end
                 A[k] = s
                 yk = Ybuf[k]
-                ye = enforce_pop_bound ? (yk > s ? yk : s) : yk
+                ye = coal_epb ? (yk > s ? yk : s) : yk
                 Yeff[k] = ye > min_y ? ye : R(min_y)
                 pu_Y[k] = P[k, col1] / Yeff[k]
                 pv_Y[k] = P[k, col2] / Yeff[k]
@@ -2812,8 +2837,8 @@ end
 @inline _sc_origin_bc(p::StructuredCoalescentTrajectoryPrior) = p.time_of_origin_boundary_condition
 
 @inline _sc_enforce_pop_bound(::IslandStructuredCoalescentPrior) = false
-@inline _sc_enforce_pop_bound(::ODEStructuredCoalescentPrior) = true
-@inline _sc_enforce_pop_bound(::StructuredCoalescentTrajectoryPrior) = true
+@inline _sc_enforce_pop_bound(p::ODEStructuredCoalescentPrior) = (p.likelihood === :SC || p.likelihood === :PL1) ? nothing : true
+@inline _sc_enforce_pop_bound(p::StructuredCoalescentTrajectoryPrior) = (p.likelihood === :SC || p.likelihood === :PL1) ? nothing : true
 
 @inline _sc_sample_states(p::Union{IslandStructuredCoalescentPrior, ODEStructuredCoalescentPrior, StructuredCoalescentTrajectoryPrior}, tree::TimeTree, m::Int) =
     _normalize_sample_states(ntips(tree), m; tip_states = p.tip_states, sample_states = p.sample_states, tree = tree)
@@ -2843,7 +2868,7 @@ function tree_logpdf(p::_NativeStructuredCoalescentPrior, tree::TimeTree)
                 island_M = p.M, spec_cache_ref = (R === Float64 ? p.spec_cache : nothing)
             )
         end
-    elseif p isa ODEStructuredCoalescentPrior && p.ode_rhs! === _two_deme_sir_rhs! && p.fgy_fn === _two_deme_sir_fgy && p.likelihood !== :QL && p.tip_states !== nothing && p.sample_states === nothing
+    elseif p isa ODEStructuredCoalescentPrior && p.ode_rhs! === _two_deme_sir_rhs! && p.fgy_fn === _two_deme_sir_fgy && p.likelihood !== :QL && p.likelihood !== :PL1 && p.tip_states !== nothing && p.sample_states === nothing
         R = promote_type(_param_eltype(p.params), _param_eltype(p.u0))
         is_valid_timetree(tree) || return R(-Inf)
         t_end = Float64(p.t1 === nothing ? tree.max_tip_date : p.t1)
@@ -2854,8 +2879,8 @@ function tree_logpdf(p::_NativeStructuredCoalescentPrior, tree::TimeTree)
         end
         return _structured_coalescent_logpdf_2deme(
             R, tree.node_heights, tree, p.tip_states, traj_f, nothing,
-            (p.likelihood === :MASCOT || p.likelihood === :PL1),
-            p.min_substeps, p.step_size_res, p.min_y, true
+            (p.likelihood === :MASCOT || p.likelihood === :SC),
+            p.min_substeps, p.step_size_res, p.min_y, (p.likelihood !== :SC)
         )
     end
     is_valid_timetree(tree) || return -Inf
@@ -2948,15 +2973,16 @@ function tree_logpdf_and_height_gradient!(
             end
         end
         return val
-    elseif p isa ODEStructuredCoalescentPrior && p.ode_rhs! === _two_deme_sir_rhs! && p.fgy_fn === _two_deme_sir_fgy && p.likelihood !== :QL && p.tip_states !== nothing && p.sample_states === nothing
+    elseif p isa ODEStructuredCoalescentPrior && p.ode_rhs! === _two_deme_sir_rhs! && p.fgy_fn === _two_deme_sir_fgy && p.likelihood !== :QL && p.likelihood !== :PL1 && p.tip_states !== nothing && p.sample_states === nothing
         t_end = Float64(p.t1 === nothing ? tree.max_tip_date : p.t1)
         t_start = Float64(p.t0 < t_end ? p.t0 : (t_end - max(root_height(tree) * 1.25, 1.0)))
         traj_f = _get_two_deme_sir_flat_cached(p, t_start, t_end)
         nt = ntips(tree); ni = ninternal(tree); ntot = ntotal_nodes(tree)
         h_tips = tree.node_heights[1:nt]
         h_int = Float64[tree.node_heights[nt + i] for i in 1:ni]
-        is_m = (p.likelihood === :MASCOT || p.likelihood === :PL1)
-        f_fast2 = let p = p, tree = tree, traj_f = traj_f, h_tips = h_tips, nt = nt, ntot = ntot, is_m = is_m
+        is_m = (p.likelihood === :MASCOT || p.likelihood === :SC)
+        epb_2d = (p.likelihood !== :SC)
+        f_fast2 = let p = p, tree = tree, traj_f = traj_f, h_tips = h_tips, nt = nt, ntot = ntot, is_m = is_m, epb_2d = epb_2d
             function (hi::AbstractVector{D}) where {D<:Real}
                 h_full = Vector{D}(undef, ntot)
                 @inbounds for i in 1:nt; h_full[i] = D(h_tips[i]); end
@@ -2966,7 +2992,7 @@ function tree_logpdf_and_height_gradient!(
                 end
                 return _structured_coalescent_logpdf_2deme(
                     D, h_full, tree, p.tip_states, traj_f, nothing,
-                    is_m, p.min_substeps, p.step_size_res, p.min_y, true
+                    is_m, p.min_substeps, p.step_size_res, p.min_y, epb_2d
                 )
             end
         end
@@ -2998,15 +3024,33 @@ end
 function _structured_coalescent_height_grad!(
     grad_h::AbstractVector{Float64},
     tree::TimeTree,
-    S::Matrix{Float64},
+    S::AbstractMatrix{<:Real},
     traj::DemographicTrajectory;
     likelihood::Symbol = :PL2,
     min_substeps::Int = 4,
     step_size_res::Float64 = 2.0,
     min_y::Float64 = 1e-6,
     time_of_origin_boundary_condition::Bool = false,
-    enforce_pop_bound::Bool = true
+    enforce_pop_bound::Union{Nothing, Bool} = nothing,
+    finite_sample_F::Bool = false
 )::Float64
+    # Match exact integration backend: constant unbounded :PL2 uses analytical exponential
+    # propagation in structured_coalescent_logpdf, so differentiate that exact path via ForwardDiff;
+    # all RK4 trajectories (:PL2 bounded/time-varying, :MASCOT, :SC, :PL1) use exact discrete RK4 adjoint.
+    uses_const_exp = (traj.constant || length(traj.heights) == 1) && (likelihood === :PL2) &&
+                     (enforce_pop_bound === false) && !finite_sample_F
+    if !uses_const_exp && likelihood !== :QL && traj isa DemographicTrajectory{Float64}
+        return structured_coalescent_reverse_adjoint!(
+            grad_h, tree, S, traj;
+            likelihood = likelihood,
+            min_substeps = min_substeps,
+            step_size_res = step_size_res,
+            min_y = min_y,
+            time_of_origin_boundary_condition = time_of_origin_boundary_condition,
+            enforce_pop_bound = enforce_pop_bound,
+            finite_sample_F = finite_sample_F
+        )
+    end
     nt = ntips(tree)
     ni = ninternal(tree)
     ntot = ntotal_nodes(tree)
@@ -3016,7 +3060,7 @@ function _structured_coalescent_height_grad!(
     f_int = let tree = tree, S = S, traj = traj, h_tips = h_tips, nt = nt, ntot = ntot,
                 likelihood = likelihood, min_substeps = min_substeps,
                 step_size_res = step_size_res, min_y = min_y,
-                bc = time_of_origin_boundary_condition, epb = enforce_pop_bound
+                bc = time_of_origin_boundary_condition, epb = enforce_pop_bound, fsf = finite_sample_F
         function (hi::AbstractVector{D}) where {D<:Real}
             h_full = Vector{D}(undef, ntot)
             @inbounds for i in 1:nt
@@ -3032,7 +3076,8 @@ function _structured_coalescent_height_grad!(
                 step_size_res = step_size_res,
                 min_y = min_y,
                 time_of_origin_boundary_condition = bc,
-                enforce_pop_bound = epb
+                enforce_pop_bound = epb,
+                finite_sample_F = fsf
             )
         end
     end
@@ -3076,14 +3121,15 @@ Returns a `NamedTuple`:
 function structured_coalescent_ancestral_states(
     heights::AbstractVector{<:Real},
     tree::TimeTree,
-    sample_states::AbstractMatrix{Float64},
+    sample_states::AbstractMatrix{<:Real},
     traj::DemographicTrajectory;
     likelihood::Symbol = :PL2,
     min_substeps::Int = 4,
     step_size_res::Float64 = 2.0,
     min_y::Float64 = 1e-6,
     time_of_origin_boundary_condition::Bool = false,
-    enforce_pop_bound::Bool = true,
+    enforce_pop_bound::Union{Nothing, Bool} = nothing,
+    finite_sample_F::Bool = false,
     use_2deme_fast::Bool = true
 )
     ntot = ntotal_nodes(tree)
@@ -3097,6 +3143,7 @@ function structured_coalescent_ancestral_states(
         min_y = min_y,
         time_of_origin_boundary_condition = time_of_origin_boundary_condition,
         enforce_pop_bound = enforce_pop_bound,
+        finite_sample_F = finite_sample_F,
         use_2deme_fast = use_2deme_fast,
         node_probs_out = node_probs
     )))
@@ -3158,7 +3205,7 @@ function structured_coalescent_ancestral_states(
             root_probs = Float64[node_probs[r, k] for k in 1:m],
             demes = copy(p.demes)
         )
-    elseif p isa ODEStructuredCoalescentPrior && p.ode_rhs! === _two_deme_sir_rhs! && p.fgy_fn === _two_deme_sir_fgy && p.likelihood !== :QL && p.tip_states !== nothing && p.sample_states === nothing
+    elseif p isa ODEStructuredCoalescentPrior && p.ode_rhs! === _two_deme_sir_rhs! && p.fgy_fn === _two_deme_sir_fgy && p.likelihood !== :QL && p.likelihood !== :PL1 && p.tip_states !== nothing && p.sample_states === nothing
         node_probs = fill(NaN, ntot, 2)
         if !is_valid_timetree(tree)
             return (loglik = -Inf, node_probs = node_probs, root_probs = fill(NaN, 2), demes = copy(p.demes))
@@ -3172,8 +3219,8 @@ function structured_coalescent_ancestral_states(
         R = eltype(traj_f.Y1)
         ll = Float64(ForwardDiff.value(_structured_coalescent_logpdf_2deme(
             R, tree.node_heights, tree, p.tip_states, traj_f, nothing,
-            (p.likelihood === :MASCOT || p.likelihood === :PL1),
-            p.min_substeps, p.step_size_res, p.min_y, true;
+            (p.likelihood === :MASCOT || p.likelihood === :SC),
+            p.min_substeps, p.step_size_res, p.min_y, (p.likelihood !== :SC);
             node_probs_out = node_probs
         )))
         if !isfinite(ll)

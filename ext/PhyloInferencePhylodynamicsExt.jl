@@ -15,7 +15,9 @@ module PhyloInferencePhylodynamicsExt
 using PhyloInterfaces
 using PhyloInference
 using Phylodynamics
+using ForwardDiff
 using Random
+using Statistics
 
 # ------------------------------------------------------------------------------
 # 1. Bidirectional Tree Conversions (Constructors + Backwards-Compatible Aliases)
@@ -32,17 +34,21 @@ function _resolve_tip_states_from_timetree(
         length(tip_states) == nt || error("tip_states length ($(length(tip_states))) != ntips ($nt)")
         return Int.(tip_states)
     end
-    deme_map = demes === nothing ? nothing : Dict{String, Int}(String(d) => i for (i, d) in enumerate(demes))
+    deme_strs = demes === nothing ? nothing : String.(collect(demes))
+    deme_map = deme_strs === nothing ? nothing : Dict{String, Int}(d => i for (i, d) in enumerate(deme_strs))
     st = Vector{Int}(undef, nt)
+    missing_idx = Int[]
     for i in 1:nt
         raw = get(tree.node_metadata[i], "type", nothing)
         if raw === nothing
+            push!(missing_idx, i)
             st[i] = default_state
         elseif raw isa Integer
             st[i] = Int(raw)
         else
             meta_str = strip(string(raw))
             if isempty(meta_str)
+                push!(missing_idx, i)
                 st[i] = default_state
             elseif deme_map !== nothing && haskey(deme_map, meta_str)
                 st[i] = deme_map[meta_str]
@@ -50,6 +56,20 @@ function _resolve_tip_states_from_timetree(
                 parsed = tryparse(Int, meta_str)
                 st[i] = parsed !== nothing ? parsed : Phylodynamics.infer_tip_state(tree.tip_labels[i], meta_str)
             end
+        end
+    end
+    # General Phylodynamics.tips2states label-based resolution for tips lacking metadata
+    if !isempty(missing_idx) && deme_map !== nothing && !isempty(deme_map)
+        try
+            ts_res = Phylodynamics.tips2states(String[tree.tip_labels[i] for i in missing_idx])
+            for (j, i) in enumerate(missing_idx)
+                lbl_d = ts_res.tipstates[j]
+                if haskey(deme_map, lbl_d)
+                    st[i] = deme_map[lbl_d]
+                end
+            end
+        catch
+            # Keep default_state when tip labels do not encode deme names
         end
     end
     return st
@@ -389,18 +409,26 @@ end
 # 4. Memoized StructuredCoalescentPrior (Catalyst / MTK / ModelFGY)
 # ------------------------------------------------------------------------------
 
-function _to_param_dict(x::AbstractDict)::Dict{String, Float64}
-    return Dict{String, Float64}(String(k) => Float64(v) for (k, v) in x)
+function _to_param_dict(x::AbstractDict)
+    T = Float64
+    for (_, v) in x
+        T = promote_type(T, typeof(v))
+    end
+    return Dict{String, T}(String(k) => T(v) for (k, v) in x)
 end
 
-function _to_param_dict(x::NamedTuple)::Dict{String, Float64}
-    return Dict{String, Float64}(String(k) => Float64(v) for (k, v) in pairs(x))
+function _to_param_dict(x::NamedTuple)
+    T = Float64
+    for (_, v) in pairs(x)
+        T = promote_type(T, typeof(v))
+    end
+    return Dict{String, T}(String(k) => T(v) for (k, v) in pairs(x))
 end
 
-struct _PhyloDynStructuredCoalescentPrior{DM} <: PhyloInference.AbstractStructuredCoalescentPrior
+struct _PhyloDynStructuredCoalescentPrior{T<:Real, DM} <: PhyloInference.AbstractStructuredCoalescentPrior
     demographic_process::DM
-    theta::Dict{String, Float64}
-    x0::Union{Nothing, Dict{String, Float64}}
+    theta::Dict{String, T}
+    x0::Union{Nothing, Dict{String, T}}
     demes::Vector{String}
     tip_states::Union{Nothing, Vector{Int}}
     sample_states::Union{Nothing, Matrix{Float64}}
@@ -414,7 +442,7 @@ struct _PhyloDynStructuredCoalescentPrior{DM} <: PhyloInference.AbstractStructur
     traj_cache::Base.RefValue{Union{Nothing, Tuple{Float64, PhyloInference.DemographicTrajectory{Float64}}}}
 end
 
-PhyloInference.supports_ad_params(::_PhyloDynStructuredCoalescentPrior) = false
+PhyloInference.supports_ad_params(p::_PhyloDynStructuredCoalescentPrior) = p.differentiable_ode
 
 """
     StructuredCoalescentPrior(demographic_process, theta;
@@ -424,10 +452,11 @@ PhyloInference.supports_ad_params(::_PhyloDynStructuredCoalescentPrior) = false
                               timeOfOriginBoundaryCondition = false,
                               differentiable_ode = true, min_substeps = 4)
 
-First-class `AbstractStructuredCoalescentPrior` wrapping a `Phylodynamics`
-`build_demographic_process` callable (from `Catalyst.jl`, `ModelingToolkit.jl`,
-or `ModelFGY`). Accepts either `Dict` (string or `Symbol` keys) or `NamedTuple`
-for `theta` and `x0`, and caches the solved ODE trajectory per `max_tip_date`
+First-class `ForwardDiff`-differentiable `AbstractStructuredCoalescentPrior` wrapping a
+`Phylodynamics` `build_demographic_process` callable (from `Catalyst.jl`,
+`ModelingToolkit.jl`, or `ModelFGY`). Accepts either `Dict` (string or `Symbol` keys)
+or `NamedTuple` for `theta` and `x0`, preserves `ForwardDiff.Dual` numbers end-to-end
+for HMC/NUTS parameter inference, and caches `Float64` ODE trajectories per `max_tip_date`
 so pure tree/substitution MCMC proposals avoid redundant ODE integrations.
 """
 function PhyloInference.StructuredCoalescentPrior(
@@ -444,11 +473,14 @@ function PhyloInference.StructuredCoalescentPrior(
     differentiable_ode::Bool = true,
     min_substeps::Int = 4
 )
-    th = _to_param_dict(theta)
-    x0_d = x0 === nothing ? nothing : _to_param_dict(x0)
+    th_raw = _to_param_dict(theta)
+    x0_raw = x0 === nothing ? nothing : _to_param_dict(x0)
+    T = promote_type(Float64, valtype(th_raw), x0_raw === nothing ? Float64 : valtype(x0_raw))
+    th = T === valtype(th_raw) ? th_raw : Dict{String, T}(k => T(v) for (k, v) in th_raw)
+    x0_d = x0_raw === nothing ? nothing : (T === valtype(x0_raw) ? x0_raw : Dict{String, T}(k => T(v) for (k, v) in x0_raw))
     ts = tip_states === nothing ? nothing : Int.(tip_states)
     ss = sample_states === nothing ? nothing : Float64.(sample_states)
-    return _PhyloDynStructuredCoalescentPrior(
+    return _PhyloDynStructuredCoalescentPrior{T, typeof(demographic_process)}(
         demographic_process, th, x0_d, String.(collect(demes)), ts, ss,
         Float64(t0), res, likelihood, timeOfOriginBoundaryCondition,
         differentiable_ode, min_substeps,
@@ -457,7 +489,7 @@ function PhyloInference.StructuredCoalescentPrior(
 end
 
 function _phylodyn_cached_traj(
-    p::_PhyloDynStructuredCoalescentPrior,
+    p::_PhyloDynStructuredCoalescentPrior{Float64},
     t_end::Float64
 )::PhyloInference.DemographicTrajectory{Float64}
     lock(p.traj_cache_lock) do
@@ -472,8 +504,16 @@ function _phylodyn_cached_traj(
     end
 end
 
-function PhyloInference.tree_logpdf(p::_PhyloDynStructuredCoalescentPrior, tree::PhyloInference.TimeTree)
-    PhyloInference.is_valid_timetree(tree) || return -Inf
+function _phylodyn_cached_traj(
+    p::_PhyloDynStructuredCoalescentPrior{T},
+    t_end::Float64
+) where {T<:Real}
+    tfgy = p.demographic_process(p.theta, p.x0, p.t0, t_end; res = p.res)
+    return PhyloInference.to_demographic_trajectory(tfgy)
+end
+
+function PhyloInference.tree_logpdf(p::_PhyloDynStructuredCoalescentPrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
+    PhyloInference.is_valid_timetree(tree) || return T(-Inf)
     if p.differentiable_ode
         traj = _phylodyn_cached_traj(p, tree.max_tip_date)
         S = PhyloInference._normalize_sample_states(
@@ -486,7 +526,7 @@ function PhyloInference.tree_logpdf(p::_PhyloDynStructuredCoalescentPrior, tree:
             min_substeps = p.min_substeps,
             time_of_origin_boundary_condition = p.timeOfOriginBoundaryCondition
         )
-        return isfinite(ll) ? Float64(ll) : -Inf
+        return isfinite(ForwardDiff.value(ll)) ? ll : T(-Inf)
     end
     bdt = Phylodynamics.DatedTree(
         tree;
@@ -504,14 +544,18 @@ function PhyloInference.tree_logpdf(p::_PhyloDynStructuredCoalescentPrior, tree:
         timeOfOriginBoundaryCondition = p.timeOfOriginBoundaryCondition,
         likelihood = p.likelihood
     )
-    return isfinite(ll) ? Float64(ll) : -Inf
+    return isfinite(ForwardDiff.value(ll)) ? T(ll) : T(-Inf)
 end
+
+PhyloInference.supports_tree_hmc(p::_PhyloDynStructuredCoalescentPrior) = p.differentiable_ode
 
 function PhyloInference.tree_logpdf_and_height_gradient!(
     grad_h::AbstractVector{Float64},
     p::_PhyloDynStructuredCoalescentPrior,
     tree::PhyloInference.TimeTree
 )::Float64
+    p.differentiable_ode ||
+        throw(ArgumentError("tree_logpdf_and_height_gradient! requires differentiable_ode = true so value and gradient use the same structured-coalescent backend"))
     PhyloInference.is_valid_timetree(tree) || return -Inf
     traj = _phylodyn_cached_traj(p, tree.max_tip_date)
     S = PhyloInference._normalize_sample_states(
@@ -530,6 +574,10 @@ end
 # 5. AD-Differentiable GLCT Phase-Type Structured Coalescent Prior
 # ------------------------------------------------------------------------------
 
+const _GLCT_CACHE_LOCK = ReentrantLock()
+const _GLCT_CACHE = Dict{UInt64, Tuple{Phylodynamics.TFGY{Float64}, PhyloInference.DemographicTrajectory{Float64}}}()
+const _GLCT_CACHE_MAX = 64
+
 struct _GLCTCoalescentPrior{T<:Real, TS<:Real} <: PhyloInference.AbstractStructuredCoalescentPrior
     spec::Phylodynamics.PhaseTypeSpec{TS}
     beta0::T
@@ -546,6 +594,11 @@ struct _GLCTCoalescentPrior{T<:Real, TS<:Real} <: PhyloInference.AbstractStructu
     min_substeps::Int
     time_of_origin_boundary_condition::Bool
     sample_states::Union{Nothing, Matrix{Float64}}
+    mu_nat::T
+    Lambda_dem::T
+    seasonal_amp::T
+    seasonal_omega::Float64
+    finite_sample_F::Bool
 end
 
 PhyloInference.supports_ad_params(::_GLCTCoalescentPrior) = true
@@ -554,13 +607,22 @@ PhyloInference.supports_ad_params(::_GLCTCoalescentPrior) = true
     GLCTCoalescentPrior(spec::PhaseTypeSpec, beta0::Real, N_pop::Real;
                         I0 = 1.0, u0_S = nothing, u0_Y = nothing, u0_R = 0.0,
                         t0 = 0.0, seed = :stable, sis = false, res = 400,
-                        likelihood = :PL2, min_substeps = 4,
+                        likelihood = :SC, min_substeps = 4,
                         time_of_origin_boundary_condition = false,
-                        sample_states = nothing)
+                        sample_states = nothing, mu_nat = 0.0, Lambda_dem = 0.0,
+                        seasonal_amp = 0.0, seasonal_omega = 2π / 365.0,
+                        finite_sample_F = true)
 
 `ForwardDiff`-differentiable non-exponential infectious period structured coalescent
 tree prior backed by `Phylodynamics.solve_glct_tfgy`. Supports both parameter AD
 and analytical/AD internal-node height gradients inside `@phylomodel` / `NUTSOperator`.
+
+Matches `Phylodynamics.glct_sc_loglik`:
+- When `seed === :stable`, solves `r = exact_growth_rate(spec, beta0; mu = mu_nat, S0_frac = ...)`
+  before computing `stable_stage_distribution(spec, r; mu = mu_nat)`.
+- When `sample_states === nothing`, constructs prevalence-weighted unobserved-stage
+  tip state probabilities proportional to `Y(t_tip) / sum(Y(t_tip))`.
+- Caches `Float64` ODE trajectories across tree/sequence-only MCMC moves.
 """
 function PhyloInference.GLCTCoalescentPrior(
     spec::Phylodynamics.PhaseTypeSpec{TS},
@@ -574,13 +636,20 @@ function PhyloInference.GLCTCoalescentPrior(
     seed::Symbol = :stable,
     sis::Bool = false,
     res::Int = 400,
-    likelihood::Symbol = :PL2,
+    likelihood::Symbol = :SC,
     min_substeps::Int = 4,
     time_of_origin_boundary_condition::Bool = false,
-    sample_states::Union{Nothing, AbstractMatrix{<:Real}} = nothing
+    sample_states::Union{Nothing, AbstractMatrix{<:Real}} = nothing,
+    mu_nat::Real = 0.0,
+    Lambda_dem::Real = 0.0,
+    seasonal_amp::Real = 0.0,
+    seasonal_omega::Real = 2π / 365.0,
+    finite_sample_F::Bool = true
 ) where {TS<:Real}
+    seed in (:stable, :entry) || throw(ArgumentError("seed must be :stable or :entry (got :$seed)"))
     T = promote_type(
         Float64, TS, typeof(beta0), typeof(N_pop), typeof(I0), typeof(u0_R),
+        typeof(mu_nat), typeof(Lambda_dem), typeof(seasonal_amp),
         u0_S === nothing ? Float64 : typeof(u0_S),
         u0_Y === nothing ? Float64 : eltype(u0_Y)
     )
@@ -590,47 +659,82 @@ function PhyloInference.GLCTCoalescentPrior(
         u0_Y === nothing ? nothing : Vector{T}(u0_Y),
         T(u0_R), Float64(t0), seed, sis, res, likelihood,
         min_substeps, time_of_origin_boundary_condition,
-        sample_states === nothing ? nothing : Float64.(sample_states)
+        sample_states === nothing ? nothing : Float64.(sample_states),
+        T(mu_nat), T(Lambda_dem), T(seasonal_amp), Float64(seasonal_omega),
+        finite_sample_F
     )
 end
 
-function _glct_trajectory(p::_GLCTCoalescentPrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
-    m = Phylodynamics.nstages(p.spec)
+function _glct_cache_key(p::_GLCTCoalescentPrior{Float64, Float64}, t_start::Float64, t_end::Float64)::UInt64
+    h = hash(p.spec.alpha)
+    h = hash(p.spec.A, h)
+    h = hash(p.spec.beta_rel, h)
+    h = hash((p.beta0, p.N_pop, p.I0, p.u0_S, p.u0_Y, p.u0_R, t_start, t_end, p.seed, p.sis, p.res,
+              p.mu_nat, p.Lambda_dem, p.seasonal_amp, p.seasonal_omega), h)
+    return h
+end
+
+function _glct_tfgy_and_trajectory(p::_GLCTCoalescentPrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
+    t_end = tree.max_tip_date
+    t_start = p.t0 < t_end ? p.t0 : (t_end - max(PhyloInference.root_height(tree) * 1.25, 1.0))
+    if T === Float64 && p.spec isa Phylodynamics.PhaseTypeSpec{Float64}
+        key = _glct_cache_key(p, t_start, t_end)
+        cached = lock(_GLCT_CACHE_LOCK) do
+            get(_GLCT_CACHE, key, nothing)
+        end
+        cached !== nothing && return cached
+    end
     u0_Y = if p.u0_Y !== nothing
         p.u0_Y
     elseif p.seed === :entry
         p.I0 .* T.(p.spec.alpha)
     else
-        p.I0 .* T.(Phylodynamics.stable_stage_distribution(p.spec, p.beta0))
+        S0_frac_est = p.u0_S === nothing ? (p.N_pop - p.I0 - p.u0_R) / p.N_pop : p.u0_S / p.N_pop
+        r_est = Phylodynamics.exact_growth_rate(p.spec, p.beta0; mu = p.mu_nat, S0_frac = S0_frac_est)
+        v = Phylodynamics.stable_stage_distribution(p.spec, r_est; mu = p.mu_nat)
+        p.I0 .* T.(v)
     end
     u0_S = p.u0_S === nothing ? max(T(1e-6), p.N_pop - sum(u0_Y) - p.u0_R) : p.u0_S
-    t_end = tree.max_tip_date
-    t_start = p.t0 < t_end ? p.t0 : (t_end - max(PhyloInference.root_height(tree) * 1.25, 1.0))
     tfgy = Phylodynamics.solve_glct_tfgy(
         p.spec, p.beta0, p.N_pop, u0_S, u0_Y, p.u0_R, (t_start, t_end);
+        mu_nat = p.mu_nat, Lambda_dem = p.Lambda_dem,
+        seasonal_amp = p.seasonal_amp, seasonal_omega = p.seasonal_omega,
         sis = p.sis, res = p.res
     )
-    return PhyloInference.to_demographic_trajectory(tfgy)
+    traj = PhyloInference.to_demographic_trajectory(tfgy)
+    if T === Float64 && p.spec isa Phylodynamics.PhaseTypeSpec{Float64}
+        key = _glct_cache_key(p, t_start, t_end)
+        lock(_GLCT_CACHE_LOCK) do
+            length(_GLCT_CACHE) >= _GLCT_CACHE_MAX && empty!(_GLCT_CACHE)
+            _GLCT_CACHE[key] = (tfgy, traj)
+        end
+    end
+    return (tfgy, traj)
 end
 
-function _glct_sample_states(p::_GLCTCoalescentPrior, tree::PhyloInference.TimeTree, m::Int)::Matrix{Float64}
-    nt = PhyloInference.ntips(tree)
+function _glct_sample_states(p::_GLCTCoalescentPrior, tree::PhyloInference.TimeTree, tfgy::Phylodynamics.TFGY)
     if p.sample_states !== nothing
         return p.sample_states
     end
-    # Unobserved infectious stages: uniform stage sampling probability across the m stages
-    return fill(1.0 / m, nt, m)
+    nt = PhyloInference.ntips(tree)
+    tip_times = Vector{Float64}(undef, nt)
+    max_td = tree.max_tip_date
+    @inbounds for i in 1:nt
+        tip_times[i] = max_td - tree.node_heights[i]
+    end
+    return Phylodynamics._glct_tip_sample_states(tfgy, tip_times)
 end
 
 function PhyloInference.tree_logpdf(p::_GLCTCoalescentPrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
     PhyloInference.is_valid_timetree(tree) || return T(-Inf)
-    traj = _glct_trajectory(p, tree)
-    S = _glct_sample_states(p, tree, PhyloInference.ndemes(traj))
+    tfgy, traj = _glct_tfgy_and_trajectory(p, tree)
+    S = _glct_sample_states(p, tree, tfgy)
     return PhyloInference.structured_coalescent_logpdf(
         tree.node_heights, tree, S, traj;
         likelihood = p.likelihood,
         min_substeps = p.min_substeps,
-        time_of_origin_boundary_condition = p.time_of_origin_boundary_condition
+        time_of_origin_boundary_condition = p.time_of_origin_boundary_condition,
+        finite_sample_F = p.finite_sample_F
     )
 end
 
@@ -640,14 +744,30 @@ function PhyloInference.tree_logpdf_and_height_gradient!(
     tree::PhyloInference.TimeTree
 )::Float64
     PhyloInference.is_valid_timetree(tree) || return -Inf
-    traj = _glct_trajectory(p, tree)
-    S = _glct_sample_states(p, tree, PhyloInference.ndemes(traj))
-    return PhyloInference._structured_coalescent_height_grad!(
+    tfgy, traj = _glct_tfgy_and_trajectory(p, tree)
+    S = _glct_sample_states(p, tree, tfgy)
+    r_idx = PhyloInference.root_node(tree)
+    g_root_before = grad_h[r_idx]
+    ll = PhyloInference._structured_coalescent_height_grad!(
         grad_h, tree, S, traj;
         likelihood = p.likelihood,
         min_substeps = p.min_substeps,
-        time_of_origin_boundary_condition = p.time_of_origin_boundary_condition
+        time_of_origin_boundary_condition = p.time_of_origin_boundary_condition,
+        finite_sample_F = p.finite_sample_F
     )
+    # When fallback t_start = t_end - max(1.25 * h_r, 1.0) depends on root height h_r,
+    # include the exact chain-rule contribution (-1.25 * ∂ℓ/∂t_start) via central FD on h_r.
+    if isfinite(ll) && p.t0 >= tree.max_tip_date && PhyloInference.root_height(tree) > 0.8
+        eps_r = 1e-5
+        tr_p = copy(tree); tr_p.node_heights[r_idx] += eps_r; PhyloInference.sync_branch_lengths!(tr_p)
+        tr_m = copy(tree); tr_m.node_heights[r_idx] -= eps_r; PhyloInference.sync_branch_lengths!(tr_m)
+        lp_r = PhyloInference.tree_logpdf(p, tr_p)
+        lm_r = PhyloInference.tree_logpdf(p, tr_m)
+        if isfinite(lp_r) && isfinite(lm_r)
+            grad_h[r_idx] = g_root_before + (lp_r - lm_r) / (2.0 * eps_r)
+        end
+    end
+    return ll
 end
 
 # ------------------------------------------------------------------------------
@@ -660,24 +780,30 @@ struct _SAASIPrior{T<:Real} <: PhyloInference.AbstractTreePrior
     lambda::Vector{T}
     mu::Vector{T}
     psi::Vector{T}
-    root_prior::Vector{Float64}
-    rho::Union{Nothing, Vector{Float64}}
+    root_prior::Vector{T}
+    rho::Union{Nothing, Vector{T}}
     tip_states::Union{Nothing, Vector{Int}}
     oriented::Bool
     condition_survival::Bool
+    use_rho_at_tips::Bool
 end
 
 PhyloInference.supports_ad_params(::_SAASIPrior) = true
+PhyloInference.supports_tree_hmc(::_SAASIPrior) = true
 
 """
     SAASIPrior(params::SAASIParams, Q::AbstractMatrix; tip_states = nothing,
-               rho = nothing, oriented = false, condition_survival = false)
+               rho = nothing, oriented = false, condition_survival = false,
+               use_rho_at_tips = false)
     SAASIPrior(states, Q, lambda, mu, psi; root_prior = nothing, tip_states = nothing,
-               rho = nothing, oriented = false, condition_survival = false)
+               rho = nothing, oriented = false, condition_survival = false,
+               use_rho_at_tips = false)
 
 `ForwardDiff`-differentiable Multi-Type Birth-Death-Sampling (MTBD / SAASI)
 tree prior wrapping `Phylodynamics.saasi_loglik` for joint sequence + sampling-aware
-phylogeographic inference inside `@phylomodel`.
+phylogeographic inference inside `@phylomodel` (differentiable w.r.t. `Q`, `lambda`,
+`mu`, `psi`, `root_prior`, and `rho`). Set `use_rho_at_tips = true` to match
+`MTBDPrior`'s contemporaneous tip-weight convention (`ρ` at `h ≈ 0` tips when `ρ > 0`).
 """
 function PhyloInference.SAASIPrior(
     states::AbstractVector{<:AbstractString},
@@ -689,11 +815,16 @@ function PhyloInference.SAASIPrior(
     rho::Union{Nothing, AbstractVector{<:Real}} = nothing,
     tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
     oriented::Bool = false,
-    condition_survival::Bool = false
+    condition_survival::Bool = false,
+    use_rho_at_tips::Bool = false
 )
     m = length(states)
-    T = promote_type(Float64, eltype(Q), eltype(lambda), eltype(mu), eltype(psi))
-    rp = root_prior === nothing ? fill(1.0 / m, m) : Float64.(collect(root_prior))
+    T = promote_type(
+        Float64, eltype(Q), eltype(lambda), eltype(mu), eltype(psi),
+        root_prior === nothing ? Float64 : eltype(root_prior),
+        rho === nothing ? Float64 : eltype(rho)
+    )
+    rp = root_prior === nothing ? fill(T(1.0 / m), m) : Vector{T}(collect(root_prior))
     return _SAASIPrior{T}(
         String.(collect(states)),
         Matrix{T}(Q),
@@ -701,10 +832,11 @@ function PhyloInference.SAASIPrior(
         Vector{T}(mu),
         Vector{T}(psi),
         rp,
-        rho === nothing ? nothing : Float64.(collect(rho)),
+        rho === nothing ? nothing : Vector{T}(collect(rho)),
         tip_states === nothing ? nothing : Int.(collect(tip_states)),
         oriented,
-        condition_survival
+        condition_survival,
+        use_rho_at_tips
     )
 end
 
@@ -714,7 +846,8 @@ function PhyloInference.SAASIPrior(
     rho::Union{Nothing, AbstractVector{<:Real}} = nothing,
     tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
     oriented::Bool = false,
-    condition_survival::Bool = false
+    condition_survival::Bool = false,
+    use_rho_at_tips::Bool = false
 )
     return PhyloInference.SAASIPrior(
         params.states, Q, params.lambda, params.mu, params.psi;
@@ -722,19 +855,193 @@ function PhyloInference.SAASIPrior(
         rho = rho,
         tip_states = tip_states,
         oriented = oriented,
-        condition_survival = condition_survival
+        condition_survival = condition_survival,
+        use_rho_at_tips = use_rho_at_tips
     )
 end
 
 function PhyloInference.tree_logpdf(p::_SAASIPrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
     PhyloInference.is_valid_timetree(tree) || return T(-Inf)
-    pt = Phylodynamics.PhyloTree(tree; tip_states = p.tip_states, demes = p.states)
-    return Phylodynamics.saasi_loglik(
-        pt, p.Q, p.lambda, p.mu, p.psi;
-        root_prior = p.root_prior,
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
+    m = length(p.lambda)
+    lam_mat = zeros(T, m, m)
+    @inbounds for i in 1:m
+        lam_mat[i, i] = p.lambda[i]
+    end
+    return Phylodynamics.mtbd_loglik_arrays(
+        tree.parent, tree.children, tree.node_heights, t_states,
+        lam_mat, p.Q, p.mu, p.psi;
         rho = p.rho,
+        root_prior = p.root_prior,
         oriented = p.oriented,
-        condition_survival = p.condition_survival
+        condition_survival = p.condition_survival,
+        use_rho_at_tips = p.use_rho_at_tips
+    )
+end
+
+function PhyloInference.tree_logpdf_and_height_gradient!(
+    grad_h::AbstractVector{Float64},
+    p::_SAASIPrior,
+    tree::PhyloInference.TimeTree
+)::Float64
+    PhyloInference.is_valid_timetree(tree) || return -Inf
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
+    m = length(p.lambda)
+    lam_mat = zeros(Float64, m, m)
+    @inbounds for i in 1:m
+        lam_mat[i, i] = Float64(ForwardDiff.value(p.lambda[i]))
+    end
+    Qf = Float64[Float64(ForwardDiff.value(x)) for x in p.Q]
+    muf = Float64[Float64(ForwardDiff.value(x)) for x in p.mu]
+    psif = Float64[Float64(ForwardDiff.value(x)) for x in p.psi]
+    rhof = p.rho === nothing ? nothing : Float64[Float64(ForwardDiff.value(x)) for x in p.rho]
+    rpf = Float64[Float64(ForwardDiff.value(x)) for x in p.root_prior]
+    return Phylodynamics.mtbd_loglik_and_height_grad!(
+        grad_h, tree.parent, tree.children, tree.node_heights, t_states,
+        lam_mat, Qf, muf, psif;
+        rho = rhof,
+        root_prior = rpf,
+        oriented = p.oriented,
+        condition_survival = p.condition_survival,
+        use_rho_at_tips = p.use_rho_at_tips
+    )
+end
+
+# ------------------------------------------------------------------------------
+# 6b. General Cross-Deme AD-Native MTBDPrior with Exact O(N) Height Gradients
+# ------------------------------------------------------------------------------
+
+struct _MTBDPrior{T<:Real} <: PhyloInference.AbstractTreePrior
+    states::Vector{String}
+    lambda::Matrix{T}
+    Q::Matrix{T}
+    mu::Vector{T}
+    psi::Vector{T}
+    rho::Vector{T}
+    root_prior::Vector{T}
+    tip_states::Union{Nothing, Vector{Int}}
+    oriented::Bool
+    condition_survival::Bool
+    contemporaneous_tol::Float64
+end
+
+PhyloInference.supports_ad_params(::_MTBDPrior) = true
+PhyloInference.supports_tree_hmc(::_MTBDPrior) = true
+
+"""
+    MTBDPrior(states, lambda, Q, mu, psi; rho = nothing, root_prior = nothing,
+              tip_states = nothing, oriented = false, condition_survival = false,
+              contemporaneous_tol = 1e-9)
+    MTBDPrior(params::MTBDParams; tip_states = nothing, oriented = false,
+              condition_survival = false, contemporaneous_tol = 1e-9)
+
+`TimeTree`-native, `ForwardDiff`-differentiable Multi-Type Birth-Death-Migration-Sampling
+(MTBD) tree prior supporting general within-deme (`lambda[i,i]`) and cross-deme
+(`lambda[i,j]`) transmission, per-lineage migration `Q`, natural death `mu`, continuous
+sampling `psi`, and contemporaneous sampling `rho`, with exact \$O(N)\$ analytical
+adjoint internal-node height gradients for `NUTSOperator(include_trees = true)`.
+"""
+function PhyloInference.MTBDPrior(
+    states::AbstractVector{<:AbstractString},
+    lambda::AbstractMatrix{<:Real},
+    Q::AbstractMatrix{<:Real},
+    mu::AbstractVector{<:Real},
+    psi::AbstractVector{<:Real};
+    rho::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    root_prior::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
+    oriented::Bool = false,
+    condition_survival::Bool = false,
+    contemporaneous_tol::Float64 = 1e-9
+)
+    m = length(states)
+    size(lambda) == (m, m) || throw(DimensionMismatch("lambda must be $m × $m"))
+    size(Q) == (m, m) || throw(DimensionMismatch("Q must be $m × $m"))
+    T = promote_type(
+        Float64, eltype(lambda), eltype(Q), eltype(mu), eltype(psi),
+        rho === nothing ? Float64 : eltype(rho),
+        root_prior === nothing ? Float64 : eltype(root_prior)
+    )
+    Qm = Matrix{T}(Q)
+    @inbounds for i in 1:m
+        rs = zero(T)
+        for j in 1:m
+            j != i && (rs += Qm[i, j])
+        end
+        Qm[i, i] = -rs
+    end
+    rhov = rho === nothing ? zeros(T, m) : Vector{T}(collect(rho))
+    rpv = root_prior === nothing ? fill(T(1.0 / m), m) : Vector{T}(collect(root_prior))
+    return _MTBDPrior{T}(
+        String.(collect(states)),
+        Matrix{T}(lambda),
+        Qm,
+        Vector{T}(collect(mu)),
+        Vector{T}(collect(psi)),
+        rhov,
+        rpv,
+        tip_states === nothing ? nothing : Int.(collect(tip_states)),
+        oriented,
+        condition_survival,
+        Float64(contemporaneous_tol)
+    )
+end
+
+function PhyloInference.MTBDPrior(
+    params::Phylodynamics.MTBDParams;
+    tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
+    oriented::Bool = false,
+    condition_survival::Bool = false,
+    contemporaneous_tol::Float64 = 1e-9
+)
+    return PhyloInference.MTBDPrior(
+        params.states, params.lambda, params.Q, params.mu, params.psi;
+        rho = params.rho,
+        root_prior = params.root_prior,
+        tip_states = tip_states,
+        oriented = oriented,
+        condition_survival = condition_survival,
+        contemporaneous_tol = contemporaneous_tol
+    )
+end
+
+function PhyloInference.tree_logpdf(p::_MTBDPrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
+    PhyloInference.is_valid_timetree(tree) || return T(-Inf)
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
+    return Phylodynamics.mtbd_loglik_arrays(
+        tree.parent, tree.children, tree.node_heights, t_states,
+        p.lambda, p.Q, p.mu, p.psi;
+        rho = p.rho,
+        root_prior = p.root_prior,
+        oriented = p.oriented,
+        condition_survival = p.condition_survival,
+        contemporaneous_tol = p.contemporaneous_tol,
+        use_rho_at_tips = true
+    )
+end
+
+function PhyloInference.tree_logpdf_and_height_gradient!(
+    grad_h::AbstractVector{Float64},
+    p::_MTBDPrior,
+    tree::PhyloInference.TimeTree
+)::Float64
+    PhyloInference.is_valid_timetree(tree) || return -Inf
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
+    lamf = Float64[Float64(ForwardDiff.value(x)) for x in p.lambda]
+    Qf = Float64[Float64(ForwardDiff.value(x)) for x in p.Q]
+    muf = Float64[Float64(ForwardDiff.value(x)) for x in p.mu]
+    psif = Float64[Float64(ForwardDiff.value(x)) for x in p.psi]
+    rhof = Float64[Float64(ForwardDiff.value(x)) for x in p.rho]
+    rpf = Float64[Float64(ForwardDiff.value(x)) for x in p.root_prior]
+    return Phylodynamics.mtbd_loglik_and_height_grad!(
+        grad_h, tree.parent, tree.children, tree.node_heights, t_states,
+        lamf, Qf, muf, psif;
+        rho = rhof,
+        root_prior = rpf,
+        oriented = p.oriented,
+        condition_survival = p.condition_survival,
+        contemporaneous_tol = p.contemporaneous_tol,
+        use_rho_at_tips = true
     )
 end
 
@@ -744,6 +1051,20 @@ end
 #    - SCMGPSurrogatePrior (deterministic Volz SC surrogate with memoized ODE)
 #    - MGPPrior (dual-fidelity SC surrogate + seeded exact particle filter)
 # ------------------------------------------------------------------------------
+
+const _TIMETREE_MGP_CACHE_LOCK = ReentrantLock()
+struct _TimeTreeMGPCacheEntry
+    parent::Vector{Int}
+    heights::Vector{Float64}
+    max_tip_date::Float64
+    origin::Float64
+    tf::Float64
+    tip_demes::Union{Nothing, Vector{Int}}
+    sa_tol::Float64
+    mgp::Phylodynamics.MGPTree
+end
+const _TIMETREE_MGP_CACHE = Dict{UInt64, _TimeTreeMGPCacheEntry}()
+const _TIMETREE_MGP_CACHE_MAX = 32
 
 function _timetree_to_mgp(
     tree::PhyloInference.TimeTree,
@@ -759,13 +1080,26 @@ function _timetree_to_mgp(
     t0 = tf - origin
     t_root = max_td - PhyloInference.root_height(tree)
     (t_root > t0 + 1e-12) || return nothing
+
+    key = hash(tree.parent, hash(tree.node_heights, hash((max_td, origin, tf, tip_demes, sa_tol))))
+    cached = lock(_TIMETREE_MGP_CACHE_LOCK) do
+        e = get(_TIMETREE_MGP_CACHE, key, nothing)
+        if e !== nothing &&
+           e.max_tip_date == max_td && e.origin == origin && e.tf == tf && e.sa_tol == sa_tol &&
+           e.parent == tree.parent && e.heights == tree.node_heights && e.tip_demes == tip_demes
+            return e.mgp
+        end
+        return nothing
+    end
+    cached !== nothing && return cached
+
     nt = PhyloInference.ntips(tree)
     ntot = PhyloInference.ntotal_nodes(tree)
     ntimes = Vector{Float64}(undef, ntot)
     @inbounds for u in 1:ntot
         ntimes[u] = max_td - tree.node_heights[u]
     end
-    return Phylodynamics.mgp_tree_from_arrays(
+    mgp = Phylodynamics.mgp_tree_from_arrays(
         tree.parent, tree.children, ntimes;
         t0 = t0,
         tf = tf,
@@ -775,6 +1109,17 @@ function _timetree_to_mgp(
         sa_tol = sa_tol,
         strict_bounds = true
     )
+    if mgp !== nothing
+        entry = _TimeTreeMGPCacheEntry(
+            copy(tree.parent), copy(tree.node_heights), max_td, origin, tf,
+            tip_demes === nothing ? nothing : copy(tip_demes), sa_tol, mgp
+        )
+        lock(_TIMETREE_MGP_CACHE_LOCK) do
+            length(_TIMETREE_MGP_CACHE) >= _TIMETREE_MGP_CACHE_MAX && empty!(_TIMETREE_MGP_CACHE)
+            _TIMETREE_MGP_CACHE[key] = entry
+        end
+    end
+    return mgp
 end
 
 function _normalize_mgp_tip_demes(
@@ -848,14 +1193,52 @@ end
 struct _SCDemoCacheEntry
     ok::Bool
     Lambda_samp::Float64
-    ws::Phylodynamics.SCSurrogateWorkspace
-end
-
-struct _SCMGPSurrogatePrior{SK, RP, CD} <: PhyloInference.AbstractTreePrior
-    model::Phylodynamics.StochasticPhyloModel
     u0_f::Vector{Float64}
     pv_f::Vector{Float64}
     origin::Float64
+    tf::Float64
+    n_grid::Int
+    skyline_key::UInt64
+    ws::Phylodynamics.SCSurrogateWorkspace
+end
+
+const _SC_DEMO_GLOBAL_LOCK = ReentrantLock()
+const _SC_DEMO_GLOBAL_CACHE = Dict{UInt64, _SCDemoCacheEntry}()
+const _SC_DEMO_GLOBAL_CACHE_MAX = 64
+
+@inline function _skyline_cache_key(skyline)::UInt64
+    skyline === nothing && return UInt64(0)
+    return hash(skyline.change_times, hash(skyline.epoch_params))
+end
+
+"""
+    PhyloInference.TimeTree(mgp::Phylodynamics.MGPTree; default_state = 1) -> TimeTree
+
+Convert a single-root `Phylodynamics.MGPTree` back into a `PhyloInference.TimeTree`
+via `Phylodynamics.PhyloTree(mgp)`, preserving calendar times, tip labels, and
+deme annotations.
+"""
+function PhyloInference.TimeTree(mgp::Phylodynamics.MGPTree; default_state::Int = 1)
+    return PhyloInference.TimeTree(Phylodynamics.PhyloTree(mgp; default_state = default_state))
+end
+
+@inline function _sc_demo_cache_key(
+    model::Phylodynamics.StochasticPhyloModel,
+    u0_f::Vector{Float64},
+    pv_f::Vector{Float64},
+    origin::Float64,
+    tf::Float64,
+    n_grid::Int,
+    sky_key::UInt64
+)::UInt64
+    return hash(objectid(model), hash(u0_f, hash(pv_f, hash((origin, tf, n_grid, sky_key)))))
+end
+
+struct _SCMGPSurrogatePrior{T<:Real, SK, RP, CD} <: PhyloInference.AbstractTreePrior
+    model::Phylodynamics.StochasticPhyloModel
+    u0_f::Vector{T}
+    pv_f::Vector{T}
+    origin::T
     tf::Float64
     tip_demes::Union{Nothing, Vector{Int}}
     include_sampling::Bool
@@ -870,7 +1253,7 @@ struct _SCMGPSurrogatePrior{SK, RP, CD} <: PhyloInference.AbstractTreePrior
     demo_cache::Base.RefValue{Union{Nothing, _SCDemoCacheEntry}}
 end
 
-PhyloInference.supports_ad_params(::_SCMGPSurrogatePrior) = false
+PhyloInference.supports_ad_params(::_SCMGPSurrogatePrior) = true
 PhyloInference.supports_tree_hmc(::_SCMGPSurrogatePrior) = false
 
 """
@@ -884,8 +1267,10 @@ Deterministic Volz structured-coalescent MGP surrogate tree prior backed by
 `Phylodynamics.sc_prepare_demography!` and `sc_mgp_surrogate_tree_pass`
 (including deterministic `rho_pulses` and `case_data` observation terms).
 
-Caches the solved forward epidemic ODE per `(u0, params, origin, tf)` instance so
-tree-only MCMC moves skip ODE re-integration completely.
+`ForwardDiff`-differentiable with respect to `u0`, `params`, and `origin` via
+`Phylodynamics.sc_mgp_surrogate_loglik_ad`, while caching `Float64` solved ODE
+trajectories in a global content-hashed cache so tree-only moves skip ODE
+re-integration completely.
 """
 function PhyloInference.SCMGPSurrogatePrior(
     model::Phylodynamics.StochasticPhyloModel,
@@ -903,11 +1288,14 @@ function PhyloInference.SCMGPSurrogatePrior(
     case_data::Union{Nothing, Phylodynamics.CaseCountData} = nothing,
     sa_tol::Float64 = 1e-10
 )
-    u0_f = u0 isa Vector{Float64} ? copy(u0) : (u0 isa AbstractVector ? Float64.(u0) : Phylodynamics.pack_state(model, u0))
-    pv_f = params isa Vector{Float64} ? copy(params) : (params isa AbstractVector ? Float64.(params) : Phylodynamics.pack_params(model, params))
+    u0_raw = u0 isa AbstractVector ? collect(u0) : Phylodynamics.pack_state(model, u0)
+    pv_raw = params isa AbstractVector ? collect(params) : Phylodynamics.pack_params(model, params)
+    T = promote_type(Float64, eltype(u0_raw), eltype(pv_raw), typeof(origin))
+    u0_t = T === Float64 ? (u0_raw isa Vector{Float64} ? copy(u0_raw) : Float64.(u0_raw)) : Vector{T}(u0_raw)
+    pv_t = T === Float64 ? (pv_raw isa Vector{Float64} ? copy(pv_raw) : Float64.(pv_raw)) : Vector{T}(pv_raw)
     td = tip_demes === nothing ? nothing : (all(==(0), tip_demes) ? nothing : Int.(collect(tip_demes)))
-    return _SCMGPSurrogatePrior(
-        model, u0_f, pv_f, Float64(origin), Float64(tf), td,
+    return _SCMGPSurrogatePrior{T, typeof(skyline), typeof(rho_pulses), typeof(case_data)}(
+        model, u0_t, pv_t, T(origin), Float64(tf), td,
         include_sampling, n_grid, finite_sample_F, min_y, skyline, rho_pulses, case_data, Float64(sa_tol),
         ReentrantLock(), Ref{Union{Nothing, _SCDemoCacheEntry}}(nothing)
     )
@@ -925,18 +1313,31 @@ function _check_mgp_aux_bounds(t0::Float64, tf::Float64, rho_pulses, case_data):
     return true
 end
 
-function _sc_mgp_eval_with_mgp(p::_SCMGPSurrogatePrior, mgp::Phylodynamics.MGPTree)::Float64
+function _sc_mgp_eval_with_mgp(p::_SCMGPSurrogatePrior{Float64}, mgp::Phylodynamics.MGPTree)::Float64
     t0 = p.tf - p.origin
     _check_mgp_aux_bounds(t0, p.tf, p.rho_pulses, p.case_data) || return -Inf
-    return lock(p.demo_lock) do
+    sky_k = _skyline_cache_key(p.skyline)
+    gkey = _sc_demo_cache_key(p.model, p.u0_f, p.pv_f, p.origin, p.tf, p.n_grid, sky_k)
+    return lock(_SC_DEMO_GLOBAL_LOCK) do
         entry = p.demo_cache[]
         if entry === nothing || entry.ws.max_slots < mgp.max_slots
-            cap = max(mgp.max_slots, mgp.n_terminal + mgp.n_roots + 2)
-            ws = Phylodynamics.SCSurrogateWorkspace(p.model, cap; n_grid = p.n_grid)
-            ok, Λ_samp = Phylodynamics.sc_prepare_demography!(
-                ws, p.model, p.u0_f, p.pv_f, t0, p.tf; skyline = p.skyline
-            )
-            entry = _SCDemoCacheEntry(ok, Λ_samp, ws)
+            g_entry = get(_SC_DEMO_GLOBAL_CACHE, gkey, nothing)
+            if g_entry !== nothing &&
+               g_entry.ws.max_slots >= mgp.max_slots &&
+               g_entry.origin == p.origin && g_entry.tf == p.tf &&
+               g_entry.n_grid == p.n_grid && g_entry.skyline_key == sky_k &&
+               g_entry.u0_f == p.u0_f && g_entry.pv_f == p.pv_f
+                entry = g_entry
+            else
+                cap = max(mgp.max_slots, mgp.n_terminal + mgp.n_roots + 2)
+                ws = Phylodynamics.SCSurrogateWorkspace(p.model, cap; n_grid = p.n_grid)
+                ok, Λ_samp = Phylodynamics.sc_prepare_demography!(
+                    ws, p.model, p.u0_f, p.pv_f, t0, p.tf; skyline = p.skyline
+                )
+                entry = _SCDemoCacheEntry(ok, Λ_samp, copy(p.u0_f), copy(p.pv_f), p.origin, p.tf, p.n_grid, sky_k, ws)
+                length(_SC_DEMO_GLOBAL_CACHE) >= _SC_DEMO_GLOBAL_CACHE_MAX && empty!(_SC_DEMO_GLOBAL_CACHE)
+                _SC_DEMO_GLOBAL_CACHE[gkey] = entry
+            end
             p.demo_cache[] = entry
         end
         entry.ok || return -Inf
@@ -952,9 +1353,27 @@ function _sc_mgp_eval_with_mgp(p::_SCMGPSurrogatePrior, mgp::Phylodynamics.MGPTr
     end
 end
 
-function PhyloInference.tree_logpdf(p::_SCMGPSurrogatePrior, tree::PhyloInference.TimeTree)::Float64
-    mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
-    mgp === nothing && return -Inf
+function _sc_mgp_eval_with_mgp(p::_SCMGPSurrogatePrior{T}, mgp::Phylodynamics.MGPTree) where {T<:Real}
+    t0_t = T(p.tf) - p.origin
+    t0_v = Float64(ForwardDiff.value(t0_t))
+    _check_mgp_aux_bounds(t0_v, p.tf, p.rho_pulses, p.case_data) || return T(-Inf)
+    return Phylodynamics.sc_mgp_surrogate_loglik_ad(
+        p.model, mgp, p.u0_f, p.pv_f;
+        t0_override = t0_t,
+        include_sampling = p.include_sampling,
+        n_grid = p.n_grid,
+        finite_sample_F = p.finite_sample_F,
+        min_y = p.min_y,
+        skyline = p.skyline,
+        rho_pulses = p.rho_pulses,
+        case_data = p.case_data
+    )
+end
+
+function PhyloInference.tree_logpdf(p::_SCMGPSurrogatePrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
+    orig_v = Float64(ForwardDiff.value(p.origin))
+    mgp = _timetree_to_mgp(tree, orig_v, p.tf, p.tip_demes, p.sa_tol)
+    mgp === nothing && return T(-Inf)
     return _sc_mgp_eval_with_mgp(p, mgp)
 end
 
@@ -971,15 +1390,15 @@ mutable struct _MGPPFEvalCache
     prefix_total_events::Int
 end
 
-struct _MGPPrior{SK, RP, CD} <: PhyloInference.AbstractDualFidelityTreePrior
+struct _MGPPrior{T<:Real, SK, RP, CD} <: PhyloInference.AbstractDualFidelityTreePrior
     model::Phylodynamics.StochasticPhyloModel
-    u0_f::Vector{Float64}
-    pv_f::Vector{Float64}
-    origin::Float64
+    u0_f::Vector{T}
+    pv_f::Vector{T}
+    origin::T
     tf::Float64
     tip_demes::Union{Nothing, Vector{Int}}
     surrogate_mode::Symbol
-    surrogate::_SCMGPSurrogatePrior{SK, RP, CD}
+    surrogate::_SCMGPSurrogatePrior{T, SK, RP, CD}
     exact_oracle::Union{Nothing, Symbol}
     n0_exact::Int
     Np::Int
@@ -1001,9 +1420,13 @@ struct _MGPPrior{SK, RP, CD} <: PhyloInference.AbstractDualFidelityTreePrior
     rho_pulses::RP
     case_data::CD
     sa_tol::Float64
+    use_sc_bridge::Bool
+    sc_bridge_mode::Symbol
+    sc_bridge_strength::Float64
+    sc_barrier_strength::Float64
 end
 
-PhyloInference.supports_ad_params(::_MGPPrior) = false
+PhyloInference.supports_ad_params(p::_MGPPrior) = (p.surrogate_mode === :sc)
 PhyloInference.supports_tree_hmc(::_MGPPrior) = false
 PhyloInference.is_pseudo_marginal(p::_MGPPrior) = (p.exact_oracle === nothing)
 PhyloInference.supports_free_fixed_height_topology(p::_MGPPrior) =
@@ -1088,13 +1511,19 @@ function PhyloInference.MGPPrior(
     resample_threshold::Float64 = 0.5,
     dt_max::Float64 = 0.1,
     n_cle_substeps::Int = 0,
-    sa_tol::Float64 = 1e-10
+    sa_tol::Float64 = 1e-10,
+    use_sc_bridge::Bool = false,
+    sc_bridge_mode::Symbol = :riccati,
+    sc_bridge_strength::Float64 = (sc_bridge_mode === :none ? 0.0 : 0.6),
+    sc_barrier_strength::Float64 = (sc_bridge_mode === :none ? 0.0 : 0.5)
 )
     surrogate in (:sc, :flat) || throw(ArgumentError("MGPPrior surrogate must be :sc or :flat, got :$surrogate"))
     lineage_mode in (:marginal, :discrete, :adaptive) ||
         throw(ArgumentError("MGPPrior lineage_mode must be :marginal, :discrete, or :adaptive, got :$lineage_mode"))
     guide_mode in (:backward, :causal) ||
         throw(ArgumentError("MGPPrior guide_mode must be :backward or :causal, got :$guide_mode"))
+    sc_bridge_mode in (:none, :riccati, :kalman_corridor) ||
+        throw(ArgumentError("MGPPrior sc_bridge_mode must be :none, :riccati, or :kalman_corridor, got :$sc_bridge_mode"))
     mid_fidelity in (:none, :hybrid_adaptive) ||
         throw(ArgumentError("MGPPrior mid_fidelity must be :none or :hybrid_adaptive, got :$mid_fidelity"))
     mid_Np >= 8 || throw(ArgumentError("MGPPrior mid_Np must be >= 8, got $mid_Np"))
@@ -1106,6 +1535,14 @@ function PhyloInference.MGPPrior(
     end
     (exact_oracle === nothing || exact_oracle === :lbdp) ||
         throw(ArgumentError("MGPPrior exact_oracle must be nothing or :lbdp, got :$exact_oracle"))
+    if exact_oracle === :lbdp
+        isnothing(skyline) ||
+            throw(ArgumentError("MGPPrior exact_oracle = :lbdp does not support skyline schedules; set exact_oracle = nothing to use the particle filter"))
+        (isnothing(rho_pulses) || isempty(rho_pulses)) ||
+            throw(ArgumentError("MGPPrior exact_oracle = :lbdp does not support rho_pulses; set exact_oracle = nothing to use the particle filter"))
+        isnothing(case_data) ||
+            throw(ArgumentError("MGPPrior exact_oracle = :lbdp does not support case_data; set exact_oracle = nothing to use the particle filter"))
+    end
     sc_prior = PhyloInference.SCMGPSurrogatePrior(
         model, u0, params, origin;
         tf = tf, tip_demes = tip_demes, include_sampling = include_sampling,
@@ -1118,17 +1555,19 @@ function PhyloInference.MGPPrior(
         Np, mode, lineage_mode, rare_deme_threshold, Float64(discrete_guide_strength),
         guide_mode, mid_fidelity, mid_Np, warn_bk, use_prefix_checkpoint, Float64(hybrid_threshold),
         Float64(twist_strength), Float64(resample_threshold),
-        Float64(dt_max), n_cle_substeps, skyline, rho_pulses, case_data, Float64(sa_tol)
+        Float64(dt_max), n_cle_substeps, skyline, rho_pulses, case_data, Float64(sa_tol),
+        use_sc_bridge, sc_bridge_mode, Float64(sc_bridge_strength), Float64(sc_barrier_strength)
     )
 end
 
-function PhyloInference.tree_logpdf(p::_MGPPrior, tree::PhyloInference.TimeTree)::Float64
-    t0 = p.tf - p.origin
-    _check_mgp_aux_bounds(t0, p.tf, p.rho_pulses, p.case_data) || return -Inf
-    mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
-    mgp === nothing && return -Inf
+function PhyloInference.tree_logpdf(p::_MGPPrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
+    orig_v = Float64(ForwardDiff.value(p.origin))
+    t0_v = p.tf - orig_v
+    _check_mgp_aux_bounds(t0_v, p.tf, p.rho_pulses, p.case_data) || return T(-Inf)
+    mgp = _timetree_to_mgp(tree, orig_v, p.tf, p.tip_demes, p.sa_tol)
+    mgp === nothing && return T(-Inf)
     if p.surrogate_mode === :flat
-        return 0.0
+        return zero(T)
     end
     return _sc_mgp_eval_with_mgp(p.surrogate, mgp)
 end
@@ -1181,6 +1620,10 @@ function PhyloInference.mid_tree_logpdf!(
         skyline = p.skyline,
         rho_pulses = p.rho_pulses,
         case_data = p.case_data,
+        use_sc_bridge = p.use_sc_bridge,
+        sc_bridge_mode = p.sc_bridge_mode,
+        sc_bridge_strength = p.sc_bridge_strength,
+        sc_barrier_strength = p.sc_barrier_strength,
         parallel = false
     )
     eval_cache.ws_mid = ws_out
@@ -1230,6 +1673,10 @@ function PhyloInference.exact_tree_logpdf_crn!(
         skyline = p.skyline,
         rho_pulses = p.rho_pulses,
         case_data = p.case_data,
+        use_sc_bridge = p.use_sc_bridge,
+        sc_bridge_mode = p.sc_bridge_mode,
+        sc_bridge_strength = p.sc_bridge_strength,
+        sc_barrier_strength = p.sc_barrier_strength,
         ssa_crn = crn,
         sort_resample = true,
         parallel = false
@@ -1278,6 +1725,10 @@ function PhyloInference.exact_tree_logpdf!(
             skyline = p.skyline,
             rho_pulses = p.rho_pulses,
             case_data = p.case_data,
+            use_sc_bridge = p.use_sc_bridge,
+            sc_bridge_mode = p.sc_bridge_mode,
+            sc_bridge_strength = p.sc_bridge_strength,
+            sc_barrier_strength = p.sc_barrier_strength,
             parallel = false
         )
         eval_cache.ws = ws_out
@@ -1303,6 +1754,10 @@ function PhyloInference.exact_tree_logpdf!(
         skyline = p.skyline,
         rho_pulses = p.rho_pulses,
         case_data = p.case_data,
+        use_sc_bridge = p.use_sc_bridge,
+        sc_bridge_mode = p.sc_bridge_mode,
+        sc_bridge_strength = p.sc_bridge_strength,
+        sc_barrier_strength = p.sc_barrier_strength,
         parallel = false
     )
     eval_cache.ws = ws_out
@@ -1335,6 +1790,10 @@ function PhyloInference.verify_exact_determinism(
             skyline = p.skyline,
             rho_pulses = p.rho_pulses,
             case_data = p.case_data,
+            use_sc_bridge = p.use_sc_bridge,
+            sc_bridge_mode = p.sc_bridge_mode,
+            sc_bridge_strength = p.sc_bridge_strength,
+            sc_barrier_strength = p.sc_barrier_strength,
             ssa_crn = eval_cache.curr_crn,
             sort_resample = true,
             parallel = false
@@ -1362,6 +1821,10 @@ function PhyloInference.verify_exact_determinism(
             skyline = p.skyline,
             rho_pulses = p.rho_pulses,
             case_data = p.case_data,
+            use_sc_bridge = p.use_sc_bridge,
+            sc_bridge_mode = p.sc_bridge_mode,
+            sc_bridge_strength = p.sc_bridge_strength,
+            sc_barrier_strength = p.sc_barrier_strength,
             force_full_replay = true,
             override_event_seeds = eval_cache.curr_ckpt.event_seeds,
             parallel = false
@@ -1373,7 +1836,21 @@ function PhyloInference.verify_exact_determinism(
 end
 
 function PhyloInference.mgp_input_fingerprint(p::_MGPPrior, tree::PhyloInference.TimeTree)::UInt64
-    h = hash(p.origin, hash(p.tf, hash(p.u0_f, hash(p.pv_f))))
+    h = hash(objectid(p.model), hash(p.origin, hash(p.tf, hash(p.u0_f, hash(p.pv_f)))))
+    h = hash((p.exact_oracle, p.n0_exact, p.Np, p.pf_mode, p.lineage_mode, p.guide_mode,
+              p.use_sc_bridge, p.sc_bridge_mode, p.sc_bridge_strength, p.sc_barrier_strength, p.sa_tol), h)
+    if p.skyline !== nothing
+        h = hash(p.skyline.change_times, hash(p.skyline.epoch_params, h))
+    end
+    if p.rho_pulses !== nothing
+        for rp in p.rho_pulses
+            h = hash((rp.time, rp.rho, rp.destructive), h)
+        end
+    end
+    if p.case_data !== nothing
+        cd = p.case_data
+        h = hash((cd.t_edges, cd.counts, cd.reporting_rate, cd.reporting_param_idx, cd.obs_model, cd.dispersion, cd.count_role), h)
+    end
     mgp = _timetree_to_mgp(tree, p.origin, p.tf, p.tip_demes, p.sa_tol)
     mgp === nothing && return hash(:invalid_mgp, h)
     if PhyloInference.supports_free_fixed_height_topology(p)
@@ -1387,6 +1864,735 @@ function PhyloInference.mgp_input_fingerprint(p::_MGPPrior, tree::PhyloInference
         end
     end
     return h
+end
+
+# ------------------------------------------------------------------------------
+# 8. O(1)-in-N Differentiable Moment-Closure Synthetic Likelihood Prior
+#    (MomentCoalescentPrior) & Structural Tree-Shape PPC
+# ------------------------------------------------------------------------------
+
+function _extract_tree_moment_obs(
+    tree::PhyloInference.TimeTree,
+    tip_states::Vector{Int},
+    k_chars::Int,
+    vars::Vector{Symbol},
+    s_times::Vector{Float64}
+)::Vector{Float64}
+    nt = PhyloInference.ntips(tree)
+    ntot = PhyloInference.ntotal_nodes(tree)
+    hs = tree.node_heights
+    par = tree.parent
+    chs = tree.children
+    cherry_pairs = [(a, b) for a in 1:k_chars for b in a:k_chars]
+    cherry_idx = zeros(Int, k_chars, k_chars)
+    for (idx, (a, b)) in enumerate(cherry_pairs)
+        cherry_idx[a, b] = cherry_idx[b, a] = idx
+    end
+    # Precompute cherries: internal nodes whose two children are both tips
+    cherry_nodes = Tuple{Float64, Int}[]
+    for u in (nt + 1):ntot
+        cu = chs[u]
+        if length(cu) == 2 && cu[1] <= nt && cu[2] <= nt
+            a = clamp(tip_states[cu[1]], 1, k_chars)
+            b = clamp(tip_states[cu[2]], 1, k_chars)
+            push!(cherry_nodes, (hs[u], cherry_idx[a, b]))
+        end
+    end
+    # Precompute partial-time Sackin contributions K(s) = ∑_{u internal, h_u ≤ s} n_desc(u)
+    # matching Phylodynamics moment ODE accumulation of coalescing subtree descendant counts.
+    need_sackin = any(v -> v === :K || v === :sackin, vars)
+    sackin_events = Tuple{Float64, Float64}[]
+    if need_sackin
+        n_desc = zeros(Int, ntot)
+        for i in 1:nt
+            n_desc[i] = 1
+        end
+        ord_post = sortperm(hs)
+        for u in ord_post
+            u <= nt && continue
+            nd = 0
+            for c in chs[u]
+                nd += n_desc[c]
+            end
+            n_desc[u] = nd
+            push!(sackin_events, (hs[u], Float64(nd)))
+        end
+    end
+
+    obs = Float64[]
+    for sv in s_times
+        for v in vars
+            if v === :A_tot
+                a_cnt = 0.0
+                @inbounds for u in 1:ntot
+                    hu = hs[u]
+                    p = par[u]
+                    if p > 0
+                        if hu <= sv && hs[p] > sv
+                            a_cnt += 1.0
+                        end
+                    else
+                        hu <= sv && (a_cnt += 1.0)
+                    end
+                end
+                push!(obs, a_cnt)
+            elseif v === :B_tot
+                b_len = 0.0
+                @inbounds for u in 1:ntot
+                    p = par[u]
+                    p == 0 && continue
+                    lo = hs[u]
+                    hi = min(hs[p], sv)
+                    if hi > lo
+                        b_len += (hi - lo)
+                    end
+                end
+                push!(obs, b_len)
+            elseif v === :C_tot
+                c_cnt = 0.0
+                for (hc, _) in cherry_nodes
+                    hc <= sv && (c_cnt += 1.0)
+                end
+                push!(obs, c_cnt)
+            elseif v === :cherries
+                c_vec = zeros(Float64, length(cherry_pairs))
+                for (hc, cid) in cherry_nodes
+                    hc <= sv && (c_vec[cid] += 1.0)
+                end
+                append!(obs, c_vec)
+            elseif v === :K || v === :sackin
+                k_val = 0.0
+                for (hu_s, nd_s) in sackin_events
+                    hu_s <= sv && (k_val += nd_s)
+                end
+                push!(obs, k_val)
+            else
+                throw(ArgumentError("Unsupported observable :$v in MomentCoalescentPrior; choose from :A_tot, :B_tot, :C_tot, :cherries, :K"))
+            end
+        end
+    end
+    return obs
+end
+
+function _build_samples_from_timetree(tree::PhyloInference.TimeTree, tip_states::Vector{Int}, m::Int, s_max::Float64)
+    nt = PhyloInference.ntips(tree)
+    hs = tree.node_heights
+    n0 = zeros(Float64, m)
+    by_s = Dict{Float64, Vector{Float64}}()
+    for i in 1:nt
+        h_val = Float64(hs[i])
+        st_idx = clamp(tip_states[i], 1, m)
+        if h_val <= 1e-12
+            n0[st_idx] += 1.0
+        elseif h_val <= s_max + 1e-9
+            h_clamped = min(h_val, s_max)
+            v = get!(by_s, h_clamped) do
+                zeros(Float64, m)
+            end
+            v[st_idx] += 1.0
+        end
+    end
+    if isempty(by_s)
+        return (n0 = n0, sample_times = nothing, sample_counts = nothing)
+    end
+    st_bwd = sort!(collect(keys(by_s)))
+    sc_vecs = Vector{Float64}[by_s[sv] for sv in st_bwd]
+    return (n0 = n0, sample_times = st_bwd, sample_counts = sc_vecs)
+end
+
+struct _MomentCoalescentPrior{TF} <: PhyloInference.AbstractTreePrior
+    tfgy::TF
+    demes::Vector{String}
+    tip_states::Union{Nothing, Vector{Int}}
+    states::Tuple{Vararg{Symbol}}
+    vars::Vector{Symbol}
+    s_times::Union{Nothing, Vector{Float64}}
+    closure::Symbol
+    ridge::Float64
+    npoints::Int
+end
+
+PhyloInference.supports_ad_params(::_MomentCoalescentPrior) = true
+PhyloInference.supports_tree_hmc(::_MomentCoalescentPrior) = false
+
+"""
+    MomentCoalescentPrior(tfgy::TFGY; tip_states = nothing, demes = nothing,
+                          states = (:lineages, :cherries, :branch_lengths),
+                          vars = [:A_tot, :B_tot, :C_tot], s_times = nothing,
+                          closure = :NB2, ridge = 1e-6, npoints = 101)
+
+`ForwardDiff`-differentiable, \$O(1)\$-in-\$N\$ structured coalescent moment-closure
+Gaussian synthetic-likelihood tree prior backed by `Phylodynamics.solve_structured_moments`
+and `Phylodynamics.gaussian_synthetic_loglik`.
+
+Because moment-closure ODE complexity depends only on the number of demes \$m\$ and is
+independent of the tip count \$N\$, this prior scales to ultra-large genomic datasets
+while retaining full parameter gradients for `NUTSOperator(include_trees = false)`.
+"""
+function PhyloInference.MomentCoalescentPrior(
+    tfgy::Phylodynamics.TFGY;
+    tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
+    demes::Union{Nothing, AbstractVector{<:AbstractString}} = nothing,
+    states::Tuple{Vararg{Symbol}} = (:lineages, :cherries, :branch_lengths),
+    vars::AbstractVector{Symbol} = Symbol[:A_tot, :B_tot, :C_tot],
+    s_times::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    closure::Symbol = :NB2,
+    ridge::Real = 1e-6,
+    npoints::Int = 101
+)
+    dnames = demes === nothing ? copy(tfgy.demes) : String.(collect(demes))
+    ts = tip_states === nothing ? nothing : Int.(collect(tip_states))
+    st_vec = s_times === nothing ? nothing : sort!(Float64.(collect(s_times)))
+    return _MomentCoalescentPrior(
+        tfgy, dnames, ts, states, Symbol.(collect(vars)), st_vec,
+        closure, Float64(ridge), npoints
+    )
+end
+
+function PhyloInference.tree_logpdf(p::_MomentCoalescentPrior{Phylodynamics.TFGY{T}}, tree::PhyloInference.TimeTree) where {T<:Real}
+    PhyloInference.is_valid_timetree(tree) || return T(-Inf)
+    m = length(p.tfgy.demes)
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.demes, 1)
+    rh = PhyloInference.root_height(tree)
+    span_tfgy = abs(p.tfgy.times[1] - p.tfgy.times[end])
+    s_max = min(rh, span_tfgy)
+    s_max > 0.0 || return T(-Inf)
+    samp = _build_samples_from_timetree(tree, t_states, m, s_max)
+    s_eval = if p.s_times !== nothing
+        # Require fixed observable dimension p across moves (never silently drop s_times > s_max)
+        all(s -> 0.0 < s <= s_max, p.s_times) || return T(-Inf)
+        p.s_times
+    else
+        Float64[0.25 * s_max, 0.50 * s_max, 0.75 * s_max, 0.95 * s_max]
+    end
+    isempty(s_eval) && return T(-Inf)
+    need_jac = length(s_eval) > 1
+    states_use = any(v -> v === :K || v === :sackin, p.vars) && !(:sackin in p.states) ?
+        (p.states..., :sackin) : p.states
+    res = Phylodynamics.solve_structured_moments(
+        p.tfgy, samp.n0;
+        states = states_use,
+        closure = p.closure,
+        T_sample = p.tfgy.times[1],
+        t0 = max(p.tfgy.times[end], p.tfgy.times[1] - s_max),
+        sample_times = samp.sample_times,
+        sample_counts = samp.sample_counts,
+        npoints = p.npoints,
+        save_jacobians = need_jac,
+        stiff_fallback = true
+    )
+    obs = _extract_tree_moment_obs(tree, t_states, m, p.vars, s_eval)
+    s_arg = length(s_eval) == 1 ? s_eval[1] : s_eval
+    ll = Phylodynamics.gaussian_synthetic_loglik(obs, res, p.vars; s = s_arg, ridge = p.ridge)
+    return isfinite(ForwardDiff.value(ll)) ? T(ll) : T(-Inf)
+end
+
+# ------------------------------------------------------------------------------
+# 9. Unified Warm-Start Pipeline, Posterior Jump Mapping & Structural Tree PPC
+# ------------------------------------------------------------------------------
+
+"""
+    warmstart_phylodynamics(tree, tip_dates; method = :treedater,
+                            seq_length = 1000, model = nothing, u0 = nothing,
+                            fixed_params = NamedTuple(), infer_params = Symbol[],
+                            init_vals = Float64[], log_prior_fn = nothing,
+                            t0 = nothing, tf = nothing, use_mif2 = false,
+                            demographic_process = nothing, demes = nothing,
+                            rng = Random.default_rng()) -> NamedTuple
+
+Unified warm-start pipeline bridging `Phylodynamics.jl` fast estimators with
+`PhyloInference.jl` Bayesian MCMC:
+1. Molecular clock dating from an `UnrootedTree` (or `PhyloTree`) via
+   `Phylodynamics.treedater_date` (`method = :treedater`) or `Phylodynamics.lsd_date`
+   (`method = :lsd`), returning a dated `TimeTree` and initial clock rate.
+2. Optional epidemiological parameter warm-start via `sc_mgp_laplace_fit` (and
+   optionally `run_mif2`) when a compiled `StochasticPhyloModel` is supplied, or
+   `phylandml` when a structured-coalescent `demographic_process` is supplied.
+"""
+function PhyloInference.warmstart_phylodynamics(
+    tree::PhyloInference.AbstractPhyloTree,
+    tip_dates_in::AbstractVector{<:Real};
+    method::Symbol = :treedater,
+    seq_length::Int = 1000,
+    model::Union{Nothing, Phylodynamics.StochasticPhyloModel} = nothing,
+    u0 = nothing,
+    fixed_params::NamedTuple = NamedTuple(),
+    infer_params::AbstractVector{Symbol} = Symbol[],
+    init_vals::AbstractVector{<:Real} = Float64[],
+    log_prior_fn::Union{Nothing, Function} = nothing,
+    t0::Union{Nothing, Real} = nothing,
+    tf::Union{Nothing, Real} = nothing,
+    use_mif2::Bool = false,
+    mif2_Np::Int = 128,
+    mif2_iters::Int = 15,
+    rng::Random.AbstractRNG = Random.default_rng()
+)
+    # 1. Obtain dated TimeTree & initial clock rate
+    tdr = nothing
+    tt, clock_rate = if tree isa PhyloInference.TimeTree
+        (copy(tree), NaN)
+    else
+        pt = Phylodynamics.PhyloTree(tree)
+        td_f = Float64.(collect(tip_dates_in))
+        res_d = if method === :treedater
+            Phylodynamics.treedater_date(pt, td_f; seq_len = seq_length)
+        elseif method === :lsd
+            Phylodynamics.lsd_date(pt, td_f; seq_len = seq_length)
+        else
+            throw(ArgumentError("method must be :treedater or :lsd, got :$method"))
+        end
+        tdr = res_d
+        (PhyloInference.TimeTree(res_d), Float64(res_d.rate))
+    end
+
+    # 2. Optional epidemiological parameter warm-start
+    laplace_fit = nothing
+    mif2_res = nothing
+    init_params = isempty(init_vals) ? Float64[] : Float64.(collect(init_vals))
+    proposal_cov = nothing
+
+    if model !== nothing && u0 !== nothing && !isempty(infer_params)
+        t_max = tt.max_tip_date
+        tf_val = tf === nothing ? t_max : Float64(tf)
+        t0_val = t0 === nothing ? (t_max - 1.25 * PhyloInference.root_height(tt)) : Float64(t0)
+        mgp = _timetree_to_mgp(tt, tf_val - t0_val, tf_val, nothing, 1e-10)
+        if mgp !== nothing
+            lp_fn = log_prior_fn === nothing ? (x -> 0.0) : log_prior_fn
+            laplace_fit = Phylodynamics.sc_mgp_laplace_fit(
+                model, mgp, u0, fixed_params, Symbol.(collect(infer_params)),
+                Float64.(collect(init_vals)), lp_fn
+            )
+            init_params = copy(laplace_fit.init_vals)
+            proposal_cov = copy(laplace_fit.proposal_cov)
+            if use_mif2
+                p_init_nt = merge(fixed_params, NamedTuple{Tuple(infer_params)}(Tuple(init_params)))
+                mif2_res = Phylodynamics.run_mif2(
+                    model, mgp, u0, p_init_nt;
+                    infer_params = Symbol.(collect(infer_params)),
+                    Np = mif2_Np,
+                    n_iters = mif2_iters,
+                    rng = rng
+                )
+                init_params = Float64[mif2_res.theta_final[k] for k in infer_params]
+            end
+        end
+    end
+
+    return (
+        timetree = tt,
+        clock_rate = clock_rate,
+        dating_result = tdr,
+        init_params = init_params,
+        proposal_cov = proposal_cov,
+        laplace_fit = laplace_fit,
+        mif2_result = mif2_res,
+    )
+end
+
+"""
+    posterior_branch_jumps(post_or_res, tfgy_or_fn; tree_name = nothing,
+                           tip_states = nothing, demes = nothing,
+                           likelihood = :SC, max_draws = 100,
+                           n_stochastic_maps = 0, direction = :forward,
+                           rng = Random.default_rng()) -> NamedTuple
+
+Compute posterior Van Loan expected branch jumps (`Phylodynamics.expected_branch_jumps`)
+and optional Hobolth–Stone stochastic-map jump counts (`Phylodynamics.stochastic_map_jumps`)
+across thinned posterior trees of a `PhyloPosterior` or `MGPResult`, and annotate the
+MCC tree (`mcc_tree`) with posterior mean total transition counts and root state probabilities.
+"""
+function PhyloInference.posterior_branch_jumps(
+    post_or_res::Union{PhyloInference.PhyloPosterior, PhyloInference.MGPResult},
+    tfgy_or_fn;
+    tree_name::Union{Nothing, Symbol} = nothing,
+    tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
+    demes::Union{Nothing, AbstractVector{<:AbstractString}} = nothing,
+    likelihood::Symbol = :SC,
+    max_draws::Int = 100,
+    n_stochastic_maps::Int = 0,
+    direction::Symbol = :forward,
+    rng::Random.AbstractRNG = Random.default_rng()
+)
+    post = post_or_res isa PhyloInference.MGPResult ? post_or_res.posterior : post_or_res
+    tname = tree_name === nothing ? first(sort!(collect(keys(post.trees)); by = string)) : tree_name
+    trs = post.trees[tname]
+    S_tot = length(trs)
+    S_tot >= 1 || throw(ArgumentError("Posterior has no tree samples under :$tname"))
+    stride = max(1, cld(S_tot, max_draws))
+    idxs = collect(1:stride:S_tot)
+
+    first_tfgy = tfgy_or_fn isa Phylodynamics.TFGY ? tfgy_or_fn : tfgy_or_fn(post, idxs[1], trs[idxs[1]])
+    m = length(first_tfgy.demes)
+    dnames = demes === nothing ? copy(first_tfgy.demes) : String.(collect(demes))
+
+    jump_draws = Matrix{Float64}[]
+    root_draws = Vector{Float64}[]
+    smap_draws = Matrix{Float64}[]
+    sizehint!(jump_draws, length(idxs))
+    sizehint!(root_draws, length(idxs))
+
+    for idx in idxs
+        tr = trs[idx]
+        tfgy = tfgy_or_fn isa Phylodynamics.TFGY ? tfgy_or_fn : tfgy_or_fn(post, idx, tr)
+        bdt = Phylodynamics.DatedTree(tr; tip_states = tip_states, demes = dnames)
+        bdt_ace = Phylodynamics.ace(bdt, tfgy; likelihood = likelihood)
+        J_exp = Phylodynamics.expected_branch_jumps(bdt_ace, tfgy; direction = direction)
+        push!(jump_draws, J_exp)
+        r_idx = Phylodynamics.root_node(bdt_ace)
+        push!(root_draws, Float64.(vec(bdt_ace.acestates[:, r_idx])))
+        if n_stochastic_maps > 0
+            sm = Phylodynamics.stochastic_map_jumps(
+                bdt_ace, tfgy; n_maps = n_stochastic_maps, direction = direction, rng = rng
+            )
+            if sm isa NamedTuple && hasproperty(sm, :maps)
+                for k in 1:size(sm.maps, 3)
+                    push!(smap_draws, Matrix{Float64}(sm.maps[:, :, k]))
+                end
+            else
+                push!(smap_draws, Matrix{Float64}(sm))
+            end
+        end
+    end
+
+    nd = length(jump_draws)
+    J_mean = zeros(Float64, m, m)
+    J_sd = zeros(Float64, m, m)
+    for J in jump_draws
+        J_mean .+= J
+    end
+    J_mean ./= nd
+    if nd >= 2
+        for J in jump_draws
+            J_sd .+= (J .- J_mean).^2
+        end
+        J_sd .= sqrt.(J_sd ./ (nd - 1))
+    end
+
+    root_mean = zeros(Float64, m)
+    for rp in root_draws
+        root_mean .+= rp
+    end
+    root_mean ./= nd
+
+    # Build MCC summary tree and compute expected jumps directly on the MCC topology
+    mcc = PhyloInference.mcc_tree(post; name = tname)
+    tfgy_mcc = tfgy_or_fn isa Phylodynamics.TFGY ? tfgy_or_fn : tfgy_or_fn(post, idxs[cld(nd, 2)], mcc)
+    bdt_mcc = Phylodynamics.DatedTree(mcc; tip_states = tip_states, demes = dnames)
+    ace_mcc = Phylodynamics.ace(bdt_mcc, tfgy_mcc; likelihood = likelihood)
+    jumps_mcc = Phylodynamics.expected_branch_jumps(ace_mcc, tfgy_mcc; direction = direction)
+    # Attach posterior summary metadata onto MCC root node
+    r_mcc = PhyloInference.root_node(mcc)
+    mcc.node_metadata[r_mcc]["posterior_expected_jumps"] = J_mean
+    mcc.node_metadata[r_mcc]["posterior_root_probs"] = root_mean
+
+    return (
+        demes = dnames,
+        total_jumps_mean = J_mean,
+        total_jumps_sd = J_sd,
+        total_jumps_draws = jump_draws,
+        stochastic_map_draws = smap_draws,
+        root_probs_mean = root_mean,
+        mcc = mcc,
+        jumps_mcc = jumps_mcc,
+        ace_mcc = ace_mcc,
+    )
+end
+
+"""
+    structural_tree_ppc(tree::TimeTree, tfgy_or_fn; post = nothing,
+                        tip_states = nothing, demes = nothing,
+                        vars = [:A_tot, :B_tot, :C_tot], s_times = nothing,
+                        closure = :NB2, max_draws = 50, ridge = 1e-6) -> NamedTuple
+
+Mechanistic structural tree-shape posterior predictive check combining
+`Phylodynamics.solve_structured_moments`, `Phylodynamics.multi_time_mahalanobis`,
+and `Phylodynamics.newman_assortativity_moments` (for `m >= 2` demes).
+
+Returns Mahalanobis goodness-of-fit test statistics (`stat`, `df`, `pvalue`, `z_scores`)
+and Newman cherry assortativity diagnostics (`obs_assortativity`, `pred_assortativity_mean`,
+`pred_assortativity_sd`, `assortativity_z`) either for a single `TFGY` or averaged across
+posterior draws of `post`.
+"""
+function PhyloInference.structural_tree_ppc(
+    tree::PhyloInference.TimeTree,
+    tfgy_or_fn;
+    post::Union{Nothing, PhyloInference.PhyloPosterior, PhyloInference.MGPResult} = nothing,
+    tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
+    demes::Union{Nothing, AbstractVector{<:AbstractString}} = nothing,
+    vars::AbstractVector{Symbol} = Symbol[:A_tot, :B_tot, :C_tot],
+    s_times::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    closure::Symbol = :NB2,
+    max_draws::Int = 50,
+    ridge::Real = 1e-6
+)
+    post_obj = post isa PhyloInference.MGPResult ? post.posterior : post
+    tfgy_list = Phylodynamics.TFGY[]
+    if tfgy_or_fn isa Phylodynamics.TFGY
+        push!(tfgy_list, tfgy_or_fn)
+    elseif post_obj !== nothing
+        S_tot = PhyloInference.nsamples(post_obj)
+        stride = max(1, cld(S_tot, max_draws))
+        for idx in 1:stride:S_tot
+            push!(tfgy_list, tfgy_or_fn(post_obj, idx, tree))
+        end
+    else
+        push!(tfgy_list, tfgy_or_fn(tree))
+    end
+
+    m = length(tfgy_list[1].demes)
+    dnames = demes === nothing ? copy(tfgy_list[1].demes) : String.(collect(demes))
+    t_states = _resolve_tip_states_from_timetree(tree, tip_states, dnames, 1)
+    rh = PhyloInference.root_height(tree)
+    vars_v = Symbol.(collect(vars))
+
+    stats = Float64[]
+    pvals = Float64[]
+    z_list = Vector{Float64}[]
+    assort_pred_means = Float64[]
+    assort_pred_sds = Float64[]
+    names_out = String[]
+    df_out = 0
+
+    pt_obs = m >= 2 ? Phylodynamics.PhyloTree(tree; tip_states = t_states, demes = dnames) : nothing
+    obs_assort = if m >= 2
+        ca = Phylodynamics.cherry_assortativity(pt_obs)
+        ca isa NamedTuple ? Float64(ca.r) : Float64(ca)
+    else
+        NaN
+    end
+
+    for tfgy in tfgy_list
+        span = abs(tfgy.times[1] - tfgy.times[end])
+        s_max = min(rh, span)
+        samp = _build_samples_from_timetree(tree, t_states, m, s_max)
+        s_eval = s_times === nothing ?
+            Float64[0.25 * s_max, 0.50 * s_max, 0.75 * s_max, 0.95 * s_max] :
+            sort!(Float64[Float64(s) for s in s_times if 0.0 < Float64(s) <= s_max])
+        obs = _extract_tree_moment_obs(tree, t_states, m, vars_v, s_eval)
+        ppc_states = any(v -> v === :K || v === :sackin, vars_v) ?
+            (:lineages, :cherries, :branch_lengths, :sackin) :
+            (:lineages, :cherries, :branch_lengths)
+        res = Phylodynamics.solve_structured_moments(
+            tfgy, samp.n0;
+            states = ppc_states,
+            closure = closure,
+            T_sample = tfgy.times[1],
+            t0 = max(tfgy.times[end], tfgy.times[1] - s_max),
+            sample_times = samp.sample_times,
+            sample_counts = samp.sample_counts,
+            npoints = 101,
+            save_jacobians = (length(s_eval) > 1),
+            stiff_fallback = true
+        )
+        mh = Phylodynamics.multi_time_mahalanobis(obs, res, vars_v, s_eval; ridge = ridge)
+        push!(stats, Float64(mh.stat))
+        push!(pvals, Float64(mh.pvalue))
+        push!(z_list, Float64.(mh.z_scores))
+        names_out = mh.names
+        df_out = mh.df
+        if m >= 2
+            na = Phylodynamics.newman_assortativity_moments(res)
+            push!(assort_pred_means, Float64(na.r_mean[end]))
+            push!(assort_pred_sds, Float64(na.r_std[end]))
+        end
+    end
+
+    mean_z = zeros(Float64, length(names_out))
+    for zv in z_list
+        mean_z .+= zv
+    end
+    mean_z ./= max(1, length(z_list))
+    a_mean = isempty(assort_pred_means) ? NaN : mean(assort_pred_means)
+    # Law of total variance across posterior draws: Var(R | y) = E[σ_θ^2 | y] + Var(μ_θ | y)
+    a_sd = if isempty(assort_pred_sds)
+        NaN
+    else
+        within_var = mean(s -> s * s, assort_pred_sds)
+        between_var = length(assort_pred_means) >= 2 ? var(assort_pred_means) : 0.0
+        sqrt(within_var + between_var)
+    end
+    a_z = (isfinite(obs_assort) && isfinite(a_mean) && isfinite(a_sd) && a_sd > 0.0) ? ((obs_assort - a_mean) / a_sd) : NaN
+
+    return (
+        stat_mean = mean(stats),
+        stats = stats,
+        df = df_out,
+        pvalue_mean = mean(pvals),
+        pvalues = pvals,
+        z_scores_mean = mean_z,
+        names = names_out,
+        obs_assortativity = obs_assort,
+        pred_assortativity_mean = a_mean,
+        pred_assortativity_sd = a_sd,
+        assortativity_z = a_z,
+    )
+end
+
+# ------------------------------------------------------------------------------
+# 10. Differentiable Continuum Infection-Age PDE Coalescent Tree Prior
+# ------------------------------------------------------------------------------
+
+const _INFAGE_CACHE_LOCK = ReentrantLock()
+const _INFAGE_CACHE = Dict{UInt64, Tuple{Phylodynamics.TFGY{Float64}, PhyloInference.DemographicTrajectory{Float64}}}()
+const _INFAGE_CACHE_MAX = 64
+
+struct _InfectionAgeCoalescentPrior{K, T<:Real} <: PhyloInference.AbstractStructuredCoalescentPrior
+    kernel::K
+    beta0::T
+    N_pop::T
+    I0::T
+    t0::Float64
+    h::Float64
+    n_age_bins::Int
+    res::Int
+    likelihood::Symbol
+    min_substeps::Int
+    time_of_origin_boundary_condition::Bool
+    mu_nat::T
+    Lambda_dem::T
+    sis::Bool
+    seasonal_amp::T
+    seasonal_omega::Float64
+    seed_mode::Symbol
+    finite_sample_F::Bool
+end
+
+PhyloInference.supports_ad_params(::_InfectionAgeCoalescentPrior) = true
+PhyloInference.supports_tree_hmc(::_InfectionAgeCoalescentPrior) = true
+
+"""
+    InfectionAgeCoalescentPrior(kernel::InfectionAgeKernel, beta0::Real, N_pop::Real;
+                                I0 = 1.0, t0 = 0.0, h = 0.02, n_age_bins = 1, res = 200,
+                                likelihood = :SC, min_substeps = 4,
+                                time_of_origin_boundary_condition = false,
+                                mu_nat = 0.0, Lambda_dem = 0.0, sis = false,
+                                seasonal_amp = 0.0, seasonal_omega = 2π / 365.0,
+                                seed_mode = :equilibrium, finite_sample_F = true)
+
+End-to-end `ForwardDiff`-differentiable continuum McKendrick–von Foerster infection-age
+PDE structured coalescent tree prior (`Phylodynamics.solve_infection_age_tfgy`).
+Supports BOTH parameter AD (w.r.t. `beta0`, `N_pop`, `I0`, `mean_dur`, `cv2`, `mu_nat`,
+`seasonal_amp`) AND exact \$O(N)\$ reverse-mode internal-node height gradients under `NUTSOperator`.
+"""
+function PhyloInference.InfectionAgeCoalescentPrior(
+    kernel::Phylodynamics.InfectionAgeKernel,
+    beta0::Real,
+    N_pop::Real;
+    I0::Real = 1.0,
+    t0::Real = 0.0,
+    h::Real = 0.02,
+    n_age_bins::Int = 1,
+    res::Int = 200,
+    likelihood::Symbol = :SC,
+    min_substeps::Int = 4,
+    time_of_origin_boundary_condition::Bool = false,
+    mu_nat::Real = 0.0,
+    Lambda_dem::Real = 0.0,
+    sis::Bool = false,
+    seasonal_amp::Real = 0.0,
+    seasonal_omega::Real = 2π / 365.0,
+    seed_mode::Symbol = :equilibrium,
+    finite_sample_F::Bool = true
+)
+    T = promote_type(
+        Float64, typeof(beta0), typeof(N_pop), typeof(I0),
+        typeof(mu_nat), typeof(Lambda_dem), typeof(seasonal_amp)
+    )
+    return _InfectionAgeCoalescentPrior{typeof(kernel), T}(
+        kernel, T(beta0), T(N_pop), T(I0),
+        Float64(t0), Float64(h), n_age_bins, res, likelihood, min_substeps,
+        time_of_origin_boundary_condition,
+        T(mu_nat), T(Lambda_dem), sis, T(seasonal_amp), Float64(seasonal_omega),
+        seed_mode, finite_sample_F
+    )
+end
+
+function _infage_cache_sig(p::_InfectionAgeCoalescentPrior{K, Float64}, t_start::Float64, t_end::Float64) where {K}
+    ph = p.kernel.ph_spec
+    kernel_id = ph === nothing ?
+        (p.kernel.name, p.kernel.mean_dur, p.kernel.cv2, p.kernel.a_max, objectid(p.kernel.survival), objectid(p.kernel.beta_rel)) :
+        (p.kernel.name, p.kernel.mean_dur, p.kernel.cv2, p.kernel.a_max, ph.alpha, ph.A, ph.beta_rel)
+    return (kernel_id, p.beta0, p.N_pop, p.I0, t_start, t_end, p.h, p.n_age_bins, p.res,
+            p.mu_nat, p.Lambda_dem, p.sis, p.seasonal_amp, p.seasonal_omega, p.seed_mode)
+end
+
+function _infage_tfgy_and_traj(p::_InfectionAgeCoalescentPrior{K, T}, tree::PhyloInference.TimeTree) where {K, T<:Real}
+    t_end = tree.max_tip_date
+    t_start = p.t0 < t_end ? p.t0 : (t_end - max(PhyloInference.root_height(tree) * 1.25, 1.0))
+    # Only cache when prior params, survival output, AND beta_rel output are all Float64
+    is_f64_kernel = (T === Float64) &&
+                    (typeof(p.kernel.survival(0.5 * p.h)) === Float64) &&
+                    (typeof(p.kernel.beta_rel(0.5 * p.h)) === Float64)
+    if is_f64_kernel
+        key = hash(_infage_cache_sig(p, t_start, t_end))
+        cached = lock(_INFAGE_CACHE_LOCK) do
+            get(_INFAGE_CACHE, key, nothing)
+        end
+        cached !== nothing && return cached
+    end
+    tfgy = Phylodynamics.solve_infection_age_tfgy(
+        p.kernel, p.beta0, p.N_pop, p.I0, (t_start, t_end);
+        h = p.h, n_age_bins = p.n_age_bins, res = p.res,
+        mu_nat = p.mu_nat, Lambda_dem = p.Lambda_dem, sis = p.sis,
+        seasonal_amp = p.seasonal_amp, seasonal_omega = p.seasonal_omega,
+        seed_mode = p.seed_mode
+    )
+    traj = PhyloInference.to_demographic_trajectory(tfgy)
+    if is_f64_kernel && tfgy isa Phylodynamics.TFGY{Float64}
+        key = hash(_infage_cache_sig(p, t_start, t_end))
+        lock(_INFAGE_CACHE_LOCK) do
+            length(_INFAGE_CACHE) >= _INFAGE_CACHE_MAX && empty!(_INFAGE_CACHE)
+            _INFAGE_CACHE[key] = (tfgy, traj)
+        end
+    end
+    return (tfgy, traj)
+end
+
+function PhyloInference.tree_logpdf(p::_InfectionAgeCoalescentPrior{K, T}, tree::PhyloInference.TimeTree) where {K, T<:Real}
+    PhyloInference.is_valid_timetree(tree) || return T(-Inf)
+    tfgy, traj = _infage_tfgy_and_traj(p, tree)
+    nt = PhyloInference.ntips(tree)
+    tip_times = Float64[tree.max_tip_date - tree.node_heights[i] for i in 1:nt]
+    S = Phylodynamics._glct_tip_sample_states(tfgy, tip_times)
+    return PhyloInference.structured_coalescent_logpdf(
+        tree.node_heights, tree, S, traj;
+        likelihood = p.likelihood,
+        min_substeps = p.min_substeps,
+        time_of_origin_boundary_condition = p.time_of_origin_boundary_condition,
+        finite_sample_F = p.finite_sample_F
+    )
+end
+
+function PhyloInference.tree_logpdf_and_height_gradient!(
+    grad_h::AbstractVector{Float64},
+    p::_InfectionAgeCoalescentPrior,
+    tree::PhyloInference.TimeTree
+)::Float64
+    PhyloInference.is_valid_timetree(tree) || return -Inf
+    tfgy, traj = _infage_tfgy_and_traj(p, tree)
+    nt = PhyloInference.ntips(tree)
+    tip_times = Float64[tree.max_tip_date - tree.node_heights[i] for i in 1:nt]
+    S = Phylodynamics._glct_tip_sample_states(tfgy, tip_times)
+    r_idx = PhyloInference.root_node(tree)
+    g_root_before = grad_h[r_idx]
+    ll = PhyloInference._structured_coalescent_height_grad!(
+        grad_h, tree, S, traj;
+        likelihood = p.likelihood,
+        min_substeps = p.min_substeps,
+        time_of_origin_boundary_condition = p.time_of_origin_boundary_condition,
+        finite_sample_F = p.finite_sample_F
+    )
+    if isfinite(ll) && p.t0 >= tree.max_tip_date && PhyloInference.root_height(tree) > 0.8
+        eps_r = 1e-5
+        tr_p = copy(tree); tr_p.node_heights[r_idx] += eps_r; PhyloInference.sync_branch_lengths!(tr_p)
+        tr_m = copy(tree); tr_m.node_heights[r_idx] -= eps_r; PhyloInference.sync_branch_lengths!(tr_m)
+        lp_r = PhyloInference.tree_logpdf(p, tr_p)
+        lm_r = PhyloInference.tree_logpdf(p, tr_m)
+        if isfinite(lp_r) && isfinite(lm_r)
+            grad_h[r_idx] = g_root_before + (lp_r - lm_r) / (2.0 * eps_r)
+        end
+    end
+    return ll
 end
 
 end # module PhyloInferencePhylodynamicsExt

@@ -195,6 +195,7 @@ export AbstractAlphabet,
        decode_lorentz_tree,
        decode_lorentz_timetree,
        LorentzSPROperator,
+       HeightStratifiedLorentzSPROperator,
        UnrootedLorentzFitchSPROperator,
        spr_escape_unrooted!,
        recenter_lorentz_spr!,
@@ -318,6 +319,7 @@ export AbstractAlphabet,
        ndemes,
        solve_demographic_ode,
        structured_coalescent_logpdf,
+       structured_coalescent_reverse_adjoint!,
        structured_coalescent_ancestral_states,
        demographic_trajectory,
        IslandStructuredCoalescentPrior,
@@ -486,6 +488,9 @@ export AbstractAlphabet,
        path_sampling_marginal_likelihood,
        power_posterior,
        nrpt_marginal_likelihood,
+       MultiFidelityMarginalLikelihoodResult,
+       multifidelity_marginal_likelihood,
+       log_bayes_factor,
        site_loglikelihood_matrix,
        waic,
        cpo,
@@ -530,6 +535,12 @@ export AbstractAlphabet,
        StructuredCoalescentPrior,
        GLCTCoalescentPrior,
        SAASIPrior,
+       MTBDPrior,
+       MomentCoalescentPrior,
+       InfectionAgeCoalescentPrior,
+       warmstart_phylodynamics,
+       posterior_branch_jumps,
+       structural_tree_ppc,
        AbstractDualFidelityTreePrior,
        is_pseudo_marginal,
        supports_tree_hmc,
@@ -564,6 +575,24 @@ function GLCTCoalescentPrior end
 
 """Sampling-aware MTBD tree prior wrapping `Phylodynamics.saasi_loglik` (requires `using Phylodynamics`)."""
 function SAASIPrior end
+
+"""General cross-deme Multi-Type Birth-Death-Migration-Sampling tree prior with exact O(N) adjoint height gradients (requires `using Phylodynamics`)."""
+function MTBDPrior end
+
+"""O(1)-in-N differentiable moment-closure synthetic-likelihood structured coalescent prior (requires `using Phylodynamics`)."""
+function MomentCoalescentPrior end
+
+"""Differentiable continuum infection-age PDE structured coalescent tree prior (requires `using Phylodynamics`)."""
+function InfectionAgeCoalescentPrior end
+
+"""Unified phylodynamic warm-start pipeline wrapping `treedater_date` / `lsd_date` / `sc_laplace_warmstart` / `run_mif2` / `phylandml` (requires `using Phylodynamics`)."""
+function warmstart_phylodynamics end
+
+"""Map posterior Van Loan expected jumps and Hobolth–Stone stochastic-map jumps onto posterior trees / MCC tree (requires `using Phylodynamics`)."""
+function posterior_branch_jumps end
+
+"""Mechanistic structural tree-shape posterior predictive check using `multi_time_mahalanobis` and `newman_assortativity_moments` (requires `using Phylodynamics`)."""
+function structural_tree_ppc end
 
 """Exact analytical linear birth-death-sampling MGP tree prior wrapping `Phylodynamics.lbdp_exact_loglik` (requires `using Phylodynamics`)."""
 function LBDPExactPrior end
@@ -601,6 +630,7 @@ include("models/treepriors/treepriors.jl")
 include("models/treepriors/revbayes_priors.jl")
 include("models/treepriors/collapsed_coalescent.jl")
 include("models/treepriors/structured_coalescent.jl")
+include("models/treepriors/structured_coalescent_adjoint.jl")
 include("models/continuous_traits.jl")
 
 include("likelihood/pruning.jl")

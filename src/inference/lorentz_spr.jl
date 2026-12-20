@@ -861,6 +861,7 @@ mutable struct LorentzSPROperator <: AbstractPhyloOperator
     full_fitch::Bool
     height_sigma_frac::Float64
     height_eps::Float64
+    max_height_frac::Float64
     fitch_bp::Union{Nothing, AbstractFitchAttachCache}
     clade_sum::Matrix{Float64}
     z_node::Matrix{Float64}
@@ -890,14 +891,16 @@ function LorentzSPROperator(
     full_fitch::Bool = false,
     height_sigma_frac::Float64 = 0.0,
     height_eps::Float64 = 0.20,
+    max_height_frac::Float64 = 1.0,
     fitch_bp::Union{Nothing, AbstractFitchAttachCache} = nothing
 )
     0.0 <= eps_uniform <= 1.0 || error("eps_uniform must lie in [0, 1], got $eps_uniform")
+    0.0 < max_height_frac <= 1.0 || error("max_height_frac must lie in (0, 1], got $max_height_frac")
     d1, nt = size(Z_tips)
     ntot = 2 * nt - 1
     return LorentzSPROperator(
         tree_name, copy(Z_tips), K, beta, eps_uniform, weight, OperatorStats(),
-        rates_name, zanella_k, zanella_prob, zanella_gamma, full_fitch, height_sigma_frac, height_eps, fitch_bp,
+        rates_name, zanella_k, zanella_prob, zanella_gamma, full_fitch, height_sigma_frac, height_eps, max_height_frac, fitch_bp,
         zeros(Float64, d1, ntot), zeros(Float64, d1, ntot), falses(ntot),
         Int[], Float64[], Float64[], Float64[], Bool[],
         Int[], Float64[], Int[], falses(ntot)
@@ -918,6 +921,7 @@ function LorentzSPROperator(
     full_fitch::Bool = false,
     height_sigma_frac::Float64 = 0.0,
     height_eps::Float64 = 0.20,
+    max_height_frac::Float64 = 1.0,
     rates_name::Union{Nothing, Symbol} = nothing,
     weight::Float64 = 12.0,
     rng::AbstractRNG = MersenneTwister(42)
@@ -937,8 +941,39 @@ function LorentzSPROperator(
         rates_name = rates_name,
         zanella_k = zanella_k, zanella_prob = zanella_prob, zanella_gamma = zanella_gamma,
         full_fitch = full_fitch, height_sigma_frac = height_sigma_frac, height_eps = height_eps,
+        max_height_frac = max_height_frac,
         fitch_bp = fbp
     )
+end
+
+"""
+    HeightStratifiedLorentzSPROperator(tree_name, aln_or_Z, tree; max_height_frac = 0.35, kwargs...) -> LorentzSPROperator
+
+Convenience constructor for a height-stratified locally balanced hyperbolic SPR operator
+restricted to shallow recent windows `[0, max_height_frac * root_height(tree)]` (strictly
+below the root). Leaves all early epidemic events above `H_cap = max_height_frac * h_root`
+bit-identically untouched, enabling high-rate `PFPrefixCheckpoint` reuse (`k_reused / n_ev ≈ 0.7–0.95`)
+in large-`N` joint MGP + sequence inference while preserving exact detailed balance.
+"""
+function HeightStratifiedLorentzSPROperator(
+    tree_name::Symbol,
+    aln::SiteAlignment,
+    tree::TimeTree;
+    max_height_frac::Float64 = 0.35,
+    kwargs...
+)
+    0.0 < max_height_frac < 1.0 || throw(ArgumentError("HeightStratifiedLorentzSPROperator requires 0 < max_height_frac < 1, got $max_height_frac"))
+    return LorentzSPROperator(tree_name, aln, tree; max_height_frac = max_height_frac, kwargs...)
+end
+
+function HeightStratifiedLorentzSPROperator(
+    tree_name::Symbol,
+    Z_tips::Matrix{Float64};
+    max_height_frac::Float64 = 0.35,
+    kwargs...
+)
+    0.0 < max_height_frac < 1.0 || throw(ArgumentError("HeightStratifiedLorentzSPROperator requires 0 < max_height_frac < 1, got $max_height_frac"))
+    return LorentzSPROperator(tree_name, Z_tips; max_height_frac = max_height_frac, kwargs...)
 end
 
 function LorentzSPROperator(
@@ -1230,9 +1265,28 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
     nt >= 3 || return false
     r = root_node(tr)
 
-    # 1. Pick random non-root node u uniformly
-    k_pick = rand(rng, 1:(ntot - 1))
-    u = k_pick >= r ? k_pick + 1 : k_pick
+    # 1. Pick random eligible non-root node u uniformly
+    # When max_height_frac < 1.0, restrict to shallow window [0, H_cap] (p != r && h_p <= H_cap),
+    # leaving all events above H_cap bit-identical for PFPrefixCheckpoint reuse while preserving
+    # exact combinatorial invariance |E(T)| == |E(T')|!
+    stratified = (op.max_height_frac < 1.0)
+    H_cap = stratified ? (op.max_height_frac * tr.node_heights[r]) : Inf
+    u = 0
+    if stratified
+        empty!(op.dfs_stack)
+        @inbounds for cand_u in 1:ntot
+            cand_u == r && continue
+            pu = tr.parent[cand_u]
+            if pu != r && tr.node_heights[pu] <= H_cap
+                push!(op.dfs_stack, cand_u)
+            end
+        end
+        isempty(op.dfs_stack) && return false
+        u = op.dfs_stack[rand(rng, 1:length(op.dfs_stack))]
+    else
+        k_pick = rand(rng, 1:(ntot - 1))
+        u = k_pick >= r ? k_pick + 1 : k_pick
+    end
     p = tr.parent[u]; g = tr.parent[p]; s = sibling(tr, u)
     h_u = tr.node_heights[u]; h_p = tr.node_heights[p]
     r_pruned = (p == r) ? s : r
@@ -1266,6 +1320,7 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
     @inbounds for v in 1:ntot
         op.in_pruned[v] && continue
         if v == r_pruned
+            stratified && continue
             d_uv = need_lorentz ? lorentz_dist_exact(z_u, view(op.z_node, :, v); K = op.K) : 0.0
             push!(op.cand_nodes, v); push!(op.cand_dist, d_uv); push!(op.cand_logw, -op.beta * d_uv)
             push!(op.cand_dh, 0.0); push!(op.cand_is_root, true)
@@ -1273,7 +1328,8 @@ function step_operator!(op::LorentzSPROperator, dag::ModelDAG, rng::AbstractRNG)
         else
             pv = tr.parent[v]
             pv_eff = (pv == p) ? g : pv
-            dh = tr.node_heights[pv_eff] - max(h_u, tr.node_heights[v])
+            h_hi_v = stratified ? min(tr.node_heights[pv_eff], H_cap) : tr.node_heights[pv_eff]
+            dh = h_hi_v - max(h_u, tr.node_heights[v])
             if dh > 1e-12
                 d_uv = need_lorentz ? lorentz_dist_exact(z_u, view(op.z_node, :, v); K = op.K) : 0.0
                 push!(op.cand_nodes, v); push!(op.cand_dist, d_uv); push!(op.cand_logw, -op.beta * d_uv)

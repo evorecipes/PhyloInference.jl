@@ -14,6 +14,7 @@ Each numbered subdirectory contains a self-contained [Quarto](https://quarto.org
 | [`08_backends_and_performance`](08_backends_and_performance/08_backends_and_performance.md) | `AutoBackend`, `ExactRepeatBackend`, `Float32Backend`, `warmstart_timetree`, `LorentzSPROperator` & `sample_nrpt` |
 | [`09_mgp_phylodynamics`](09_mgp_phylodynamics/09_mgp_phylodynamics.md) | Joint sequence + outbreak reconstruction with `MGPPrior`, `SCMGPSurrogatePrior`, `LBDPExactPrior`, `sample_mgp_mcmc`, prefix-checkpointed PF, `mgp_importance_diagnostics` (IS²/PSIS), `MCMCChains` & `PairPlots` |
 | [`10_discrete_vs_marginal_mgp`](10_discrete_vs_marginal_mgp/10_discrete_vs_marginal_mgp.md) | Benchmarking `lineage_mode = :discrete` (Doob-guided exact King–Lin–Ionides), `:adaptive` (selective rare-deme exact/marginal/hybrid), and `:marginal` (Boyen–Koller RB-PF): small-$N$ SEIR oracle, stiff-$\sigma$ ($E \to 0$) boundary, scaling ($n=12$–$59$, $N=100$–$1{,}000$), and joint DA MCMC |
+| [`11_integrated_phylodynamics`](11_integrated_phylodynamics/11_integrated_phylodynamics.md) | End-to-end differentiable phylodynamics: `warmstart_phylodynamics`, `MTBDPrior` $O(N)$ tree-HMC & `posterior_branch_jumps`, exact reverse-mode structured-coalescent adjoint, continuum `InfectionAgeCoalescentPrior`, reference-normalized `multifidelity_marginal_likelihood` Bayes factors, `MomentCoalescentPrior` & `structural_tree_ppc` |
 
 ## Rendering with Quarto
 

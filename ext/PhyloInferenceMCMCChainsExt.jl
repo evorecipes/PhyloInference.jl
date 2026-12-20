@@ -196,4 +196,90 @@ function MCMCChains.Chains(
     )
 end
 
+function _extract_mgp_columns(
+    res::PhyloInference.MGPResult;
+    include_tree_metrics::Bool = true,
+    include_internals::Bool = true,
+)
+    mat, all_names, param_names, internal_names = _extract_posterior_columns(
+        res.posterior;
+        include_tree_metrics = include_tree_metrics,
+        include_internals = include_internals,
+    )
+    if include_internals
+        d = res.diagnostics
+        n = size(mat, 1)
+        if length(d.exact_ll_trace) == n && length(d.surr_ll_trace) == n && length(d.delta_trace) == n
+            extra = hcat(Float64.(d.exact_ll_trace), Float64.(d.surr_ll_trace), Float64.(d.delta_trace))
+            mat = hcat(mat, extra)
+            mgp_int = Symbol[:exact_loglik, :surrogate_loglik, :delta_loglik]
+            all_names = vcat(all_names, mgp_int)
+            internal_names = vcat(internal_names, mgp_int)
+        end
+    end
+    return mat, all_names, param_names, internal_names
+end
+
+"""
+    MCMCChains.Chains(res::MGPResult; include_tree_metrics = true, include_internals = true) -> Chains
+    MCMCChains.Chains(results::AbstractVector{<:MGPResult}; include_tree_metrics = true, include_internals = true) -> Chains
+
+Convert an [`MGPResult`](@ref) (or vector of independent `MGPResult` chains) into an
+`MCMCChains.Chains` object, including `exact_loglik`, `surrogate_loglik`, and `delta_loglik`
+in `:internals` and preserving `MGPDADiagnostics` in `chn.info.mgp_diagnostics`.
+"""
+function MCMCChains.Chains(
+    res::PhyloInference.MGPResult;
+    include_tree_metrics::Bool = true,
+    include_internals::Bool = true,
+)
+    mat, all_names, _, internal_names = _extract_mgp_columns(
+        res;
+        include_tree_metrics = include_tree_metrics,
+        include_internals = include_internals,
+    )
+    arr = reshape(mat, size(mat, 1), size(mat, 2), 1)
+    start, thin = _infer_start_thin(res.posterior.iterations)
+    sections = isempty(internal_names) ? Dict{Symbol, Vector{Symbol}}() : Dict(:internals => internal_names)
+    info = (
+        operator_stats = _operator_info(res.posterior),
+        mgp_diagnostics = res.diagnostics,
+    )
+    return MCMCChains.Chains(arr, all_names, sections; start = start, thin = thin, info = info)
+end
+
+function MCMCChains.Chains(
+    results::AbstractVector{<:PhyloInference.MGPResult};
+    include_tree_metrics::Bool = true,
+    include_internals::Bool = true,
+)
+    isempty(results) && throw(ArgumentError("Cannot construct MCMCChains.Chains from an empty vector of MGPResult"))
+    n_chains = length(results)
+    mat1, all_names, _, internal_names = _extract_mgp_columns(
+        results[1];
+        include_tree_metrics = include_tree_metrics,
+        include_internals = include_internals,
+    )
+    n_iter, n_vars = size(mat1)
+    arr = Array{Float64, 3}(undef, n_iter, n_vars, n_chains)
+    arr[:, :, 1] = mat1
+    for c in 2:n_chains
+        mat_c, names_c, _, _ = _extract_mgp_columns(
+            results[c];
+            include_tree_metrics = include_tree_metrics,
+            include_internals = include_internals,
+        )
+        names_c == all_names || throw(ArgumentError("Chain $c parameter names $names_c do not match chain 1 ($all_names)"))
+        size(mat_c, 1) == n_iter || throw(DimensionMismatch("Chain $c has $(size(mat_c, 1)) samples, expected $n_iter"))
+        arr[:, :, c] = mat_c
+    end
+    start, thin = _infer_start_thin(results[1].posterior.iterations)
+    sections = isempty(internal_names) ? Dict{Symbol, Vector{Symbol}}() : Dict(:internals => internal_names)
+    info = (
+        operator_stats = [_operator_info(r.posterior) for r in results],
+        mgp_diagnostics = [r.diagnostics for r in results],
+    )
+    return MCMCChains.Chains(arr, all_names, sections; start = start, thin = thin, info = info)
+end
+
 end # module PhyloInferenceMCMCChainsExt

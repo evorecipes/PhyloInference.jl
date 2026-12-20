@@ -202,7 +202,7 @@ function _is_free_mgp_operator(
         return true
     end
     if op isa AVMVNOperator
-        return !isempty(op.param_names) && all(p -> p != tree_name && !(p in tree_ancestors), op.param_names)
+        return op.tree_name === nothing && !isempty(op.param_names) && all(p -> p != tree_name && !(p in tree_ancestors), op.param_names)
     end
     nm = _single_param_target(op)
     if nm !== nothing
@@ -217,7 +217,9 @@ leaving `tree_name` strictly unchanged (eligible for the fixed-tree correlated M
 """
 function _is_fixed_tree_epi_operator(op::AbstractPhyloOperator, tree_name::Symbol)::Bool
     if op isa AVMVNOperator
-        return !isempty(op.param_names) && all(p -> p != tree_name, op.param_names)
+        return op.tree_name === nothing && !isempty(op.param_names) && all(p -> p != tree_name, op.param_names)
+    elseif op isa NUTSOperator
+        return !op.include_trees
     end
     nm = _single_param_target(op)
     if nm !== nothing
@@ -473,8 +475,14 @@ function sample_mgp_mcmc(
     mode::Symbol = :da,
     separate_free_moves::Bool = true,
     n_free_per_iter::Int = 2,
+    use_avmvn::Bool = true,
+    stage1_hmc::Bool = false,
+    hmc_n_leapfrog::Int = 5,
+    hmc_step_size::Float64 = 0.05,
+    hmc_weight::Float64 = 8.0,
     use_crn_param_block::Bool = false,
     crn_rho::Float64 = 0.95,
+    bridge_gamma::Float64 = 1.0,
     n_iter::Int = 2000,
     burnin::Int = 500,
     thin::Int = 5,
@@ -491,6 +499,7 @@ function sample_mgp_mcmc(
     K_mid >= 1 || throw(ArgumentError("K_mid must be >= 1, got $K_mid"))
     K_epi >= 1 || throw(ArgumentError("K_epi must be >= 1, got $K_epi"))
     0.0 <= crn_rho < 1.0 || throw(ArgumentError("crn_rho must lie in [0, 1), got $crn_rho"))
+    0.0 <= bridge_gamma <= 1.0 || throw(ArgumentError("bridge_gamma must lie in [0, 1], got $bridge_gamma"))
     mode in (:da, :surrogate, :pm) || throw(ArgumentError("mode must be :da, :surrogate, or :pm, got :$mode"))
     scan in (:random, :palindromic, :symmetric_sweep) ||
         throw(ArgumentError("scan must be :random, :palindromic, or :symmetric_sweep, got :$scan"))
@@ -529,22 +538,54 @@ function sample_mgp_mcmc(
         tn = _find_dual_fidelity_tree_node(current_dag)
         tn !== nothing || throw(ArgumentError("sample_mgp_mcmc requires a tree node with an AbstractDualFidelityTreePrior"))
 
-        all_ops = operators === nothing ?
-            default_operators(current_dag; continuous_sampler = :MH, include_topology = include_topology) :
-            AbstractPhyloOperator[op for op in operators]
-        isempty(all_ops) && error("No MCMC operators available for ModelDAG")
-
-        # Validate no NUTS/HMC operators on dual-fidelity tree
-        for op in all_ops
-            if op isa NUTSOperator
-                throw(ArgumentError("NUTSOperator is not supported inside sample_mgp_mcmc; use reversible MH operators."))
-            end
-        end
-
         curr_tnd = current_dag.nodes[tn]::StochasticNode
         curr_prior = curr_tnd.last_dist::AbstractDualFidelityTreePrior
         free_topo = supports_free_fixed_height_topology(curr_prior)
         tree_anc = _dag_ancestors(current_dag, tn)
+
+        all_ops = if operators !== nothing
+            AbstractPhyloOperator[op for op in operators]
+        else
+            ops_def = default_operators(current_dag; continuous_sampler = :MH, include_topology = include_topology)
+            # Identify continuous scalar epidemiological ancestors of the MGP tree node
+            epi_scalars = Symbol[
+                cn for cn in continuous_nodes(current_dag)
+                if (cn in tree_anc) && (current_dag[cn] isa Real)
+            ]
+            if use_avmvn && length(epi_scalars) >= 2 && !any(op -> op isa AVMVNOperator, ops_def)
+                push!(ops_def, AVMVNOperator(current_dag; include_tree = false, param_names = epi_scalars, weight = 6.0))
+            end
+            if stage1_hmc && !isempty(epi_scalars) && supports_ad_params(curr_prior)
+                push!(ops_def, NUTSOperator(;
+                    params = epi_scalars,
+                    include_continuous = true,
+                    include_trees = false,
+                    use_nuts = false,
+                    n_leapfrog = hmc_n_leapfrog,
+                    step_size = hmc_step_size,
+                    weight = hmc_weight,
+                ))
+            end
+            ops_def
+        end
+        isempty(all_ops) && error("No MCMC operators available for ModelDAG")
+
+        # Validate HMC/NUTS operators: fixed-leapfrog parameter HMC (use_nuts=false, include_trees=false)
+        # is strictly reversible once adaptation freezes at burn-in; reject tree-HMC on non-differentiable trees
+        # and adaptive NUTS unless explicitly fixed-leapfrog.
+        for op in all_ops
+            if op isa NUTSOperator
+                if op.include_trees && !supports_tree_hmc(curr_prior)
+                    throw(ArgumentError("NUTSOperator(include_trees=true) is not supported for dual-fidelity tree prior $(typeof(curr_prior)); set include_trees=false."))
+                end
+                if op.use_nuts
+                    throw(ArgumentError("Adaptive NUTS (use_nuts=true) is disabled inside sample_mgp_mcmc; use fixed-leapfrog reversible HMC (`NUTSOperator(use_nuts=false, include_trees=false)`) or MH/AVMVN operators."))
+                end
+                if !supports_ad_params(curr_prior)
+                    throw(ArgumentError("Stage-1 HMC requires a differentiable surrogate (`supports_ad_params(prior) == true`)."))
+                end
+            end
+        end
 
         free_ops = AbstractPhyloOperator[]
         stage1_ops = AbstractPhyloOperator[]
@@ -617,14 +658,14 @@ function sample_mgp_mcmc(
             exact_tree_logpdf_crn!(curr_prior, current_dag[tn], eval_cache, crn_rho, true, curr_seed, rng) :
             exact_tree_logpdf!(curr_prior, current_dag[tn], eval_cache, curr_seed)
         init_tries = 1
-        while !isfinite(curr_exact_ll) && init_tries < max_init_retries
+        while bridge_gamma > 0.0 && !isfinite(curr_exact_ll) && init_tries < max_init_retries
             curr_seed = rand(rng, UInt64)
             curr_exact_ll = use_crn ?
                 exact_tree_logpdf_crn!(curr_prior, current_dag[tn], eval_cache, crn_rho, true, curr_seed, rng) :
                 exact_tree_logpdf!(curr_prior, current_dag[tn], eval_cache, curr_seed)
             init_tries += 1
         end
-        isfinite(curr_exact_ll) || error("Initial exact MGP log-likelihood is non-finite after $max_init_retries attempts; increase Np or check initial tree/u0/origin.")
+        (bridge_gamma == 0.0 || isfinite(curr_exact_ll)) || error("Initial exact MGP log-likelihood is non-finite after $max_init_retries attempts; increase Np or check initial tree/u0/origin.")
         accept_exact_proposal!(eval_cache)
 
         c_names = continuous_nodes(current_dag)
@@ -700,7 +741,7 @@ function sample_mgp_mcmc(
             # Freeze all adaptive operators strictly before production starts!
             if step_i == burnin + 1
                 for op in all_ops
-                    if op isa AVMVNOperator || op isa StructuredCoalescentBlockOperator
+                    if op isa AVMVNOperator || op isa StructuredCoalescentBlockOperator || op isa NUTSOperator
                         op.adapt = false
                     end
                     is_reversible(op) || throw(ArgumentError(
@@ -753,8 +794,10 @@ function sample_mgp_mcmc(
                     if !in_burnin
                         crn_epi_prop_post += 1
                     end
-                    logα_crn = if isfinite(prop_exact_ll) && isfinite(prop_surr_ll)
-                        (prop_exact_ll - curr_exact_ll) - (prop_surr_ll - curr_surr_ll)
+                    logα_crn = if bridge_gamma == 0.0
+                        0.0
+                    elseif isfinite(prop_exact_ll) && isfinite(prop_surr_ll)
+                        bridge_gamma * ((prop_exact_ll - curr_exact_ll) - (prop_surr_ll - curr_surr_ll))
                     else
                         -Inf
                     end
@@ -850,10 +893,11 @@ function sample_mgp_mcmc(
                                 da_proposed_post += 1
                             end
 
-                            # Exact outer Christen–Fox ratio against π₁(· | u₁):
-                            # log α₂ = (log L̂₂(y, u₂*) - log L̂₂(x, u₂)) - (log L̂₁(y, u₁) - log L̂₁(x, u₁))
-                            logα2 = if isfinite(prop_exact_ll)
-                                (prop_exact_ll - curr_exact_ll) - (mid_ll - curr_mid_ll)
+                            # Exact outer Christen–Fox ratio against π₁(· | u₁) (tempered by bridge_gamma):
+                            logα2 = if bridge_gamma == 0.0
+                                -((mid_ll - curr_mid_ll) - (mid_surr_ll - curr_surr_ll))
+                            elseif isfinite(prop_exact_ll)
+                                bridge_gamma * ((prop_exact_ll - curr_exact_ll) - (mid_surr_ll - curr_surr_ll)) - ((mid_ll - curr_mid_ll) - (mid_surr_ll - curr_surr_ll))
                             else
                                 -Inf
                             end
@@ -907,10 +951,12 @@ function sample_mgp_mcmc(
                             da_proposed_post += 1
                         end
 
-                        # Exact Christen–Fox endpoint ratio:
-                        # log α₂ = (log L̂₂(y, u*) - log L̂₂(x, u)) - (log p̃(y) - log p̃(x))
-                        logα2 = if isfinite(prop_exact_ll) && isfinite(prop_surr_ll)
-                            (prop_exact_ll - curr_exact_ll) - (prop_surr_ll - curr_surr_ll)
+                        # Exact Christen–Fox endpoint ratio (tempered by bridge_gamma ∈ [0, 1]):
+                        # log α₂ = bridge_gamma * [(log L̂₂(y, u*) - log L̂₂(x, u)) - (log p̃(y) - log p̃(x))]
+                        logα2 = if bridge_gamma == 0.0
+                            0.0
+                        elseif isfinite(prop_exact_ll) && isfinite(prop_surr_ll)
+                            bridge_gamma * ((prop_exact_ll - curr_exact_ll) - (prop_surr_ll - curr_surr_ll))
                         else
                             -Inf
                         end
@@ -956,17 +1002,19 @@ function sample_mgp_mcmc(
                 end
             end
 
-            # 3. Record thinned post-burn-in sample (replacing surrogate tree logp with exact curr_exact_ll)
+            # 3. Record thinned post-burn-in sample (recording tempered target logp at bridge_gamma)
             if !in_burnin && ((step_i - burnin) % thin == 0)
                 lp_surr = logprior(current_dag)
                 ll_seq = current_dag.likelihood_beta == 0.0 ? 0.0 : loglikelihood(current_dag)
-                lp_exact = lp_surr - curr_surr_ll + curr_exact_ll
-                lj_exact = lp_exact + current_dag.likelihood_beta * ll_seq
+                tree_lp_targ = bridge_gamma == 0.0 ? curr_surr_ll :
+                               ((1.0 - bridge_gamma) * curr_surr_ll + bridge_gamma * curr_exact_ll)
+                lp_targ = lp_surr - curr_surr_ll + tree_lp_targ
+                lj_targ = lp_targ + current_dag.likelihood_beta * ll_seq
 
                 push!(iters, step_i)
-                push!(lp_tr, lp_exact)
+                push!(lp_tr, lp_targ)
                 push!(ll_tr, ll_seq)
-                push!(lj_tr, lj_exact)
+                push!(lj_tr, lj_targ)
                 for cn in c_names
                     push!(p_traces[cn], _copy_param_val(current_dag[cn]))
                 end
