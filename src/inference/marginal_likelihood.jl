@@ -320,41 +320,6 @@ struct MultiFidelityMarginalLikelihoodResult
     elapsed_sec::Float64
 end
 
-"""
-    multifidelity_marginal_likelihood(dag::ModelDAG;
-                                      n_stones::Int = 10,
-                                      alpha::Float64 = 0.3,
-                                      burnin_global::Int = 200,
-                                      burnin_stone::Int = 100,
-                                      n_iter_stone::Int = 250,
-                                      thin::Int = 2,
-                                      bridge_method::Symbol = :auto,
-                                      n_bridge_stones::Int = 4,
-                                      n_iter_bridge::Int = 200,
-                                      burnin_bridge::Int = 60,
-                                      K_da::Int = 6,
-                                      max_is_draws::Int = 150,
-                                      include_topology::Bool = true,
-                                      n_boot::Int = 200,
-                                      rng::AbstractRNG = Random.default_rng()) -> MultiFidelityMarginalLikelihoodResult
-
-Compute the exact marginal likelihood of a dual-fidelity phylogenetic model
-(`AbstractDualFidelityTreePrior`, e.g. `MGPPrior`) via the two-stage factorization:
-```math
-\\log \\mathcal{Z}_{\\text{exact}} = \\log \\mathcal{Z}_{\\text{surr}} +
-\\log \\mathbb{E}_{\\pi_{\\text{surr}}}\\!\\left[\\frac{\\hat{L}_{\\text{PF}}(\\theta, \\mathcal{T}, u)}{\\tilde{p}_{\\text{SC}}(\\theta, \\mathcal{T})}\\right].
-```
-1. **Stage A (Surrogate Power Posterior)**: Estimates `log_z_surr` cheaply across
-   `n_stones` power-posterior stones on the deterministic SC surrogate via Xie et al.
-   stepping-stone sampling.
-2. **Stage B (Exact PF Bridge)**:
-   - Evaluates IS²/PSIS diagnostics along cold-chain (`β = 1`) surrogate draws.
-   - When `bridge_method === :is2_psis` (or `:auto` with `pareto_k < 0.7` and zero failed
-     draws), uses the direct IS² bridge estimator with bootstrap SE.
-   - Otherwise (or when `bridge_method === :annealed_pf`), runs `n_bridge_stones`
-     tempered DA-PMMH bridge stones along `0 = γ_1 < ... < γ_M = 1` targeting
-     `π_γ ∝ π_surr ⋅ (L̂_PF / p̃_SC)^γ` and combines them via stepping-stone sampling.
-"""
 # Tempered reference-tree prior for generalized stepping-stone Stage A:
 #   log p_β(T | θ) = (1 - β) * log q(T) + β * log s(T | θ),
 # ensuring β = 0 targets normalized a(θ) q(T) (log Z(0) = log ∫ q(T) dT = 0) even when
@@ -448,6 +413,43 @@ function _power_posterior_with_ref_tree(
     return PowerPosteriorResult(bs, stone_lls, (time_ns() - t0) / 1e9)
 end
 
+"""
+    multifidelity_marginal_likelihood(dag::ModelDAG;
+                                      n_stones::Int = 10,
+                                      alpha::Float64 = 0.3,
+                                      burnin_global::Int = 200,
+                                      burnin_stone::Int = 100,
+                                      n_iter_stone::Int = 250,
+                                      thin::Int = 2,
+                                      bridge_method::Symbol = :auto,
+                                      n_bridge_stones::Int = 4,
+                                      n_iter_bridge::Int = 200,
+                                      burnin_bridge::Int = 60,
+                                      K_da::Int = 6,
+                                      max_is_draws::Int = 150,
+                                      reference_tree_prior::Union{Nothing,AbstractTreePrior} = nothing,
+                                      include_topology::Bool = true,
+                                      n_boot::Int = 200,
+                                      rng::AbstractRNG = Random.default_rng()) -> MultiFidelityMarginalLikelihoodResult
+
+Compute the exact marginal likelihood of a dual-fidelity phylogenetic model
+(`AbstractDualFidelityTreePrior`, e.g. `MGPPrior`) via the two-stage factorization:
+```math
+\\log \\mathcal{Z}_{\\text{exact}} = \\log \\mathcal{Z}_{\\text{surr}} +
+\\log \\mathbb{E}_{\\pi_{\\text{surr}}}\\!\\left[\\frac{\\hat{L}_{\\text{PF}}(\\theta, \\mathcal{T}, u)}{\\tilde{p}_{\\text{SC}}(\\theta, \\mathcal{T})}\\right].
+```
+1. **Stage A (Surrogate Power Posterior)**: Estimates `log_z_surr` cheaply across
+   `n_stones` power-posterior stones on the deterministic SC surrogate via Xie et al.
+   stepping-stone sampling (using generalized stepping-stone tempering against a
+   normalized `reference_tree_prior` when provided).
+2. **Stage B (Exact PF Bridge)**:
+   - Evaluates IS²/PSIS diagnostics along cold-chain (`β = 1`) surrogate draws.
+   - When `bridge_method === :is2_psis` (or `:auto` with `pareto_k < 0.7` and zero failed
+     draws), uses the direct IS² bridge estimator with bootstrap SE.
+   - Otherwise (or when `bridge_method === :annealed_pf`), runs `n_bridge_stones`
+     tempered DA-PMMH bridge stones along `0 = γ_1 < ... < γ_M = 1` targeting
+     `π_γ ∝ π_surr ⋅ (L̂_PF / p̃_SC)^γ` and combines them via stepping-stone sampling.
+"""
 function multifidelity_marginal_likelihood(
     dag::ModelDAG;
     n_stones::Int = 10,
