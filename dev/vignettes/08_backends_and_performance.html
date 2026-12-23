@@ -2476,7 +2476,7 @@ libhmsbeagle available on this system: false</code></pre>
 <span id="cb5-20"><a href="#cb5-20" aria-hidden="true" tabindex="-1"></a>post32 <span class="op">=</span> <span class="fu">sample_mcmc</span>(dag32; n_iter <span class="op">=</span> <span class="fl">1000</span>, burnin <span class="op">=</span> <span class="fl">250</span>, thin <span class="op">=</span> <span class="fl">5</span>, operators <span class="op">=</span> ops_spr, rng <span class="op">=</span> <span class="fu">MersenneTwister</span>(<span class="fl">7</span>))</span>
 <span id="cb5-21"><a href="#cb5-21" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;MCMC with Bit-Plane Fitch SPR completed: mean logL = %.2f</span><span class="sc">\n</span><span class="st">&quot;</span>, <span class="fu">mean</span>(post32.loglikelihood))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Warm-start result: WarmStartResult(rate=0.05, Ne=0.001, kappa=4.366, alpha=0.05, dated_ll=-5522.58, elapsed=9.856s)
+<pre><code>Warm-start result: WarmStartResult(rate=0.05, Ne=0.001, kappa=4.366, alpha=0.05, dated_ll=-5522.58, elapsed=10.348s)
 MCMC with Bit-Plane Fitch SPR completed: mean logL = -5955.92</code></pre>
 </div>
 </div>
