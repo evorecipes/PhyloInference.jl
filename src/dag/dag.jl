@@ -840,6 +840,10 @@ mutable struct ContinuousBlockLogDensity
     z_work_valid::Bool
     ctmc_adjoints::Vector{Union{Nothing, FullLikelihoodAdjoint}}
     ctmc_branch_grads::Vector{Vector{Float64}}
+    tree_prior_nodes::Vector{StochasticNode}
+    tree_prior_node_to_idx::Dict{Symbol, Int}
+    tree_prior_adjoints::Vector{Any}
+    tree_prior_grad_h::Vector{Vector{Float64}}
     tree_grad_buf::Vector{Float64}
     subs_buf::Vector{Float64}
 end
@@ -1055,6 +1059,22 @@ function compile_continuous_block(
         ctmc_branch_grads[ci] = zeros(Float64, ntotal_nodes(tr_c))
     end
 
+    # Collect non-clamped TimeTree prior nodes for single-pass full-adjoint caching
+    tree_prior_nodes = StochasticNode[]
+    tree_prior_node_to_idx = Dict{Symbol, Int}()
+    for pnd in dag.prior_nodes
+        if pnd.value isa TimeTree && pnd.last_dist isa AbstractTreePrior
+            push!(tree_prior_nodes, pnd)
+            tree_prior_node_to_idx[pnd.name] = length(tree_prior_nodes)
+        end
+    end
+    n_tp = length(tree_prior_nodes)
+    tree_prior_adjoints = Vector{Any}(nothing, n_tp)
+    tree_prior_grad_h = Vector{Vector{Float64}}(undef, n_tp)
+    for ti in 1:n_tp
+        tree_prior_grad_h[ti] = zeros(Float64, ntotal_nodes(tree_prior_nodes[ti].value::TimeTree))
+    end
+
     return ContinuousBlockLogDensity(
         dag, specs, dim, include_prior, include_jacobian, fd_eps,
         has_continuous, clamped_ctmcs, clamped_ctmc_is_mix, clamped_other,
@@ -1065,6 +1085,10 @@ function compile_continuous_block(
         false,
         Vector{Union{Nothing, FullLikelihoodAdjoint}}(nothing, n_ctmcs),
         ctmc_branch_grads,
+        tree_prior_nodes,
+        tree_prior_node_to_idx,
+        tree_prior_adjoints,
+        tree_prior_grad_h,
         zeros(Float64, max_ntot),
         zeros(Float64, max_ntot)
     )
@@ -1159,7 +1183,8 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
     dag = p.dag
 
     # Step 0: Evaluate dirty deterministic nodes, prior stochastic nodes, and non-CTMC clamped nodes
-    #         WITHOUT running full tree pruning on PhyloCTMC nodes (eliminates 100% double pruning!).
+    #         WITHOUT running full tree pruning on PhyloCTMC nodes or duplicate passes on
+    #         full-adjoint tree priors (eliminates 100% double pruning & Dual ODE solves!).
     for nd in dag.ordered_nodes
         if nd isa DeterministicNode
             if nd.dirty
@@ -1171,11 +1196,46 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
                 if nd.clamped && nd.last_dist isa PhyloCTMC
                     # Refresh distribution object only; adjoint pass below computes both logp and grad in ONE pass!
                     nd.last_dist = nd.dist_fn(dag)
+                elseif p.include_prior && !nd.clamped && haskey(p.tree_prior_node_to_idx, nd.name)
+                    nd.last_dist = nd.dist_fn(dag)
+                    if !(nd.last_dist isa AbstractTreePrior && supports_tree_prior_adjoint(nd.last_dist))
+                        nd.logp = _eval_stochastic_logp(nd, dag; force_full=false, allow_unchanged_skip=true)
+                        nd.dirty = false
+                    end
                 else
                     nd.logp = _eval_stochastic_logp(nd, dag; force_full=false, allow_unchanged_skip=true)
                     nd.dirty = false
                 end
             end
+        end
+    end
+
+    # Step 0b: Single-pass Float64 full adjoint (logp + height grad + parameter adjoint surrogate)
+    #          for any supported AbstractTreePrior (IslandStructuredCoalescentPrior, MTBDPrior, SkylineMTBDPrior).
+    n_tp = length(p.tree_prior_nodes)
+    if p.include_prior
+        @inbounds for ti in 1:n_tp
+            tnd = p.tree_prior_nodes[ti]
+            tnd.last_dist === nothing && (tnd.last_dist = tnd.dist_fn(dag))
+            tdist = tnd.last_dist
+            if tdist isa AbstractTreePrior && supports_tree_prior_adjoint(tdist)
+                tr_t = tnd.value::TimeTree
+                gh_t = p.tree_prior_grad_h[ti]
+                ntot_t = ntotal_nodes(tr_t)
+                length(gh_t) < ntot_t && resize!(gh_t, ntot_t)
+                fill!(gh_t, 0.0)
+                ll_t, adj_t = tree_logpdf_and_full_adjoint!(gh_t, tdist, tr_t)
+                tnd.logp = ll_t
+                tnd.dirty = false
+                p.tree_prior_adjoints[ti] = adj_t
+                isfinite(ll_t) || return -Inf, grad
+            else
+                p.tree_prior_adjoints[ti] = nothing
+            end
+        end
+    else
+        @inbounds for ti in 1:n_tp
+            p.tree_prior_adjoints[ti] = nothing
         end
     end
 
@@ -1274,7 +1334,12 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
         if p.include_prior
             s_val += _eval_stochastic_logp(sp_nd, dag)
             for pnd in dep_priors
-                s_val += _eval_stochastic_logp(pnd, dag)
+                ti = get(p.tree_prior_node_to_idx, pnd.name, 0)
+                if ti != 0 && p.tree_prior_adjoints[ti] !== nothing
+                    s_val += Float64(tree_prior_adjoint_surrogate(p.tree_prior_adjoints[ti], pnd.dist_fn(dag)))
+                else
+                    s_val += _eval_stochastic_logp(pnd, dag)
+                end
             end
         end
         if p.include_jacobian
@@ -1314,7 +1379,12 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
                 end
                 if p.include_prior
                     for snd in touched_stochs
-                        s_val += _eval_stochastic_logp_ad(snd, dag)
+                        ti = get(p.tree_prior_node_to_idx, snd.name, 0)
+                        if ti != 0 && p.tree_prior_adjoints[ti] !== nothing
+                            s_val += tree_prior_adjoint_surrogate(p.tree_prior_adjoints[ti], snd.dist_fn(dag))
+                        else
+                            s_val += _eval_stochastic_logp_ad(snd, dag)
+                        end
                     end
                 end
                 return s_val
@@ -1429,7 +1499,15 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
             end
 
             if p.include_prior
-                tree_logpdf_and_height_gradient!(total_gh, sp_nd.last_dist, tr)
+                ti = get(p.tree_prior_node_to_idx, sp.name, 0)
+                if ti != 0 && p.tree_prior_adjoints[ti] !== nothing
+                    gh_t = p.tree_prior_grad_h[ti]
+                    @inbounds @simd for u in 1:ntot
+                        total_gh[u] += gh_t[u]
+                    end
+                else
+                    tree_logpdf_and_height_gradient!(total_gh, sp_nd.last_dist, tr)
+                end
             end
 
             pullback_heights!(grad, sp.offset, bj, tr, total_gh, z; include_jacobian=p.include_jacobian)

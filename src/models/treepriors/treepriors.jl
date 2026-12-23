@@ -1416,3 +1416,17 @@ supports_ad_params(::BirthDeathSkylinePrior) = true
 supports_ad_params(::ConstantCoalescentPrior) = true
 supports_ad_params(::SkylineCoalescentPrior) = true
 supports_ad_params(::SkygridCoalescentPrior) = true
+
+# Optional single-pass full-adjoint protocol (loglik + height grad + parameter adjoint surrogate)
+# eliminating redundant Float64/Dual tree-prior passes inside ContinuousBlockLogDensity / NUTSOperator.
+supports_tree_prior_adjoint(::AbstractTreePrior) = false
+function tree_logpdf_and_full_adjoint!(
+    grad_h::AbstractVector{Float64},
+    p::AbstractTreePrior,
+    tree::TimeTree
+)
+    ll = tree_logpdf_and_height_gradient!(grad_h, p, tree)
+    return ll, nothing
+end
+tree_prior_adjoint_surrogate(::Nothing, ::AbstractTreePrior) =
+    error("tree_prior_adjoint_surrogate called with nothing adjoint")

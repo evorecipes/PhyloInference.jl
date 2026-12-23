@@ -754,4 +754,71 @@ end
         @test size(op_nuts.core_L) == (4, 4) # dense core Cholesky learned on Window 2 (step 85)
         @test !op_nuts.adapt                 # adaptation cleanly frozen after burn-in
     end
+
+    @testset "15. Single-Pass Full Adjoint (IslandSC & Skyline MTBD) in ContinuousBlockLogDensity" begin
+        LDP = PhyloInference.LogDensityProblems
+        # Use distinct internal node heights (no exact coalescent-time ties) for smooth FD comparison
+        tr8_nt = read_newick(
+            "(((A:0.8,B:1.2):0.7,(C:1.1,D:1.5):0.5):0.9,((E:0.9,F:1.4):0.63,(G:1.0,H:1.7):0.4):0.8);";
+            rooted = true
+        )
+        tr8_nt.max_tip_date = 6.0
+        tr8_nt.tip_dates .= [6.0 - tr8_nt.node_heights[i] for i in 1:ntips(tr8_nt)]
+        aln8 = simulate_alignment(tr8_nt, HKY85(3.0, [0.25, 0.25, 0.25, 0.25]), 150; clock = StrictClock(0.05), rng = MersenneTwister(9911))
+        dag_sc = @phylomodel begin
+            kappa ~ LogNormal(log(3.0), 0.5)
+            rate ~ LogNormal(log(0.05), 0.5)
+            ne1 ~ LogNormal(log(5.0), 0.5)
+            ne2 ~ LogNormal(log(4.0), 0.5)
+            m12 ~ LogNormal(log(0.2), 0.5)
+            m21 ~ LogNormal(log(0.15), 0.5)
+            tree ~ IslandStructuredCoalescentPrior(
+                [ne1, ne2], [0.0 m12; m21 0.0];
+                tip_states = tip_st8, demes = ["A", "B"], likelihood = :MASCOT
+            ) => copy(tr8_nt)
+            seq ~ PhyloCTMC(tree, HKY85(kappa, [0.25, 0.25, 0.25, 0.25]); clock = StrictClock(rate))
+        end
+        set_value!(dag_sc, :kappa, 2.8); set_value!(dag_sc, :rate, 0.048)
+        set_value!(dag_sc, :ne1, 4.5); set_value!(dag_sc, :ne2, 3.8)
+        set_value!(dag_sc, :m12, 0.22); set_value!(dag_sc, :m21, 0.14)
+        clamp!(dag_sc, :seq, aln8); evaluate!(dag_sc; force_full = true)
+        ldp_sc = compile_continuous_block(dag_sc; include_trees = true)
+        z_sc = pack_unconstrained(ldp_sc)
+        lp_sc, g_sc = LDP.logdensity_and_gradient(ldp_sc, z_sc)
+        @test isfinite(lp_sc)
+        @test ldp_sc.tree_prior_adjoints[1] isa PhyloInference.IslandSCAdjoint
+        g_fd_sc = _central_fd_grad(z -> LDP.logdensity(ldp_sc, z), z_sc)
+        @test maximum(abs.(g_sc .- g_fd_sc)) < 1e-4
+
+        t_root8 = root_height(tr8_nt)
+        dag_mt = @phylomodel begin
+            kappa ~ LogNormal(log(3.0), 0.5)
+            rate ~ LogNormal(log(0.05), 0.5)
+            orig ~ LogNormal(log(t_root8 + 0.5), 0.3)
+            l1a ~ LogNormal(log(1.5), 0.4); l1b ~ LogNormal(log(1.2), 0.4)
+            l2a ~ LogNormal(log(1.8), 0.4); l2b ~ LogNormal(log(1.4), 0.4)
+            q12 ~ LogNormal(log(0.2), 0.4); q21 ~ LogNormal(log(0.15), 0.4)
+            tree ~ MTBDPrior(
+                ["A", "B"],
+                [Diagonal([l1a, l1b]), Diagonal([l2a, l2b])],
+                [0.0 q12; q21 0.0],
+                [0.6, 0.7], [0.25, 0.3];
+                change_times = [0.5 * t_root8], origin = orig,
+                tip_states = tip_st8, condition_survival = true
+            ) => copy(tr8_nt)
+            seq ~ PhyloCTMC(tree, HKY85(kappa, [0.25, 0.25, 0.25, 0.25]); clock = StrictClock(rate))
+        end
+        set_value!(dag_mt, :kappa, 2.8); set_value!(dag_mt, :rate, 0.048); set_value!(dag_mt, :orig, t_root8 + 0.5)
+        set_value!(dag_mt, :l1a, 1.5); set_value!(dag_mt, :l1b, 1.2)
+        set_value!(dag_mt, :l2a, 1.8); set_value!(dag_mt, :l2b, 1.4)
+        set_value!(dag_mt, :q12, 0.2); set_value!(dag_mt, :q21, 0.15)
+        clamp!(dag_mt, :seq, aln8); evaluate!(dag_mt; force_full = true)
+        ldp_mt = compile_continuous_block(dag_mt; include_trees = true)
+        z_mt = pack_unconstrained(ldp_mt)
+        lp_mt, g_mt = LDP.logdensity_and_gradient(ldp_mt, z_mt)
+        @test isfinite(lp_mt)
+        @test ldp_mt.tree_prior_adjoints[1] isa Phylodynamics.MTBDAdjointGrad
+        g_fd_mt = _central_fd_grad(z -> LDP.logdensity(ldp_mt, z), z_mt)
+        @test maximum(abs.(g_mt .- g_fd_mt)) < 1e-4
+    end
 end

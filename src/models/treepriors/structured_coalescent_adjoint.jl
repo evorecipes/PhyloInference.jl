@@ -354,25 +354,21 @@ function _sc_pl_rhs_vjp!(
     return nothing
 end
 
-# Checkpoint record for one RK4 substep during the forward sweep
+# Checkpoint record for one RK4 substep during the forward sweep (flat-tape backed)
 struct _SCRK4SubstepCkpt
     n_ext::Int
     h0::Float64
     h1::Float64
     nsub::Int
     step::Int
-    P0::Matrix{Float64}
-    K1::Matrix{Float64}
-    K2::Matrix{Float64}
-    K3::Matrix{Float64}
-    K4::Matrix{Float64}
+    tape_off::Int   # stores 5 contiguous m×n_ext slabs: P0, K1, K2, K3, K4
     l1::Float64
     l2::Float64
     l3::Float64
     l4::Float64
 end
 
-# Checkpoint record for one coalescent node event
+# Checkpoint record for one coalescent node event (flat-tape backed)
 struct _SCCoalEventCkpt
     u::Int
     c1::Int
@@ -381,7 +377,41 @@ struct _SCCoalEventCkpt
     col2::Int
     n_ext_before::Int
     h_cur::Float64
-    P_before::Matrix{Float64}
+    tape_off::Int   # stores 1 contiguous m×n_ext_before slab: P_before
+end
+
+@inline function _tape_push_mat!(tape::Vector{Float64}, M::Matrix{Float64}, m::Int, ncols::Int)::Int
+    off = length(tape) + 1
+    len = m * ncols
+    resize!(tape, off + len - 1)
+    idx = off
+    @inbounds for z in 1:ncols, k in 1:m
+        tape[idx] = M[k, z]
+        idx += 1
+    end
+    return off
+end
+
+@inline function _tape_push_rk4!(
+    tape::Vector{Float64},
+    P::Matrix{Float64},
+    K1::Matrix{Float64},
+    K2::Matrix{Float64},
+    K3::Matrix{Float64},
+    K4::Matrix{Float64},
+    m::Int,
+    ncols::Int
+)::Int
+    off = length(tape) + 1
+    len = m * ncols
+    resize!(tape, off + 5 * len - 1)
+    idx = off
+    @inbounds for z in 1:ncols, k in 1:m; tape[idx] = P[k, z]; idx += 1; end
+    @inbounds for z in 1:ncols, k in 1:m; tape[idx] = K1[k, z]; idx += 1; end
+    @inbounds for z in 1:ncols, k in 1:m; tape[idx] = K2[k, z]; idx += 1; end
+    @inbounds for z in 1:ncols, k in 1:m; tape[idx] = K3[k, z]; idx += 1; end
+    @inbounds for z in 1:ncols, k in 1:m; tape[idx] = K4[k, z]; idx += 1; end
+    return off
 end
 
 """
@@ -483,10 +513,17 @@ function structured_coalescent_reverse_adjoint!(
     pv_Y = Vector{Float64}(undef, m)
     pa = Vector{Float64}(undef, m)
 
-    # Tape of interval RK4 checkpoints & node events
+    # Tape of interval RK4 checkpoints & node events (single flat buffer eliminates ~3,000+ matrix allocs)
+    is_const_traj = traj.constant || K_grid == 1
+    tape = Float64[]
+    sizehint!(tape, min(5 * m * nt * max(min_substeps, 4) * max(nt, 4), 4_000_000))
     interval_substeps = Vector{Vector{_SCRK4SubstepCkpt}}(undef, ntot)
     coal_ckpts = Vector{Union{Nothing, _SCCoalEventCkpt}}(undef, ntot)
     tip_cols = zeros(Int, ntot)
+
+    if is_const_traj
+        _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, 0.0)
+    end
 
     loglik = 0.0
     L_accum = 0.0
@@ -509,30 +546,24 @@ function structured_coalescent_reverse_adjoint!(
                 ha = h_prev + (step - 1) * dh
                 hm = ha + half_dh
                 hb = h_prev + step * dh
-                P0_copy = copy(view(P, 1:m, 1:n_ext))
 
-                _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, ha)
+                !is_const_traj && _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, ha)
                 l1 = _sc_pl_rhs!(K1, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, P, n_ext, m, min_y, is_mascot, ode_epb, finite_sample_F)
 
                 @inbounds for z in 1:n_ext, k in 1:m; Ptmp[k, z] = P[k, z] + half_dh * K1[k, z]; end
-                _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hm)
+                !is_const_traj && _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hm)
                 l2 = _sc_pl_rhs!(K2, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, Ptmp, n_ext, m, min_y, is_mascot, ode_epb, finite_sample_F)
 
                 @inbounds for z in 1:n_ext, k in 1:m; Ptmp[k, z] = P[k, z] + half_dh * K2[k, z]; end
                 l3 = _sc_pl_rhs!(K3, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, Ptmp, n_ext, m, min_y, is_mascot, ode_epb, finite_sample_F)
 
                 @inbounds for z in 1:n_ext, k in 1:m; Ptmp[k, z] = P[k, z] + dh * K3[k, z]; end
-                _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hb)
+                !is_const_traj && _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hb)
                 l4 = _sc_pl_rhs!(K4, Rmat, phi, A, Yeff, uvec, Fbuf, Gbuf, Ybuf, Ptmp, n_ext, m, min_y, is_mascot, ode_epb, finite_sample_F)
 
+                toff = _tape_push_rk4!(tape, P, K1, K2, K3, K4, m, n_ext)
                 push!(sub_list, _SCRK4SubstepCkpt(
-                    n_ext, h_prev, h_cur, nsub, step,
-                    P0_copy,
-                    copy(view(K1, 1:m, 1:n_ext)),
-                    copy(view(K2, 1:m, 1:n_ext)),
-                    copy(view(K3, 1:m, 1:n_ext)),
-                    copy(view(K4, 1:m, 1:n_ext)),
-                    l1, l2, l3, l4
+                    n_ext, h_prev, h_cur, nsub, step, toff, l1, l2, l3, l4
                 ))
 
                 @inbounds for z in 1:n_ext, k in 1:m
@@ -563,9 +594,10 @@ function structured_coalescent_reverse_adjoint!(
                 c1, c2 = c2, c1
             end
 
-            coal_ckpts[idx_e] = _SCCoalEventCkpt(u, c1, c2, col1, col2, n_ext, h_cur, copy(view(P, 1:m, 1:n_ext)))
+            coff = _tape_push_mat!(tape, P, m, n_ext)
+            coal_ckpts[idx_e] = _SCCoalEventCkpt(u, c1, c2, col1, col2, n_ext, h_cur, coff)
 
-            _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, h_cur)
+            !is_const_traj && _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, h_cur)
             @inbounds for k in 1:m
                 s = 0.0
                 for z in 1:n_ext; s += P[k, z]; end
@@ -638,6 +670,7 @@ function structured_coalescent_reverse_adjoint!(
     pv_Y_bar = zeros(Float64, m)
     f_pv_vec = zeros(Float64, m)
     f_pu_vec = zeros(Float64, m)
+    p_par_bar = Vector{Float64}(undef, m)
     h_adj = zeros(Float64, ntot)
 
     # Note: loglik only subtracts L_accum at coalescent events; after the final (root) coalescent event
@@ -658,10 +691,9 @@ function structured_coalescent_reverse_adjoint!(
             n_eb = ck.n_ext_before
             col1 = ck.col1
             col2 = ck.col2
-            Pb = ck.P_before
+            Pb = reshape(view(tape, ck.tape_off:(ck.tape_off + m * n_eb - 1)), m, n_eb)
             # Undo swap-remove on P_bar:
             # Forward moved column n_eb -> col2 (if col2 != n_eb) and wrote parent u -> col1
-            p_par_bar = Vector{Float64}(undef, m)
             @inbounds for k in 1:m
                 p_par_bar[k] = P_bar[k, col1]
                 P_bar[k, col1] = 0.0
@@ -678,7 +710,7 @@ function structured_coalescent_reverse_adjoint!(
             end
 
             # Recompute coalescent node quantities at h_cur
-            _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, ck.h_cur)
+            !is_const_traj && _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, ck.h_cur)
             @inbounds for k in 1:m
                 s = 0.0
                 for z in 1:n_eb; s += Pb[k, z]; end
@@ -778,8 +810,13 @@ function structured_coalescent_reverse_adjoint!(
                 hm = ha + half_dh
                 hb = ck.h0 + ck.step * dh
 
-                P0 = ck.P0
-                ckK1 = ck.K1; ckK2 = ck.K2; ckK3 = ck.K3; ckK4 = ck.K4
+                slab_len = m * ne
+                o0 = ck.tape_off
+                P0   = reshape(view(tape, o0:(o0 + slab_len - 1)), m, ne)
+                ckK1 = reshape(view(tape, (o0 + slab_len):(o0 + 2 * slab_len - 1)), m, ne)
+                ckK2 = reshape(view(tape, (o0 + 2 * slab_len):(o0 + 3 * slab_len - 1)), m, ne)
+                ckK3 = reshape(view(tape, (o0 + 3 * slab_len):(o0 + 4 * slab_len - 1)), m, ne)
+                ckK4 = reshape(view(tape, (o0 + 4 * slab_len):(o0 + 5 * slab_len - 1)), m, ne)
 
                 # Direct dh adjoint from final RK4 combination
                 dh_bar = (L_bar / 6.0) * (ck.l1 + 2.0 * ck.l2 + 2.0 * ck.l3 + ck.l4)
@@ -802,7 +839,7 @@ function structured_coalescent_reverse_adjoint!(
                     Ptmp[k, z] = P0[k, z] + dh * ckK3[k, z]
                     P_stage_bar[k, z] = 0.0
                 end
-                _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hb)
+                !is_const_traj && _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hb)
                 _sc_pl_rhs_vjp!(
                     P_stage_bar, F_bar, G_bar, Y_bar, K_bar, sixth_dh * L_bar,
                     Ptmp, Fbuf, Gbuf, Ybuf, ne, m, min_y, is_mascot, ode_epb, finite_sample_F,
@@ -821,7 +858,7 @@ function structured_coalescent_reverse_adjoint!(
                     Ptmp[k, z] = P0[k, z] + half_dh * ckK2[k, z]
                     P_stage_bar[k, z] = 0.0
                 end
-                _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hm)
+                !is_const_traj && _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, hm)
                 _sc_pl_rhs_vjp!(
                     P_stage_bar, F_bar, G_bar, Y_bar, K3_bar, (2.0 * sixth_dh) * L_bar,
                     Ptmp, Fbuf, Gbuf, Ybuf, ne, m, min_y, is_mascot, ode_epb, finite_sample_F,
@@ -857,7 +894,7 @@ function structured_coalescent_reverse_adjoint!(
                 @inbounds for z in 1:ne, k in 1:m
                     P_stage_bar[k, z] = 0.0
                 end
-                _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, ha)
+                !is_const_traj && _interp_fgy!(Fbuf, Gbuf, Ybuf, traj, ha)
                 _sc_pl_rhs_vjp!(
                     P_stage_bar, F_bar, G_bar, Y_bar, K1_bar, sixth_dh * L_bar,
                     P0, Fbuf, Gbuf, Ybuf, ne, m, min_y, is_mascot, ode_epb, finite_sample_F,
@@ -886,4 +923,77 @@ function structured_coalescent_reverse_adjoint!(
         grad_h[u] += h_adj[u]
     end
     return loglik
+end
+
+# ------------------------------------------------------------------------------
+# Single-Pass Full Adjoint (Heights + Ne + M) for IslandStructuredCoalescentPrior
+# ------------------------------------------------------------------------------
+
+struct IslandSCAdjoint
+    grad_Ne::Vector{Float64}
+    grad_M::Matrix{Float64}
+end
+
+supports_tree_prior_adjoint(p::IslandStructuredCoalescentPrior) =
+    (p.likelihood === :MASCOT || p.likelihood === :SC || p.likelihood === :PL1)
+
+function tree_logpdf_and_full_adjoint!(
+    grad_h::AbstractVector{Float64},
+    p::IslandStructuredCoalescentPrior,
+    tree::TimeTree
+)
+    is_valid_timetree(tree) || return -Inf, nothing
+    m = length(p.Ne)
+    Ne_f = Float64[Float64(ForwardDiff.value(p.Ne[k])) for k in 1:m]
+    M_f = Float64[Float64(ForwardDiff.value(p.M[k, l])) for k in 1:m, l in 1:m]
+    p_f = p isa IslandStructuredCoalescentPrior{Float64} ? p :
+        IslandStructuredCoalescentPrior{Float64}(
+            Ne_f, M_f, p.demes, p.tip_states, p.sample_states,
+            p.likelihood, p.min_substeps, p.min_y, p.spec_cache
+        )
+    traj = demographic_trajectory(p_f, tree)
+    S = _sc_sample_states(p_f, tree, m)
+    F_bar = [zeros(Float64, m, m)]
+    G_bar = [zeros(Float64, m, m)]
+    Y_bar = [zeros(Float64, m)]
+    ll = structured_coalescent_reverse_adjoint!(
+        grad_h, tree, S, traj;
+        likelihood = p_f.likelihood,
+        min_substeps = p_f.min_substeps,
+        step_size_res = 2.0,
+        min_y = p_f.min_y,
+        time_of_origin_boundary_condition = false,
+        enforce_pop_bound = false,
+        traj_F_bar = F_bar,
+        traj_G_bar = G_bar,
+        traj_Y_bar = Y_bar
+    )
+    isfinite(ll) || return -Inf, nothing
+    Fb = F_bar[1]; Gb = G_bar[1]; Yb = Y_bar[1]
+    grad_Ne = Vector{Float64}(undef, m)
+    grad_M = zeros(Float64, m, m)
+    @inbounds for k in 1:m
+        g_ne = 0.5 * Fb[k, k] + Yb[k]
+        for j in 1:m
+            j == k && continue
+            # G[j, k] = Ne[k] * M[k, j]
+            g_ne += Gb[j, k] * M_f[k, j]
+            grad_M[k, j] = Gb[j, k] * Ne_f[k]
+        end
+        grad_Ne[k] = g_ne
+    end
+    return ll, IslandSCAdjoint(grad_Ne, grad_M)
+end
+
+function tree_prior_adjoint_surrogate(adj::IslandSCAdjoint, p::IslandStructuredCoalescentPrior{T}) where {T<:Real}
+    m = length(p.Ne)
+    s = zero(T)
+    @inbounds for k in 1:m
+        s += adj.grad_Ne[k] * p.Ne[k]
+        for j in 1:m
+            j == k && continue
+            s += adj.grad_M[k, j] * p.M[k, j]
+        end
+    end
+    return s
 end

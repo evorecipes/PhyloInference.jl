@@ -790,6 +790,7 @@ end
 
 PhyloInference.supports_ad_params(::_SAASIPrior) = true
 PhyloInference.supports_tree_hmc(::_SAASIPrior) = true
+PhyloInference.supports_tree_prior_adjoint(::_SAASIPrior) = true
 
 """
     SAASIPrior(params::SAASIParams, Q::AbstractMatrix; tip_states = nothing,
@@ -907,6 +908,58 @@ function PhyloInference.tree_logpdf_and_height_gradient!(
     )
 end
 
+function PhyloInference.tree_logpdf_and_full_adjoint!(
+    grad_h::AbstractVector{Float64},
+    p::_SAASIPrior,
+    tree::PhyloInference.TimeTree
+)
+    PhyloInference.is_valid_timetree(tree) || return -Inf, nothing
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
+    m = length(p.lambda)
+    lam_mat = zeros(Float64, m, m)
+    @inbounds for i in 1:m
+        lam_mat[i, i] = Float64(ForwardDiff.value(p.lambda[i]))
+    end
+    Qf = Float64[Float64(ForwardDiff.value(x)) for x in p.Q]
+    muf = Float64[Float64(ForwardDiff.value(x)) for x in p.mu]
+    psif = Float64[Float64(ForwardDiff.value(x)) for x in p.psi]
+    rhof = p.rho === nothing ? nothing : Float64[Float64(ForwardDiff.value(x)) for x in p.rho]
+    rpf = Float64[Float64(ForwardDiff.value(x)) for x in p.root_prior]
+    return Phylodynamics.mtbd_loglik_and_full_grad!(
+        grad_h, tree.parent, tree.children, tree.node_heights, t_states,
+        lam_mat, Qf, muf, psif;
+        rho = rhof,
+        root_prior = rpf,
+        oriented = p.oriented,
+        condition_survival = p.condition_survival,
+        use_rho_at_tips = p.use_rho_at_tips
+    )
+end
+
+function PhyloInference.tree_prior_adjoint_surrogate(
+    adj::Phylodynamics.MTBDAdjointGrad,
+    p::_SAASIPrior{T}
+) where {T<:Real}
+    m = length(p.lambda)
+    gl = adj.grad_lambdas[1]
+    gQ = adj.grad_Qs[1]
+    gm = adj.grad_mus[1]
+    gp = adj.grad_psis[1]
+    s = zero(T)
+    @inbounds for i in 1:m
+        s += gl[i, i] * p.lambda[i] + gm[i] * p.mu[i] + gp[i] * p.psi[i] + adj.grad_root_prior[i] * p.root_prior[i]
+        for j in 1:m
+            j != i && (s += gQ[i, j] * p.Q[i, j])
+        end
+    end
+    if p.rho !== nothing
+        @inbounds for i in 1:m
+            s += adj.grad_rho[i] * p.rho[i]
+        end
+    end
+    return s
+end
+
 # ------------------------------------------------------------------------------
 # 6b. General Cross-Deme AD-Native MTBDPrior with Exact O(N) Height Gradients
 # ------------------------------------------------------------------------------
@@ -928,6 +981,7 @@ end
 
 PhyloInference.supports_ad_params(::_MTBDPrior) = true
 PhyloInference.supports_tree_hmc(::_MTBDPrior) = true
+PhyloInference.supports_tree_prior_adjoint(::_MTBDPrior) = true
 
 struct _SkylineMTBDPrior{T<:Real} <: PhyloInference.AbstractTreePrior
     states::Vector{String}
@@ -947,6 +1001,7 @@ end
 
 PhyloInference.supports_ad_params(::_SkylineMTBDPrior) = true
 PhyloInference.supports_tree_hmc(::_SkylineMTBDPrior) = true
+PhyloInference.supports_tree_prior_adjoint(::_SkylineMTBDPrior) = true
 
 function _normalize_mtbd_Q(::Type{T}, Q::AbstractMatrix, m::Int)::Matrix{T} where {T<:Real}
     size(Q) == (m, m) || throw(DimensionMismatch("Q must be $m × $m"))
@@ -1212,6 +1267,113 @@ function PhyloInference.tree_logpdf_and_height_gradient!(
         contemporaneous_tol = p.contemporaneous_tol,
         use_rho_at_tips = true
     )
+end
+
+function PhyloInference.tree_logpdf_and_full_adjoint!(
+    grad_h::AbstractVector{Float64},
+    p::_MTBDPrior,
+    tree::PhyloInference.TimeTree
+)
+    PhyloInference.is_valid_timetree(tree) || return -Inf, nothing
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
+    lamf = Float64[Float64(ForwardDiff.value(x)) for x in p.lambda]
+    Qf = Float64[Float64(ForwardDiff.value(x)) for x in p.Q]
+    muf = Float64[Float64(ForwardDiff.value(x)) for x in p.mu]
+    psif = Float64[Float64(ForwardDiff.value(x)) for x in p.psi]
+    rhof = Float64[Float64(ForwardDiff.value(x)) for x in p.rho]
+    rpf = Float64[Float64(ForwardDiff.value(x)) for x in p.root_prior]
+    origf = p.origin === nothing ? nothing : Float64(ForwardDiff.value(p.origin))
+    return Phylodynamics.mtbd_loglik_and_full_grad!(
+        grad_h, tree.parent, tree.children, tree.node_heights, t_states,
+        lamf, Qf, muf, psif;
+        rho = rhof,
+        root_prior = rpf,
+        origin = origf,
+        oriented = p.oriented,
+        condition_survival = p.condition_survival,
+        contemporaneous_tol = p.contemporaneous_tol,
+        use_rho_at_tips = true
+    )
+end
+
+function PhyloInference.tree_prior_adjoint_surrogate(
+    adj::Phylodynamics.MTBDAdjointGrad,
+    p::_MTBDPrior{T}
+) where {T<:Real}
+    m = length(p.mu)
+    gl = adj.grad_lambdas[1]
+    gQ = adj.grad_Qs[1]
+    gm = adj.grad_mus[1]
+    gp = adj.grad_psis[1]
+    s = zero(T)
+    @inbounds for i in 1:m
+        s += gm[i] * p.mu[i] + gp[i] * p.psi[i] + adj.grad_rho[i] * p.rho[i] + adj.grad_root_prior[i] * p.root_prior[i]
+        for j in 1:m
+            s += gl[i, j] * p.lambda[i, j]
+            j != i && (s += gQ[i, j] * p.Q[i, j])
+        end
+    end
+    if p.origin !== nothing
+        s += adj.grad_origin * p.origin
+    end
+    return s
+end
+
+function PhyloInference.tree_logpdf_and_full_adjoint!(
+    grad_h::AbstractVector{Float64},
+    p::_SkylineMTBDPrior,
+    tree::PhyloInference.TimeTree
+)
+    PhyloInference.is_valid_timetree(tree) || return -Inf, nothing
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
+    K = length(p.lambdas)
+    lamf = Matrix{Float64}[Float64[Float64(ForwardDiff.value(x)) for x in p.lambdas[k]] for k in 1:K]
+    Qf = Matrix{Float64}[Float64[Float64(ForwardDiff.value(x)) for x in p.Qs[k]] for k in 1:K]
+    muf = Vector{Float64}[Float64[Float64(ForwardDiff.value(x)) for x in p.mus[k]] for k in 1:K]
+    psif = Vector{Float64}[Float64[Float64(ForwardDiff.value(x)) for x in p.psis[k]] for k in 1:K]
+    rhof = Float64[Float64(ForwardDiff.value(x)) for x in p.rho]
+    rpf = Float64[Float64(ForwardDiff.value(x)) for x in p.root_prior]
+    origf = p.origin === nothing ? nothing : Float64(ForwardDiff.value(p.origin))
+    return Phylodynamics.mtbd_skyline_loglik_and_full_grad!(
+        grad_h, tree.parent, tree.children, tree.node_heights, t_states,
+        lamf, Qf, muf, psif, p.change_times;
+        rho = rhof,
+        root_prior = rpf,
+        origin = origf,
+        oriented = p.oriented,
+        condition_survival = p.condition_survival,
+        contemporaneous_tol = p.contemporaneous_tol,
+        use_rho_at_tips = true
+    )
+end
+
+function PhyloInference.tree_prior_adjoint_surrogate(
+    adj::Phylodynamics.MTBDAdjointGrad,
+    p::_SkylineMTBDPrior{T}
+) where {T<:Real}
+    K = length(p.lambdas)
+    m = length(p.mus[1])
+    s = zero(T)
+    @inbounds for k in 1:K
+        gl = adj.grad_lambdas[k]; lam = p.lambdas[k]
+        gQ = adj.grad_Qs[k];      Qk  = p.Qs[k]
+        gm = adj.grad_mus[k];     muk = p.mus[k]
+        gp = adj.grad_psis[k];    psk = p.psis[k]
+        for i in 1:m
+            s += gm[i] * muk[i] + gp[i] * psk[i]
+            for j in 1:m
+                s += gl[i, j] * lam[i, j]
+                j != i && (s += gQ[i, j] * Qk[i, j])
+            end
+        end
+    end
+    @inbounds for i in 1:m
+        s += adj.grad_rho[i] * p.rho[i] + adj.grad_root_prior[i] * p.root_prior[i]
+    end
+    if p.origin !== nothing
+        s += adj.grad_origin * p.origin
+    end
+    return s
 end
 
 # ------------------------------------------------------------------------------
