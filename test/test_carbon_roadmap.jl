@@ -701,4 +701,57 @@ end
         p_fp2 = MGPPrior(lbdp_c1, (I = 2.0,), (λ = 1.2, μ = 0.4, ψ = 0.15, χ = 0.25), 6.5; tf = 6.5, use_sc_bridge = true, warn_bk = false)
         @test PhyloInference.mgp_input_fingerprint(p_fp1, tr8_dated) != PhyloInference.mgp_input_fingerprint(p_fp2, tr8_dated)
     end
+
+    @testset "14. Skyline MTBDPrior O(N) Gradients & Block-Dense Preconditioned NUTSOperator" begin
+        demes_s = ["D1", "D2"]
+        Q_s = [-0.20 0.20; 0.30 -0.30]
+        mu_s = [0.45, 0.40]
+        psi_s = [0.18, 0.15]
+        rho_s = [0.05, 0.05]
+        ct_s = [0.45 * root_height(tr8_dated)]
+        orig_s = root_height(tr8_dated) + 0.5
+
+        p_sky = MTBDPrior(
+            demes_s, [[1.1 0.2; 0.12 0.85], [1.6 0.25; 0.15 1.2]], Q_s, mu_s, psi_s;
+            change_times = ct_s, rho = rho_s, origin = orig_s,
+            tip_states = tip_st8, condition_survival = true,
+        )
+        @test supports_ad_params(p_sky)
+        @test supports_tree_hmc(p_sky)
+
+        gh_s = zeros(Float64, ntotal_nodes(tr8_dated))
+        ll_s = tree_logpdf_and_height_gradient!(gh_s, p_sky, tr8_dated)
+        @test isfinite(ll_s)
+        max_h_err = 0.0
+        for u in (ntips(tr8_dated) + 1):ntotal_nodes(tr8_dated)
+            trp = copy(tr8_dated); trp.node_heights[u] += 1e-6; sync_branch_lengths!(trp)
+            trm = copy(tr8_dated); trm.node_heights[u] -= 1e-6; sync_branch_lengths!(trm)
+            fd = (tree_logpdf(p_sky, trp) - tree_logpdf(p_sky, trm)) / 2e-6
+            max_h_err = max(max_h_err, abs(gh_s[u] - fd))
+        end
+        @test max_h_err < 2e-6
+
+        # Joint NUTS sampling with block-dense core preconditioning on Skyline MTBDPrior + origin
+        aln8 = simulate_alignment(tr8_dated, HKY85(3.0, [0.25, 0.25, 0.25, 0.25]), 200; clock = StrictClock(0.05), rng = MersenneTwister(9901))
+        dag_sky = @phylomodel begin
+            lam1 ~ LogNormal(log(1.1), 0.35)
+            lam2 ~ LogNormal(log(1.6), 0.35)
+            rate ~ LogNormal(log(0.05), 0.35)
+            tree ~ MTBDPrior(
+                demes_s, [[lam1 0.2; 0.12 0.85], [lam2 0.25; 0.15 1.2]], Q_s, mu_s, psi_s;
+                change_times = ct_s, rho = rho_s, origin = orig_s,
+                tip_states = tip_st8, condition_survival = true,
+            ) => copy(tr8_dated)
+            seq ~ PhyloCTMC(tree, HKY85(3.0, [0.25, 0.25, 0.25, 0.25]); clock = StrictClock(rate))
+        end
+        set_value!(dag_sky, :lam1, 1.1); set_value!(dag_sky, :lam2, 1.6); set_value!(dag_sky, :rate, 0.05)
+        clamp!(dag_sky, :seq, aln8); evaluate!(dag_sky; force_full = true)
+        op_nuts = NUTSOperator(include_continuous = true, include_trees = true, use_nuts = true,
+                               max_depth = 4, step_size = 0.05, adapt_mass = true, dense_core = true, weight = 15.0)
+        post_sky = sample_mcmc(dag_sky; operators = [op_nuts], n_iter = 135, burnin = 95, thin = 1, rng = MersenneTwister(9902))
+        @test length(post_sky.logjoint) == 40
+        @test all(isfinite, post_sky.logjoint)
+        @test size(op_nuts.core_L) == (4, 4) # dense core Cholesky learned on Window 2 (step 85)
+        @test !op_nuts.adapt                 # adaptation cleanly frozen after burn-in
+    end
 end

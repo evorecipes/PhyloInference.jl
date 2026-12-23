@@ -1,6 +1,6 @@
 name = "PhyloInference"
 uuid = "b4f9c3e2-71a4-4e8b-9d2c-6a5e1f8c4d90"
-version = "0.5.0"
+version = "0.5.1"
 authors = ["Simon D. W. Frost <sdwfrost@gmail.com>"]
 
 [deps]

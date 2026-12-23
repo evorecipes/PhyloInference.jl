@@ -919,6 +919,7 @@ struct _MTBDPrior{T<:Real} <: PhyloInference.AbstractTreePrior
     psi::Vector{T}
     rho::Vector{T}
     root_prior::Vector{T}
+    origin::Union{Nothing, T}
     tip_states::Union{Nothing, Vector{Int}}
     oriented::Bool
     condition_survival::Bool
@@ -928,18 +929,60 @@ end
 PhyloInference.supports_ad_params(::_MTBDPrior) = true
 PhyloInference.supports_tree_hmc(::_MTBDPrior) = true
 
+struct _SkylineMTBDPrior{T<:Real} <: PhyloInference.AbstractTreePrior
+    states::Vector{String}
+    lambdas::Vector{Matrix{T}}
+    Qs::Vector{Matrix{T}}
+    mus::Vector{Vector{T}}
+    psis::Vector{Vector{T}}
+    change_times::Vector{Float64}
+    rho::Vector{T}
+    root_prior::Vector{T}
+    origin::Union{Nothing, T}
+    tip_states::Union{Nothing, Vector{Int}}
+    oriented::Bool
+    condition_survival::Bool
+    contemporaneous_tol::Float64
+end
+
+PhyloInference.supports_ad_params(::_SkylineMTBDPrior) = true
+PhyloInference.supports_tree_hmc(::_SkylineMTBDPrior) = true
+
+function _normalize_mtbd_Q(::Type{T}, Q::AbstractMatrix, m::Int)::Matrix{T} where {T<:Real}
+    size(Q) == (m, m) || throw(DimensionMismatch("Q must be $m × $m"))
+    Qm = Matrix{T}(Q)
+    @inbounds for i in 1:m
+        rs = zero(T)
+        for j in 1:m
+            j != i && (rs += Qm[i, j])
+        end
+        Qm[i, i] = -rs
+    end
+    return Qm
+end
+
 """
     MTBDPrior(states, lambda, Q, mu, psi; rho = nothing, root_prior = nothing,
+              origin = nothing, tip_states = nothing, oriented = false,
+              condition_survival = false, contemporaneous_tol = 1e-9)
+    MTBDPrior(states, lambdas::AbstractVector{<:AbstractMatrix}, Q, mu, psi;
+              change_times, rho = nothing, root_prior = nothing, origin = nothing,
               tip_states = nothing, oriented = false, condition_survival = false,
               contemporaneous_tol = 1e-9)
-    MTBDPrior(params::MTBDParams; tip_states = nothing, oriented = false,
-              condition_survival = false, contemporaneous_tol = 1e-9)
+    MTBDPrior(params::MTBDParams; tip_states = nothing, origin = nothing,
+              oriented = false, condition_survival = false, contemporaneous_tol = 1e-9)
 
 `TimeTree`-native, `ForwardDiff`-differentiable Multi-Type Birth-Death-Migration-Sampling
-(MTBD) tree prior supporting general within-deme (`lambda[i,i]`) and cross-deme
-(`lambda[i,j]`) transmission, per-lineage migration `Q`, natural death `mu`, continuous
-sampling `psi`, and contemporaneous sampling `rho`, with exact \$O(N)\$ analytical
-adjoint internal-node height gradients for `NUTSOperator(include_trees = true)`.
+(MTBD / BDMM-Prime) tree prior supporting constant or piecewise-constant (Skyline) epochs
+with general within-deme (`lambda[i,i]`) and cross-deme (`lambda[i,j]`) transmission,
+per-lineage migration `Q`, natural death `mu`, continuous sampling `psi`, contemporaneous
+sampling `rho`, optional `origin` stem, and exact \$O(N)\$ analytical adjoint internal-node
+height gradients for `NUTSOperator(include_trees = true)`.
+
+For Skyline models (`lambdas` as a length-`K` vector of `m × m` matrices with `K - 1`
+strictly increasing backward `change_times`), `Q`, `mu`, and `psi` may each be supplied
+either as a single constant matrix/vector (broadcast across all `K` epochs) or as a
+length-`K` vector of per-epoch matrices/vectors.
 """
 function PhyloInference.MTBDPrior(
     states::AbstractVector{<:AbstractString},
@@ -949,6 +992,7 @@ function PhyloInference.MTBDPrior(
     psi::AbstractVector{<:Real};
     rho::Union{Nothing, AbstractVector{<:Real}} = nothing,
     root_prior::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    origin::Union{Nothing, Real} = nothing,
     tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
     oriented::Bool = false,
     condition_survival::Bool = false,
@@ -960,16 +1004,10 @@ function PhyloInference.MTBDPrior(
     T = promote_type(
         Float64, eltype(lambda), eltype(Q), eltype(mu), eltype(psi),
         rho === nothing ? Float64 : eltype(rho),
-        root_prior === nothing ? Float64 : eltype(root_prior)
+        root_prior === nothing ? Float64 : eltype(root_prior),
+        origin === nothing ? Float64 : typeof(origin)
     )
-    Qm = Matrix{T}(Q)
-    @inbounds for i in 1:m
-        rs = zero(T)
-        for j in 1:m
-            j != i && (rs += Qm[i, j])
-        end
-        Qm[i, i] = -rs
-    end
+    Qm = _normalize_mtbd_Q(T, Q, m)
     rhov = rho === nothing ? zeros(T, m) : Vector{T}(collect(rho))
     rpv = root_prior === nothing ? fill(T(1.0 / m), m) : Vector{T}(collect(root_prior))
     return _MTBDPrior{T}(
@@ -980,6 +1018,63 @@ function PhyloInference.MTBDPrior(
         Vector{T}(collect(psi)),
         rhov,
         rpv,
+        origin === nothing ? nothing : T(origin),
+        tip_states === nothing ? nothing : Int.(collect(tip_states)),
+        oriented,
+        condition_survival,
+        Float64(contemporaneous_tol)
+    )
+end
+
+function PhyloInference.MTBDPrior(
+    states::AbstractVector{<:AbstractString},
+    lambdas::AbstractVector{<:AbstractMatrix{<:Real}},
+    Q,
+    mu,
+    psi;
+    change_times::AbstractVector{<:Real},
+    rho::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    root_prior::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    origin::Union{Nothing, Real} = nothing,
+    tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
+    oriented::Bool = false,
+    condition_survival::Bool = false,
+    contemporaneous_tol::Float64 = 1e-9
+)
+    m = length(states)
+    K = length(lambdas)
+    K >= 1 || throw(ArgumentError("lambdas must contain at least 1 epoch"))
+    length(change_times) == K - 1 ||
+        throw(DimensionMismatch("Expected $(K - 1) change_times for $K epochs, got $(length(change_times))"))
+    Q_list = Q isa AbstractMatrix ? [Q for _ in 1:K] : collect(Q)
+    mu_list = mu isa AbstractVector{<:Real} ? [mu for _ in 1:K] : collect(mu)
+    psi_list = psi isa AbstractVector{<:Real} ? [psi for _ in 1:K] : collect(psi)
+    (length(Q_list) == K && length(mu_list) == K && length(psi_list) == K) ||
+        throw(DimensionMismatch("Q, mu, and psi must match epoch count K = $K"))
+
+    T = Float64
+    for k in 1:K
+        size(lambdas[k]) == (m, m) || throw(DimensionMismatch("lambdas[$k] must be $m × $m"))
+        length(mu_list[k]) == m && length(psi_list[k]) == m ||
+            throw(DimensionMismatch("mu[$k] and psi[$k] must have length $m"))
+        T = promote_type(T, eltype(lambdas[k]), eltype(Q_list[k]), eltype(mu_list[k]), eltype(psi_list[k]))
+    end
+    rho !== nothing && (T = promote_type(T, eltype(rho)))
+    root_prior !== nothing && (T = promote_type(T, eltype(root_prior)))
+    origin !== nothing && (T = promote_type(T, typeof(origin)))
+
+    lamT = Matrix{T}[Matrix{T}(lambdas[k]) for k in 1:K]
+    QT = Matrix{T}[_normalize_mtbd_Q(T, Q_list[k], m) for k in 1:K]
+    muT = Vector{T}[Vector{T}(collect(mu_list[k])) for k in 1:K]
+    psiT = Vector{T}[Vector{T}(collect(psi_list[k])) for k in 1:K]
+    ct_f = Float64[Float64(ForwardDiff.value(c)) for c in change_times]
+    rhov = rho === nothing ? zeros(T, m) : Vector{T}(collect(rho))
+    rpv = root_prior === nothing ? fill(T(1.0 / m), m) : Vector{T}(collect(root_prior))
+    return _SkylineMTBDPrior{T}(
+        String.(collect(states)),
+        lamT, QT, muT, psiT, ct_f,
+        rhov, rpv,
+        origin === nothing ? nothing : T(origin),
         tip_states === nothing ? nothing : Int.(collect(tip_states)),
         oriented,
         condition_survival,
@@ -989,6 +1084,7 @@ end
 
 function PhyloInference.MTBDPrior(
     params::Phylodynamics.MTBDParams;
+    origin::Union{Nothing, Real} = nothing,
     tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
     oriented::Bool = false,
     condition_survival::Bool = false,
@@ -998,6 +1094,7 @@ function PhyloInference.MTBDPrior(
         params.states, params.lambda, params.Q, params.mu, params.psi;
         rho = params.rho,
         root_prior = params.root_prior,
+        origin = origin,
         tip_states = tip_states,
         oriented = oriented,
         condition_survival = condition_survival,
@@ -1008,16 +1105,30 @@ end
 function PhyloInference.tree_logpdf(p::_MTBDPrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
     PhyloInference.is_valid_timetree(tree) || return T(-Inf)
     t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
-    return Phylodynamics.mtbd_loglik_arrays(
-        tree.parent, tree.children, tree.node_heights, t_states,
-        p.lambda, p.Q, p.mu, p.psi;
-        rho = p.rho,
-        root_prior = p.root_prior,
-        oriented = p.oriented,
-        condition_survival = p.condition_survival,
-        contemporaneous_tol = p.contemporaneous_tol,
-        use_rho_at_tips = true
-    )
+    if p.origin === nothing
+        return Phylodynamics.mtbd_loglik_arrays(
+            tree.parent, tree.children, tree.node_heights, t_states,
+            p.lambda, p.Q, p.mu, p.psi;
+            rho = p.rho,
+            root_prior = p.root_prior,
+            oriented = p.oriented,
+            condition_survival = p.condition_survival,
+            contemporaneous_tol = p.contemporaneous_tol,
+            use_rho_at_tips = true
+        )
+    else
+        return Phylodynamics.mtbd_skyline_loglik_arrays(
+            tree.parent, tree.children, tree.node_heights, t_states,
+            [p.lambda], [p.Q], [p.mu], [p.psi], Float64[];
+            rho = p.rho,
+            root_prior = p.root_prior,
+            origin = p.origin,
+            oriented = p.oriented,
+            condition_survival = p.condition_survival,
+            contemporaneous_tol = p.contemporaneous_tol,
+            use_rho_at_tips = true
+        )
+    end
 end
 
 function PhyloInference.tree_logpdf_and_height_gradient!(
@@ -1033,11 +1144,69 @@ function PhyloInference.tree_logpdf_and_height_gradient!(
     psif = Float64[Float64(ForwardDiff.value(x)) for x in p.psi]
     rhof = Float64[Float64(ForwardDiff.value(x)) for x in p.rho]
     rpf = Float64[Float64(ForwardDiff.value(x)) for x in p.root_prior]
-    return Phylodynamics.mtbd_loglik_and_height_grad!(
+    if p.origin === nothing
+        return Phylodynamics.mtbd_loglik_and_height_grad!(
+            grad_h, tree.parent, tree.children, tree.node_heights, t_states,
+            lamf, Qf, muf, psif;
+            rho = rhof,
+            root_prior = rpf,
+            oriented = p.oriented,
+            condition_survival = p.condition_survival,
+            contemporaneous_tol = p.contemporaneous_tol,
+            use_rho_at_tips = true
+        )
+    else
+        return Phylodynamics.mtbd_skyline_loglik_and_height_grad!(
+            grad_h, tree.parent, tree.children, tree.node_heights, t_states,
+            [lamf], [Qf], [muf], [psif], Float64[];
+            rho = rhof,
+            root_prior = rpf,
+            origin = Float64(ForwardDiff.value(p.origin)),
+            oriented = p.oriented,
+            condition_survival = p.condition_survival,
+            contemporaneous_tol = p.contemporaneous_tol,
+            use_rho_at_tips = true
+        )
+    end
+end
+
+function PhyloInference.tree_logpdf(p::_SkylineMTBDPrior{T}, tree::PhyloInference.TimeTree) where {T<:Real}
+    PhyloInference.is_valid_timetree(tree) || return T(-Inf)
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
+    return Phylodynamics.mtbd_skyline_loglik_arrays(
+        tree.parent, tree.children, tree.node_heights, t_states,
+        p.lambdas, p.Qs, p.mus, p.psis, p.change_times;
+        rho = p.rho,
+        root_prior = p.root_prior,
+        origin = p.origin,
+        oriented = p.oriented,
+        condition_survival = p.condition_survival,
+        contemporaneous_tol = p.contemporaneous_tol,
+        use_rho_at_tips = true
+    )
+end
+
+function PhyloInference.tree_logpdf_and_height_gradient!(
+    grad_h::AbstractVector{Float64},
+    p::_SkylineMTBDPrior,
+    tree::PhyloInference.TimeTree
+)::Float64
+    PhyloInference.is_valid_timetree(tree) || return -Inf
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.states, 1)
+    K = length(p.lambdas)
+    lamf = Matrix{Float64}[Float64[Float64(ForwardDiff.value(x)) for x in p.lambdas[k]] for k in 1:K]
+    Qf = Matrix{Float64}[Float64[Float64(ForwardDiff.value(x)) for x in p.Qs[k]] for k in 1:K]
+    muf = Vector{Float64}[Float64[Float64(ForwardDiff.value(x)) for x in p.mus[k]] for k in 1:K]
+    psif = Vector{Float64}[Float64[Float64(ForwardDiff.value(x)) for x in p.psis[k]] for k in 1:K]
+    rhof = Float64[Float64(ForwardDiff.value(x)) for x in p.rho]
+    rpf = Float64[Float64(ForwardDiff.value(x)) for x in p.root_prior]
+    origf = p.origin === nothing ? nothing : Float64(ForwardDiff.value(p.origin))
+    return Phylodynamics.mtbd_skyline_loglik_and_height_grad!(
         grad_h, tree.parent, tree.children, tree.node_heights, t_states,
-        lamf, Qf, muf, psif;
+        lamf, Qf, muf, psif, p.change_times;
         rho = rhof,
         root_prior = rpf,
+        origin = origf,
         oriented = p.oriented,
         condition_survival = p.condition_survival,
         contemporaneous_tol = p.contemporaneous_tol,
