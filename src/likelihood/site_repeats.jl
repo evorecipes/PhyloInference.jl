@@ -1016,8 +1016,8 @@ function _contract_repeat_node_binary!(
     if ns == 4 && (!is_t1 || cache.tip_is_compact[c1]) && (!is_t2 || cache.tip_is_compact[c2])
         P1 = cache.P_bufs[c1]
         P2 = cache.P_bufs[c2]
-        if use_threads && (nq * nc) >= 16_384 && Threads.nthreads() > 1
-            nw = min(Threads.nthreads(), max(1, nq ÷ 256))
+        if use_threads && (nq * nc) >= 16_384 && _inner_nthreads(true) > 1
+            nw = min(_inner_nthreads(true), max(1, nq ÷ 256))
             if length(cache.worker_scaled) < nw
                 resize!(cache.worker_scaled, nw)
             end
@@ -1621,7 +1621,7 @@ function tree_loglikelihood!(
 
     dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, model_changed)
     last_P = cache.last_P_subs
-    use_threads = cache.threaded && (Threads.nthreads() > 1)
+    use_threads = _inner_nthreads(cache.threaded) > 1
     any_sc = cache.any_scaled
     track_sc = cache.ever_scaled
     dense_dirty = cache.dense_dirty

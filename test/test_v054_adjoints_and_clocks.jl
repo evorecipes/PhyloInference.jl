@@ -368,5 +368,27 @@ using PhyloInference
         ms = multi_chain_summary(posts)
         @test haskey(ms, :root_r) && haskey(ms, :sigma) && haskey(ms, Symbol("tree.root_height")) && haskey(ms, :logjoint)
         @test isfinite(ms[:sigma].rhat) && ms[:sigma].ess > 0.0
+
+        # Regression test: parallel multi-chain NUTS on large alignment (>2000 patterns)
+        # must not trigger Julia 1.13 nested `@threads :static` errors.
+        rng_big = MersenneTwister(20260507)
+        aln_big = simulate_alignment(tr, HKY85(3.5, [0.25, 0.25, 0.25, 0.25]), 4000; clock = StrictClock(0.08), rng = rng_big)
+        @test aln_big.patterns.npatterns > 2000 || aln_big.patterns.nsites == 4000
+        dag_big = @phylomodel begin
+            kappa ~ LogNormal(log(3.5), 0.5)
+            rate  ~ LogNormal(log(0.08), 0.5)
+            Ne    ~ LogNormal(log(2.0), 0.5)
+            tree  ~ ConstantCoalescentPrior(Ne) => copy(tr)
+            seq   ~ PhyloCTMC(tree, HKY85(kappa, [0.25, 0.25, 0.25, 0.25]); clock = StrictClock(rate))
+        end
+        set_value!(dag_big, :kappa, 3.5); set_value!(dag_big, :rate, 0.08); set_value!(dag_big, :Ne, 2.0)
+        clamp!(dag_big, :seq, aln_big)
+        evaluate!(dag_big; force_full = true)
+        op_big = NUTSOperator(max_depth = 2, step_size = 0.02, target_accept = 0.8,
+                              adapt_mass = true, dense_core = true, weight = 10.0)
+        posts_big = sample_mcmc(dag_big; operators = [op_big], n_iter = 16, burnin = 6, thin = 1,
+                                n_chains = 2, parallel = true, chain_seeds = [11, 22])
+        @test length(posts_big) == 2
+        @test all(p -> length(p.params[:rate]) == 10 && all(isfinite, p.logjoint), posts_big)
     end
 end

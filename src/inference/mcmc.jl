@@ -744,8 +744,13 @@ function sample_mcmc(
             )
         end
         if parallel && Threads.nthreads() > 1
-            tasks = [Threads.@spawn _run_single_chain(c) for c in 1:n_chains]
-            return PhyloPosterior[fetch(t)::PhyloPosterior for t in tasks]
+            Threads.atomic_add!(_OUTER_PARALLEL_CHAINS, 1)
+            try
+                tasks = [Threads.@spawn _run_single_chain(c) for c in 1:n_chains]
+                return PhyloPosterior[fetch(t)::PhyloPosterior for t in tasks]
+            finally
+                Threads.atomic_sub!(_OUTER_PARALLEL_CHAINS, 1)
+            end
         else
             return PhyloPosterior[_run_single_chain(c) for c in 1:n_chains]
         end

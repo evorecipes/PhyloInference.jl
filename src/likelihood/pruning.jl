@@ -15,6 +15,13 @@ const _SCALE_THRESHOLD = 1e-30
 const _SCALE_POW2 = ldexp(1.0, 128)
 const _LOG_INV_SCALE_POW2 = -128.0 * log(2.0)
 
+# Global counter of active outer multi-chain Threads.@spawn pools:
+# suppresses inner site-level Threads.@threads :static (avoiding Julia 1.13
+# nested-:static errors AND preventing thread oversubscription across chains).
+const _OUTER_PARALLEL_CHAINS = Threads.Atomic{Int}(0)
+@inline _inner_nthreads(threaded::Bool)::Int =
+    (threaded && _OUTER_PARALLEL_CHAINS[] == 0) ? Threads.nthreads() : 1
+
 """
     AbstractLikelihoodCache
 
@@ -1870,7 +1877,7 @@ function tree_loglikelihood!(
     need_full_post = model_changed || !cache.partials_valid
     dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, need_full_post)
     last_P = cache.last_P_subs
-    nt_avail = cache.threaded ? Threads.nthreads() : 1
+    nt_avail = _inner_nthreads(cache.threaded)
     n_dirty = length(dirty_nodes)
     work_est = ns > 4 ? (n_dirty * np * nc * ns * (ns ÷ 4)) : (n_dirty * np * nc * ns)
     min_np_thr = ns > 4 ? 32 : 128
@@ -2064,7 +2071,7 @@ function partitioned_loglikelihood(
     mults = multipliers === nothing ? ones(Float64, K) : Float64.(multipliers)
 
     lls = Vector{Float64}(undef, K)
-    if Threads.nthreads() > 1 && K > 1
+    if _inner_nthreads(true) > 1 && K > 1
         Threads.@threads for k in 1:K
             tr_k = trees isa AbstractPhyloTree ? copy(trees) : trees[k]
             ck_k = clocks isa AbstractClockModel ? clocks : clocks[k]

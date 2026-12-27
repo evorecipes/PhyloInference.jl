@@ -1081,7 +1081,7 @@ function tree_loglikelihood!(
 
     dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, model_changed)
     last_P = cache.last_P_subs
-    nt_avail = cache.threaded ? Threads.nthreads() : 1
+    nt_avail = _inner_nthreads(cache.threaded)
     n_dirty = length(dirty_nodes)
     work_est = ns > 4 ? (n_dirty * np * nc * ns * (ns ÷ 4)) : (n_dirty * np * nc * ns)
     min_np_thr = ns > 4 ? 32 : 128

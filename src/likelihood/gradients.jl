@@ -71,8 +71,8 @@ function _compute_all_dP_from_P!(
                 v == r && continue
                 _fill_dP_from_QP_dna4!(cache.dP_bufs[v], cache.P_bufs[v], Q, nc)
             end
-        elseif use_threads && npre >= 12
-            nw = min(Threads.nthreads(), max(1, npre ÷ 4))
+        elseif use_threads && npre >= 12 && _inner_nthreads(true) > 1
+            nw = min(_inner_nthreads(true), max(1, npre ÷ 4))
             Threads.@threads :static for tid in 1:nw
                 local lo_t = ((tid - 1) * npre) ÷ nw + 1
                 local hi_t = (tid * npre) ÷ nw
@@ -1488,7 +1488,7 @@ function _dna4_branch_gradient_nomsg!(
     r = root_node(tree)
     length(rates) == nc || error("Cache ncats ($nc) != model effective ncats ($(length(rates)))")
     branch_substitutions!(cache.subs_buf, clock, tree)
-    nt_avail = cache.threaded ? Threads.nthreads() : 1
+    nt_avail = _inner_nthreads(cache.threaded)
     nw_p = (nt_avail > 1 && np >= 64) ? min(nt_avail, max(1, cld(np, _ADJOINT_TILE_BLK))) : 1
     _ensure_dna4_tile_buffers!(cache, nw_p, _ADJOINT_TILE_BLK)
     dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, true)
@@ -1631,7 +1631,7 @@ function loglikelihood_and_branch_gradient!(
     isfinite(ll) || return ll
 
     pre = _preorder_nodes!(cache.pre_buf, cache.stack_buf, tree)
-    nt_avail = cache.threaded ? Threads.nthreads() : 1
+    nt_avail = _inner_nthreads(cache.threaded)
     min_blk = ns > 4 ? 16 : 32
     nw_p = (nt_avail > 1 && np >= 2 * min_blk) ? min(nt_avail, max(1, cld(np, min_blk))) : 1
     nw_b = (nt_avail > 1 && ntot >= 12) ? min(nt_avail, max(1, ntot ÷ 4)) : 1
@@ -2222,7 +2222,7 @@ function _dna4_full_adjoint_nomsg!(
     r = root_node(tree)
     length(rates) == nc || error("Cache ncats ($nc) != model effective ncats ($(length(rates)))")
     branch_substitutions!(cache.subs_buf, clock, tree)
-    nt_avail = cache.threaded ? Threads.nthreads() : 1
+    nt_avail = _inner_nthreads(cache.threaded)
     nw_p = (nt_avail > 1 && np >= 64) ? min(nt_avail, max(1, cld(np, _ADJOINT_TILE_BLK))) : 1
     _ensure_dna4_tile_buffers!(cache, nw_p, _ADJOINT_TILE_BLK)
     dirty_nodes = _collect_dirty_postorder!(cache.dirty_postorder, cache.stack_buf, cache.visited_buf, tree, true)
@@ -2466,7 +2466,7 @@ function loglikelihood_and_full_adjoint(
     end
 
     pre = _preorder_nodes!(cache.pre_buf, cache.stack_buf, tree)
-    nt_avail = cache.threaded ? Threads.nthreads() : 1
+    nt_avail = _inner_nthreads(cache.threaded)
     min_blk = ns > 4 ? 16 : 32
     nw_p = (nt_avail > 1 && np >= 2 * min_blk) ? min(nt_avail, max(1, cld(np, min_blk))) : 1
     nw_b = (nt_avail > 1 && ntot >= 12) ? min(nt_avail, max(1, ntot ÷ 4)) : 1
