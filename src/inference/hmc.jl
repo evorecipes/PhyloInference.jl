@@ -219,6 +219,7 @@ mutable struct NUTSOperator <: AbstractPhyloOperator
     adapt_mass::Bool
     dense_core::Bool
     max_core_dim::Int
+    ncp_branch_rates::Bool
     core_idx::Vector{Int}
     core_L::Matrix{Float64}
     core_Sigma::Matrix{Float64}
@@ -244,13 +245,14 @@ function NUTSOperator(;
     adapt_mass::Bool = true,
     dense_core::Bool = true,
     max_core_dim::Int = 24,
+    ncp_branch_rates::Bool = true,
     weight::Float64 = 20.0
 )
     pvec = params === nothing ? nothing : collect(Symbol, params)
     return NUTSOperator(
         pvec, include_continuous, include_trees, use_nuts, n_leapfrog, max_depth,
         step_size, Float64[], 0, Float64[], Float64[], adapt_mass,
-        dense_core, max_core_dim,
+        dense_core, max_core_dim, ncp_branch_rates,
         Int[], Matrix{Float64}(undef, 0, 0), Matrix{Float64}(undef, 0, 0), Matrix{Float64}(undef, 0, 0),
         25, UInt64(0), false,
         DualAveragingState(step_size; target_accept=target_accept),
@@ -460,7 +462,8 @@ function step_operator!(op::NUTSOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
         include_continuous = op.include_continuous,
         include_trees = op.include_trees,
         include_prior = true,
-        include_jacobian = true
+        include_jacobian = true,
+        ncp_branch_rates = op.ncp_branch_rates
     )
     D = LogDensityProblems.dimension(ldp)
     D == 0 && return false

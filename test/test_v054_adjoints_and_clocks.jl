@@ -80,20 +80,24 @@ using PhyloInference
         clamp!(dag_u, :seq, aln)
         evaluate!(dag_u; force_full = true)
 
-        ldp_u = compile_continuous_block(dag_u; include_trees = true)
-        z_u = pack_unconstrained(ldp_u)
-        _, g_u = LogDensityProblems.logdensity_and_gradient(ldp_u, z_u)
-        g_fd = similar(z_u)
-        for i in eachindex(z_u)
-            zp = copy(z_u); zp[i] += 1e-6
-            zm = copy(z_u); zm[i] -= 1e-6
-            g_fd[i] = (LogDensityProblems.logdensity(ldp_u, zp) - LogDensityProblems.logdensity(ldp_u, zm)) / 2e-6
+        # 2a. UncorrelatedRelaxedClock: verify BOTH NCP (default) and centered gradients vs central FD
+        for use_ncp in (true, false), inc_jac in (true, false)
+            ldp_u = compile_continuous_block(dag_u; include_trees = true, include_jacobian = inc_jac, ncp_branch_rates = use_ncp)
+            @test any(ldp_u.ncp_br_mask) == use_ncp
+            z_u = pack_unconstrained(ldp_u)
+            _, g_u = LogDensityProblems.logdensity_and_gradient(ldp_u, z_u)
+            g_fd = similar(z_u)
+            for i in eachindex(z_u)
+                zp = copy(z_u); zp[i] += 1e-6
+                zm = copy(z_u); zm[i] -= 1e-6
+                g_fd[i] = (LogDensityProblems.logdensity(ldp_u, zp) - LogDensityProblems.logdensity(ldp_u, zm)) / 2e-6
+            end
+            @test maximum(abs.(g_u .- g_fd) ./ max.(1.0, abs.(g_fd))) < 1e-5
+            core_u = PhyloInference._extract_core_indices(ldp_u, 24)
+            @test length(core_u) == 5  # kappa, mean_r, sd_r, Ne, root_height (excludes 14 branch rates!)
         end
-        @test maximum(abs.(g_u .- g_fd) ./ max.(1.0, abs.(g_fd))) < 1e-5
-        core_u = PhyloInference._extract_core_indices(ldp_u, 24)
-        @test length(core_u) == 5  # kappa, mean_r, sd_r, Ne, root_height (excludes 14 branch rates!)
 
-        # 2b. AutocorrelatedBMClock
+        # 2b. AutocorrelatedBMClock (mean_r enters BOTH via NCP br_rates AND directly as root_rate)
         dag_ac = @phylomodel begin
             kappa    ~ LogNormal(log(3.5), 0.5)
             mean_r   ~ LogNormal(log(0.08), 0.5)
@@ -109,16 +113,47 @@ using PhyloInference
         clamp!(dag_ac, :seq, aln)
         evaluate!(dag_ac; force_full = true)
 
-        ldp_ac = compile_continuous_block(dag_ac; include_trees = true)
-        z_ac = pack_unconstrained(ldp_ac)
-        _, g_ac = LogDensityProblems.logdensity_and_gradient(ldp_ac, z_ac)
-        g_ac_fd = similar(z_ac)
-        for i in eachindex(z_ac)
-            zp = copy(z_ac); zp[i] += 1e-6
-            zm = copy(z_ac); zm[i] -= 1e-6
-            g_ac_fd[i] = (LogDensityProblems.logdensity(ldp_ac, zp) - LogDensityProblems.logdensity(ldp_ac, zm)) / 2e-6
+        for use_ncp in (true, false)
+            ldp_ac = compile_continuous_block(dag_ac; include_trees = true, ncp_branch_rates = use_ncp)
+            @test any(ldp_ac.ncp_br_mask) == use_ncp
+            z_ac = pack_unconstrained(ldp_ac)
+            _, g_ac = LogDensityProblems.logdensity_and_gradient(ldp_ac, z_ac)
+            g_ac_fd = similar(z_ac)
+            for i in eachindex(z_ac)
+                zp = copy(z_ac); zp[i] += 1e-6
+                zm = copy(z_ac); zm[i] -= 1e-6
+                g_ac_fd[i] = (LogDensityProblems.logdensity(ldp_ac, zp) - LogDensityProblems.logdensity(ldp_ac, zm)) / 2e-6
+            end
+            @test maximum(abs.(g_ac .- g_ac_fd) ./ max.(1.0, abs.(g_ac_fd))) < 1e-5
         end
-        @test maximum(abs.(g_ac .- g_ac_fd) ./ max.(1.0, abs.(g_ac_fd))) < 1e-5
+
+        # 2c. DeterministicNode clock wrapping NCP BranchRatePrior
+        dag_det = ModelDAG()
+        add_stochastic!(dag_det, :kappa, Symbol[], _ -> LogNormal(log(3.5), 0.5); init = 3.5)
+        add_stochastic!(dag_det, :mean_r, Symbol[], _ -> LogNormal(log(0.08), 0.5); init = 0.08)
+        add_stochastic!(dag_det, :sd_r, Symbol[], _ -> LogNormal(log(0.25), 0.4); init = 0.25)
+        add_stochastic!(dag_det, :Ne, Symbol[], _ -> LogNormal(log(2.0), 0.5); init = 2.0)
+        add_stochastic!(dag_det, :tree, [:Ne], d -> ConstantCoalescentPrior(d[:Ne]); init = copy(tr))
+        add_stochastic!(dag_det, :br_rates, [:mean_r, :sd_r],
+                        d -> BranchRatePrior(LogNormal(log(d[:mean_r]) - 0.5 * d[:sd_r]^2, d[:sd_r]), ntot, r_idx);
+                        init = copy(init_r))
+        add_deterministic!(dag_det, :clk, [:br_rates, :mean_r, :sd_r],
+                           d -> UncorrelatedRelaxedClock(d[:br_rates], LogNormal(log(d[:mean_r]) - 0.5 * d[:sd_r]^2, d[:sd_r])))
+        add_stochastic!(dag_det, :seq, [:tree, :kappa, :clk],
+                        d -> PhyloCTMC(d[:tree], HKY85(d[:kappa], [0.25, 0.25, 0.25, 0.25]); clock = d[:clk]))
+        clamp!(dag_det, :seq, aln)
+        evaluate!(dag_det; force_full = true)
+        ldp_det = compile_continuous_block(dag_det; include_trees = true, ncp_branch_rates = true)
+        @test any(ldp_det.ncp_br_mask)
+        z_det = pack_unconstrained(ldp_det)
+        _, g_det = LogDensityProblems.logdensity_and_gradient(ldp_det, z_det)
+        g_det_fd = similar(z_det)
+        for i in eachindex(z_det)
+            zp = copy(z_det); zp[i] += 1e-6
+            zm = copy(z_det); zm[i] -= 1e-6
+            g_det_fd[i] = (LogDensityProblems.logdensity(ldp_det, zp) - LogDensityProblems.logdensity(ldp_det, zm)) / 2e-6
+        end
+        @test maximum(abs.(g_det .- g_det_fd) ./ max.(1.0, abs.(g_det_fd))) < 1e-5
     end
 
     @testset "3. Single-Pass Discrete RK4 ODESCAdjoint & @phylomodel NamedTuple Rewriting" begin

@@ -846,6 +846,12 @@ mutable struct ContinuousBlockLogDensity
     tree_prior_grad_h::Vector{Vector{Float64}}
     tree_grad_buf::Vector{Float64}
     subs_buf::Vector{Float64}
+    # Non-centered parameterization (NCP) for hierarchical LogNormal BranchRatePrior nodes
+    ncp_br_mask::BitVector
+    ncp_br_node_to_spec_idx::Dict{Symbol, Int}
+    ncp_anc_dets::Vector{Vector{DeterministicNode}}
+    ncp_r_bufs::Vector{Vector{Float64}}
+    spec_dep_ncp_idxs::Vector{Vector{Int}}
 end
 
 # Concrete function barriers eliminating dynamic dispatch inside O(N) gradient loops
@@ -891,11 +897,14 @@ function _accumulate_height_grad_from_clock!(
 end
 
 # Exact O(N) analytical gradient for BranchRatePrior feeding UncorrelatedRelaxedClock / AutocorrelatedBMClock
+# Supports both centered (z_u = log r_u) and non-centered (z_u = (log r_u - μ) / σ) coordinates!
 function _try_branch_rate_analytical_grad!(
     grad::Vector{Float64},
     p::ContinuousBlockLogDensity,
+    si::Int,
     sp::_BlockParamSpec,
     sp_nd::StochasticNode,
+    z_work::Vector{Float64},
     dep_cidxs::Vector{Int},
     dep_priors::Vector{StochasticNode},
     beta::Float64
@@ -914,9 +923,9 @@ function _try_branch_rate_analytical_grad!(
         cnd = p.clamped_ctmcs[ci]
         clk = (cnd.last_dist::PhyloCTMC).clock
         if clk isa UncorrelatedRelaxedClock
-            clk.branch_rates === r_vec || return false
+            (length(clk.branch_rates) == ntot && clk.branch_rates == r_vec) || return false
         elseif clk isa AutocorrelatedBMClock
-            clk.branch_rates === r_vec || return false
+            (length(clk.branch_rates) == ntot && clk.branch_rates == r_vec) || return false
         else
             return false
         end
@@ -953,10 +962,27 @@ function _try_branch_rate_analytical_grad!(
         end
     end
 
-    # Exact prior derivative ∂logpdf(br_prior.dist, r_u) / ∂r_u + log-transform chain rule
-    d_uni = br_prior.dist
     inc_p = p.include_prior
     inc_j = p.include_jacobian
+    if p.ncp_br_mask[si]
+        d_ln = br_prior.dist::LogNormal
+        σ = Float64(d_ln.σ)
+        k = 0
+        @inbounds for u in 1:ntot
+            u == r_idx && continue
+            ru = r_vec[u]
+            zu = z_work[sp.offset + k]
+            # r_u = exp(μ + σ z_u): ∂r_u/∂z_u = σ r_u;
+            # ∂log p(r_u)/∂z_u = -(σ + z_u); ∂log|J|/∂z_u = +σ (exact cancellation to -z_u when both true!)
+            gz = σ * ru * g_r[u] + (inc_p ? -(σ + zu) : 0.0) + (inc_j ? σ : 0.0)
+            grad[sp.offset + k] = isfinite(gz) ? gz : 0.0
+            k += 1
+        end
+        return true
+    end
+
+    # Centered branch-rate parameterization: z_u = log r_u
+    d_uni = br_prior.dist
     k = 0
     @inbounds for u in 1:ntot
         u == r_idx && continue
@@ -986,7 +1012,8 @@ function compile_continuous_block(
     include_trees::Bool = true,
     include_prior::Bool = true,
     include_jacobian::Bool = true,
-    fd_eps::Float64 = 1e-6
+    fd_eps::Float64 = 1e-6,
+    ncp_branch_rates::Bool = true
 )
     need_eval = _any_dirty(dag) ||
                 any(nd -> nd.last_dist === nothing, dag.clamped_nodes) ||
@@ -1056,6 +1083,42 @@ function compile_continuous_block(
     spec_dep_priors = Vector{Vector{StochasticNode}}(undef, nspecs)
     spec_dep_dets = Vector{Vector{DeterministicNode}}(undef, nspecs)
 
+    # Detect hierarchical LogNormal BranchRatePrior nodes eligible for non-centered parameterization (NCP)
+    cont_block_set = Set{Symbol}(sp.name for sp in specs if sp.kind == :continuous)
+    ncp_br_mask = falses(nspecs)
+    ncp_br_node_to_spec_idx = Dict{Symbol, Int}()
+    ncp_anc_dets = [DeterministicNode[] for _ in 1:nspecs]
+    ncp_r_bufs = [Float64[] for _ in 1:nspecs]
+    if ncp_branch_rates
+        for (si, sp) in enumerate(specs)
+            sp.kind == :continuous || continue
+            sp.bijector isa BranchRateBijector || continue
+            nd = dag.nodes[sp.name]::StochasticNode
+            nd.last_dist isa BranchRatePrior{<:LogNormal} || continue
+            # Walk ancestors upward through deterministic nodes to check if any continuous hyperparameter is in block
+            anc_set = Set{Symbol}()
+            stack = copy(nd.parents)
+            while !isempty(stack)
+                pn = pop!(stack)
+                pn in anc_set && continue
+                push!(anc_set, pn)
+                pnode = dag.nodes[pn]
+                if pnode isa DeterministicNode
+                    for gp in pnode.parents
+                        push!(stack, gp)
+                    end
+                end
+            end
+            if any(a -> a in cont_block_set, anc_set)
+                ncp_br_mask[si] = true
+                ncp_br_node_to_spec_idx[sp.name] = si
+                ncp_anc_dets[si] = DeterministicNode[dag.nodes[n]::DeterministicNode for n in dag.order if n in anc_set && dag.nodes[n] isa DeterministicNode]
+                ncp_r_bufs[si] = Vector{Float64}(undef, (sp.bijector::BranchRateBijector).ntot)
+            end
+        end
+    end
+
+    spec_dep_ncp_idxs = [Int[] for _ in 1:nspecs]
     ad_prior_specs = _BlockParamSpec[]
     ad_prior_mask = falses(nspecs)
 
@@ -1065,6 +1128,7 @@ function compile_continuous_block(
         cidxs = Int[]
         priors = StochasticNode[]
         dets = DeterministicNode[]
+        ncp_didxs = Int[]
         has_mix = false
         for d in desc
             cidx = get(ctmc_name_to_idx, d, 0)
@@ -1079,6 +1143,8 @@ function compile_continuous_block(
                     push!(dets, dnd)
                 elseif dnd isa StochasticNode && !dnd.clamped
                     push!(priors, dnd)
+                    nsi = get(ncp_br_node_to_spec_idx, d, 0)
+                    nsi != 0 && push!(ncp_didxs, nsi)
                 end
             end
         end
@@ -1086,8 +1152,9 @@ function compile_continuous_block(
         spec_dep_mix[si] = has_mix
         spec_dep_priors[si] = priors
         spec_dep_dets[si] = dets
+        spec_dep_ncp_idxs[si] = ncp_didxs
 
-        if sp.kind == :continuous && isempty(cidxs)
+        if sp.kind == :continuous && isempty(cidxs) && !ncp_br_mask[si] && isempty(ncp_didxs)
             all_ad = all(priors) do pnd
                 ld = pnd.last_dist
                 !(ld isa AbstractTreePrior) || supports_ad_params(ld)
@@ -1170,7 +1237,12 @@ function compile_continuous_block(
         tree_prior_adjoints,
         tree_prior_grad_h,
         zeros(Float64, max_ntot),
-        zeros(Float64, max_ntot)
+        zeros(Float64, max_ntot),
+        ncp_br_mask,
+        ncp_br_node_to_spec_idx,
+        ncp_anc_dets,
+        ncp_r_bufs,
+        spec_dep_ncp_idxs
     )
 end
 
@@ -1181,9 +1253,25 @@ LogDensityProblems.capabilities(::Type{ContinuousBlockLogDensity}) = LogDensityP
 function pack_unconstrained(p::ContinuousBlockLogDensity)::Vector{Float64}
     z = Vector{Float64}(undef, p.dim)
     for (si, sp) in enumerate(p.specs)
-        val = p.spec_nodes[si].value
+        nd = p.spec_nodes[si]
+        val = nd.value
         if sp.kind == :continuous
-            to_unconstrained!(z, sp.offset, sp.bijector, val)
+            if p.ncp_br_mask[si]
+                br_prior = nd.last_dist::BranchRatePrior{<:LogNormal}
+                d_ln = br_prior.dist
+                μ = Float64(d_ln.μ)
+                σ = Float64(d_ln.σ)
+                bj = sp.bijector::BranchRateBijector
+                r_vec = val::Vector{Float64}
+                k = 0
+                @inbounds for u in 1:bj.ntot
+                    u == bj.root_idx && continue
+                    z[sp.offset + k] = (log(max(r_vec[u], 1e-300)) - μ) / σ
+                    k += 1
+                end
+            else
+                to_unconstrained!(z, sp.offset, sp.bijector, val)
+            end
         elseif sp.kind == :timetree_heights
             encode_heights!(z, sp.offset, sp.bijector::TimeTreeHeightBijector, val::TimeTree)
         elseif sp.kind == :unrooted_branches
@@ -1207,10 +1295,40 @@ function unpack_unconstrained!(p::ContinuousBlockLogDensity, z::AbstractVector{F
     for (si, sp) in enumerate(p.specs)
         nd = p.spec_nodes[si]
         if sp.kind == :continuous
-            val = to_constrained(sp.bijector, z, sp.offset)
-            set_value!(p.dag, sp.name, val)
-            if p.include_jacobian
-                lj += logabsdetjac(sp.bijector, z, sp.offset)
+            if p.ncp_br_mask[si]
+                for dnd in p.ncp_anc_dets[si]
+                    dnd.value = dnd.fn(p.dag)
+                    dnd.dirty = false
+                end
+                br_prior = nd.dist_fn(p.dag)
+                (br_prior isa BranchRatePrior{<:LogNormal}) || return -Inf
+                d_ln = br_prior.dist
+                μ = Float64(d_ln.μ)
+                σ = Float64(d_ln.σ)
+                (isfinite(μ) && isfinite(σ) && σ > 0.0) || return -Inf
+                bj = sp.bijector::BranchRateBijector
+                r_vec = Vector{Float64}(undef, bj.ntot)
+                r_vec[bj.root_idx] = 1.0
+                log_σ = log(σ)
+                k = 0
+                @inbounds for u in 1:bj.ntot
+                    u == bj.root_idx && continue
+                    zu = z[sp.offset + k]
+                    log_ru = clamp(μ + σ * zu, -40.0, 20.0)
+                    r_vec[u] = exp(log_ru)
+                    if p.include_jacobian
+                        lj += log_σ + log_ru
+                    end
+                    k += 1
+                end
+                set_value!(p.dag, sp.name, r_vec)
+                nd.last_dist = br_prior
+            else
+                val = to_constrained(sp.bijector, z, sp.offset)
+                set_value!(p.dag, sp.name, val)
+                if p.include_jacobian
+                    lj += logabsdetjac(sp.bijector, z, sp.offset)
+                end
             end
         elseif sp.kind == :timetree_heights
             tr = nd.value::TimeTree
@@ -1241,6 +1359,7 @@ end
 
 function LogDensityProblems.logdensity(p::ContinuousBlockLogDensity, z::AbstractVector{Float64})::Float64
     lj_jac = unpack_unconstrained!(p, z)
+    isfinite(lj_jac) || return -Inf
     val = p.include_prior ? logjoint(p.dag) : loglikelihood(p.dag)
     return isfinite(val) ? (val + lj_jac) : -Inf
 end
@@ -1260,6 +1379,7 @@ end
 function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity, z::AbstractVector{Float64})
     lj_jac = unpack_unconstrained!(p, z)
     grad = zeros(Float64, p.dim)
+    isfinite(lj_jac) || return -Inf, grad
     dag = p.dag
 
     # Step 0: Evaluate dirty deterministic nodes, prior stochastic nodes, and non-CTMC clamped nodes
@@ -1383,13 +1503,57 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
         z_vec::Vector{Float64},
         dep_cidxs::Vector{Int},
         dep_priors::Vector{StochasticNode},
-        dep_dets::Vector{DeterministicNode}
+        dep_dets::Vector{DeterministicNode},
+        dep_ncp_idxs::Vector{Int}
     )::Float64
         sp_nd.value = to_constrained(sp.bijector, z_vec, sp.offset)
+        s_val = 0.0
+        any_ncp_clamped = false
+        if !isempty(dep_ncp_idxs)
+            for nsi in dep_ncp_idxs
+                for dnd in p.ncp_anc_dets[nsi]
+                    dnd.value = dnd.fn(dag)
+                end
+                br_sp = p.specs[nsi]
+                br_nd = p.spec_nodes[nsi]
+                br_prior = br_nd.dist_fn(dag)
+                (br_prior isa BranchRatePrior{<:LogNormal}) || return -Inf
+                d_ln = br_prior.dist
+                μ = Float64(d_ln.μ)
+                σ = Float64(d_ln.σ)
+                (isfinite(μ) && isfinite(σ) && σ > 0.0) || return -Inf
+                bj = br_sp.bijector::BranchRateBijector
+                r_buf = p.ncp_r_bufs[nsi]
+                r_buf[bj.root_idx] = 1.0
+                log_σ = log(σ)
+                lj_br = 0.0
+                clamped_here = false
+                k = 0
+                @inbounds for u in 1:bj.ntot
+                    u == bj.root_idx && continue
+                    raw = μ + σ * z_vec[br_sp.offset + k]
+                    if raw < -40.0 || raw > 20.0
+                        clamped_here = true
+                        log_ru = clamp(raw, -40.0, 20.0)
+                    else
+                        log_ru = raw
+                    end
+                    r_buf[u] = exp(log_ru)
+                    lj_br += log_σ + log_ru
+                    k += 1
+                end
+                br_nd.value = r_buf
+                if clamped_here
+                    any_ncp_clamped = true
+                    p.include_jacobian && (s_val += lj_br)
+                elseif p.include_jacobian && !p.include_prior
+                    s_val += lj_br
+                end
+            end
+        end
         for dnd in dep_dets
             dnd.value = dnd.fn(dag)
         end
-        s_val = 0.0
         if beta != 0.0
             for ci in dep_cidxs
                 cnd = p.clamped_ctmcs[ci]
@@ -1414,6 +1578,13 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
         if p.include_prior
             s_val += _eval_stochastic_logp(sp_nd, dag)
             for pnd in dep_priors
+                if !isempty(dep_ncp_idxs) && haskey(p.ncp_br_node_to_spec_idx, pnd.name)
+                    # Exact cancellation: log p(r|μ,σ) + log|∂r/∂z| = -0.5*(log(2π)+z^2) is constant in (μ,σ)
+                    if !p.include_jacobian || any_ncp_clamped
+                        s_val += _eval_stochastic_logp(pnd, dag)
+                    end
+                    continue
+                end
                 ti = get(p.tree_prior_node_to_idx, pnd.name, 0)
                 if ti != 0 && p.tree_prior_adjoints[ti] !== nothing
                     s_val += Float64(tree_prior_adjoint_surrogate(p.tree_prior_adjoints[ti], pnd.dist_fn(dag)))
@@ -1498,22 +1669,29 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
             dep_mix = p.spec_dep_mix[si]
             dep_priors = p.spec_dep_priors[si]
             dep_dets = p.spec_dep_dets[si]
+            dep_ncp_idxs = p.spec_dep_ncp_idxs[si]
 
             if !dep_mix
-                if _try_branch_rate_analytical_grad!(grad, p, sp, sp_nd, dep_cidxs, dep_priors, beta)
+                if _try_branch_rate_analytical_grad!(grad, p, si, sp, sp_nd, z_work, dep_cidxs, dep_priors, beta)
                     continue
                 end
+                saved_ncp_vals = isempty(dep_ncp_idxs) ? nothing : Any[p.spec_nodes[nsi].value for nsi in dep_ncp_idxs]
                 for j in 0:(sp.dim - 1)
                     idx = sp.offset + j
                     orig = z_work[idx]
                     z_work[idx] = orig + eps_fd
-                    fp = eval_continuous_surrogate(sp, sp_nd, z_work, dep_cidxs, dep_priors, dep_dets)
+                    fp = eval_continuous_surrogate(sp, sp_nd, z_work, dep_cidxs, dep_priors, dep_dets, dep_ncp_idxs)
                     z_work[idx] = orig - eps_fd
-                    fm = eval_continuous_surrogate(sp, sp_nd, z_work, dep_cidxs, dep_priors, dep_dets)
+                    fm = eval_continuous_surrogate(sp, sp_nd, z_work, dep_cidxs, dep_priors, dep_dets, dep_ncp_idxs)
                     z_work[idx] = orig
                     grad[idx] = (isfinite(fp) && isfinite(fm)) ? (fp - fm) / (2.0 * eps_fd) : 0.0
                 end
                 sp_nd.value = to_constrained(sp.bijector, z_work, sp.offset)
+                if saved_ncp_vals !== nothing
+                    for (k_n, nsi) in enumerate(dep_ncp_idxs)
+                        p.spec_nodes[nsi].value = saved_ncp_vals[k_n]
+                    end
+                end
                 for dnd in dep_dets
                     dnd.value = dnd.fn(dag)
                 end
