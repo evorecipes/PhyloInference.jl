@@ -846,12 +846,78 @@ mutable struct ContinuousBlockLogDensity
     tree_prior_grad_h::Vector{Vector{Float64}}
     tree_grad_buf::Vector{Float64}
     subs_buf::Vector{Float64}
-    # Non-centered parameterization (NCP) for hierarchical LogNormal BranchRatePrior nodes
+    # Non-centered parameterization (NCP) for hierarchical LogNormal BranchRatePrior
+    # and tree-structured Thorne-Kishino AutocorrelatedBMClockPrior nodes
     ncp_br_mask::BitVector
+    ncp_br_kind::Vector{Symbol}   # :none, :ucln, or :abm
     ncp_br_node_to_spec_idx::Dict{Symbol, Int}
     ncp_anc_dets::Vector{Vector{DeterministicNode}}
     ncp_r_bufs::Vector{Vector{Float64}}
     spec_dep_ncp_idxs::Vector{Vector{Int}}
+end
+
+# Fast stack-based preorder traversal of non-root nodes for ABMClock NCP
+function _abm_preorder_nonroot(tr::AbstractPhyloTree)::Vector{Int}
+    r = root_node(tr)
+    ntot = ntotal_nodes(tr)
+    order = Vector{Int}(undef, ntot - 1)
+    stack = Int[]
+    sizehint!(stack, ntot)
+    for ch in tr.children[r]
+        push!(stack, ch)
+    end
+    idx = 0
+    while !isempty(stack)
+        u = pop!(stack)
+        idx += 1
+        order[idx] = u
+        for ch in tr.children[u]
+            push!(stack, ch)
+        end
+    end
+    return order
+end
+
+# Exact preorder decode of ABMClock NCP increments z -> r_buf, returning (lj_br, clamped)
+function _abm_ncp_decode!(
+    r_buf::Vector{Float64},
+    abm::AutocorrelatedBMClockPrior,
+    bj::BranchRateBijector,
+    z_vec::AbstractVector{Float64},
+    offset::Int
+)::Tuple{Float64, Bool}
+    tr = abm.tree
+    r = root_node(tr)
+    ntot = bj.ntot
+    rr = Float64(ForwardDiff.value(abm.root_rate))
+    σ = Float64(ForwardDiff.value(abm.sigma))
+    (isfinite(rr) && rr > 0.0 && isfinite(σ) && σ > 0.0) || return -Inf, false
+    r_buf[r] = 1.0
+    log_rr = log(rr)
+    log_σ = log(σ)
+    c_drift = abm.log_mean_drift ? (0.5 * σ * σ) : 0.0
+    log_r_arr = Vector{Float64}(undef, ntot)
+    log_r_arr[r] = log_rr
+    lj_br = 0.0
+    clamped = false
+    for u in _abm_preorder_nonroot(tr)
+        dt = Float64(tr.branch_length[u])
+        dt > 0.0 || return -Inf, false
+        par = tr.parent[u]
+        slot = u < r ? (u - 1) : (u - 2)
+        zu = z_vec[offset + slot]
+        raw = log_r_arr[par] - c_drift * dt + σ * sqrt(dt) * zu
+        if raw < -40.0 || raw > 20.0
+            clamped = true
+            log_ru = clamp(raw, -40.0, 20.0)
+        else
+            log_ru = raw
+        end
+        log_r_arr[u] = log_ru
+        r_buf[u] = exp(log_ru)
+        lj_br += log_ru + log_σ + 0.5 * log(dt)
+    end
+    return lj_br, clamped
 end
 
 # Concrete function barriers eliminating dynamic dispatch inside O(N) gradient loops
@@ -911,7 +977,7 @@ function _try_branch_rate_analytical_grad!(
 )::Bool
     (sp.bijector isa BranchRateBijector && isempty(dep_priors)) || return false
     br_prior = sp_nd.last_dist
-    br_prior isa BranchRatePrior || return false
+    (br_prior isa BranchRatePrior || br_prior isa AutocorrelatedBMClockPrior) || return false
     r_vec = sp_nd.value::Vector{Float64}
     bj = sp.bijector::BranchRateBijector
     ntot = bj.ntot
@@ -964,8 +1030,65 @@ function _try_branch_rate_analytical_grad!(
 
     inc_p = p.include_prior
     inc_j = p.include_jacobian
+    if br_prior isa AutocorrelatedBMClockPrior
+        tr = br_prior.tree
+        r_tr = root_node(tr)
+        σ = Float64(ForwardDiff.value(br_prior.sigma))
+        rr = Float64(ForwardDiff.value(br_prior.root_rate))
+        c_drift = br_prior.log_mean_drift ? (0.5 * σ * σ) : 0.0
+        if p.ncp_br_mask[si]
+            # Exact O(N) tree-structured postorder reverse pass over ABMClock NCP increments
+            pre = _abm_preorder_nonroot(tr)
+            acc_logr = zeros(Float64, ntot)
+            bias = (inc_j ? 1.0 : 0.0) - (inc_p ? 1.0 : 0.0)
+            @inbounds for u in 1:ntot
+                u == r_tr && continue
+                acc_logr[u] = r_vec[u] * g_r[u] + bias
+            end
+            @inbounds for idx in length(pre):-1:1
+                u = pre[idx]
+                par = tr.parent[u]
+                par != r_tr && (acc_logr[par] += acc_logr[u])
+            end
+            k = 0
+            @inbounds for u in 1:ntot
+                u == r_idx && continue
+                dt = Float64(tr.branch_length[u])
+                zu = z_work[sp.offset + k]
+                gz = σ * sqrt(dt) * acc_logr[u] - (inc_p ? zu : 0.0)
+                grad[sp.offset + k] = isfinite(gz) ? gz : 0.0
+                k += 1
+            end
+            return true
+        else
+            # Exact O(N) centered Thorne-Kishino gradient w.r.t. z_u = log r_u
+            inv_sig2 = 1.0 / (σ * σ)
+            g_prior_logr = zeros(Float64, ntot)
+            if inc_p
+                @inbounds for u in 1:ntot
+                    u == r_tr && continue
+                    par = tr.parent[u]
+                    rp = (par == r_tr) ? rr : r_vec[par]
+                    dt = Float64(tr.branch_length[u])
+                    diff_u = log(r_vec[u]) - (log(rp) - c_drift * dt)
+                    w = diff_u * inv_sig2 / dt
+                    g_prior_logr[u] += -1.0 - w
+                    par != r_tr && (g_prior_logr[par] += w)
+                end
+            end
+            k = 0
+            @inbounds for u in 1:ntot
+                u == r_idx && continue
+                gz = r_vec[u] * g_r[u] + g_prior_logr[u] + (inc_j ? 1.0 : 0.0)
+                grad[sp.offset + k] = isfinite(gz) ? gz : 0.0
+                k += 1
+            end
+            return true
+        end
+    end
+
     if p.ncp_br_mask[si]
-        d_ln = br_prior.dist::LogNormal
+        d_ln = (br_prior::BranchRatePrior).dist::LogNormal
         σ = Float64(d_ln.σ)
         k = 0
         @inbounds for u in 1:ntot
@@ -982,7 +1105,7 @@ function _try_branch_rate_analytical_grad!(
     end
 
     # Centered branch-rate parameterization: z_u = log r_u
-    d_uni = br_prior.dist
+    d_uni = (br_prior::BranchRatePrior).dist
     k = 0
     @inbounds for u in 1:ntot
         u == r_idx && continue
@@ -1083,9 +1206,10 @@ function compile_continuous_block(
     spec_dep_priors = Vector{Vector{StochasticNode}}(undef, nspecs)
     spec_dep_dets = Vector{Vector{DeterministicNode}}(undef, nspecs)
 
-    # Detect hierarchical LogNormal BranchRatePrior nodes eligible for non-centered parameterization (NCP)
-    cont_block_set = Set{Symbol}(sp.name for sp in specs if sp.kind == :continuous)
+    # Detect hierarchical LogNormal BranchRatePrior & AutocorrelatedBMClockPrior nodes eligible for NCP
+    block_name_set = Set{Symbol}(sp.name for sp in specs)
     ncp_br_mask = falses(nspecs)
+    ncp_br_kind = fill(:none, nspecs)
     ncp_br_node_to_spec_idx = Dict{Symbol, Int}()
     ncp_anc_dets = [DeterministicNode[] for _ in 1:nspecs]
     ncp_r_bufs = [Float64[] for _ in 1:nspecs]
@@ -1094,8 +1218,10 @@ function compile_continuous_block(
             sp.kind == :continuous || continue
             sp.bijector isa BranchRateBijector || continue
             nd = dag.nodes[sp.name]::StochasticNode
-            nd.last_dist isa BranchRatePrior{<:LogNormal} || continue
-            # Walk ancestors upward through deterministic nodes to check if any continuous hyperparameter is in block
+            is_ucln = nd.last_dist isa BranchRatePrior{<:LogNormal}
+            is_abm  = nd.last_dist isa AutocorrelatedBMClockPrior
+            (is_ucln || is_abm) || continue
+            # Walk ancestors upward through deterministic nodes to check if any hyperparameter/tree is in block
             anc_set = Set{Symbol}()
             stack = copy(nd.parents)
             while !isempty(stack)
@@ -1109,8 +1235,9 @@ function compile_continuous_block(
                     end
                 end
             end
-            if any(a -> a in cont_block_set, anc_set)
+            if is_abm || any(a -> a in block_name_set, anc_set)
                 ncp_br_mask[si] = true
+                ncp_br_kind[si] = is_abm ? :abm : :ucln
                 ncp_br_node_to_spec_idx[sp.name] = si
                 ncp_anc_dets[si] = DeterministicNode[dag.nodes[n]::DeterministicNode for n in dag.order if n in anc_set && dag.nodes[n] isa DeterministicNode]
                 ncp_r_bufs[si] = Vector{Float64}(undef, (sp.bijector::BranchRateBijector).ntot)
@@ -1239,6 +1366,7 @@ function compile_continuous_block(
         zeros(Float64, max_ntot),
         zeros(Float64, max_ntot),
         ncp_br_mask,
+        ncp_br_kind,
         ncp_br_node_to_spec_idx,
         ncp_anc_dets,
         ncp_r_bufs,
@@ -1257,17 +1385,35 @@ function pack_unconstrained(p::ContinuousBlockLogDensity)::Vector{Float64}
         val = nd.value
         if sp.kind == :continuous
             if p.ncp_br_mask[si]
-                br_prior = nd.last_dist::BranchRatePrior{<:LogNormal}
-                d_ln = br_prior.dist
-                μ = Float64(d_ln.μ)
-                σ = Float64(d_ln.σ)
                 bj = sp.bijector::BranchRateBijector
                 r_vec = val::Vector{Float64}
-                k = 0
-                @inbounds for u in 1:bj.ntot
-                    u == bj.root_idx && continue
-                    z[sp.offset + k] = (log(max(r_vec[u], 1e-300)) - μ) / σ
-                    k += 1
+                if p.ncp_br_kind[si] === :abm
+                    abm = nd.last_dist::AutocorrelatedBMClockPrior
+                    tr = abm.tree
+                    r_tr = root_node(tr)
+                    rr = Float64(ForwardDiff.value(abm.root_rate))
+                    σ = Float64(ForwardDiff.value(abm.sigma))
+                    c_drift = abm.log_mean_drift ? (0.5 * σ * σ) : 0.0
+                    k = 0
+                    @inbounds for u in 1:bj.ntot
+                        u == bj.root_idx && continue
+                        par = tr.parent[u]
+                        rp = (par == r_tr) ? rr : r_vec[par]
+                        dt = max(Float64(tr.branch_length[u]), 1e-12)
+                        z[sp.offset + k] = (log(max(r_vec[u], 1e-300)) - (log(max(rp, 1e-300)) - c_drift * dt)) / (σ * sqrt(dt))
+                        k += 1
+                    end
+                else
+                    br_prior = nd.last_dist::BranchRatePrior{<:LogNormal}
+                    d_ln = br_prior.dist
+                    μ = Float64(d_ln.μ)
+                    σ = Float64(d_ln.σ)
+                    k = 0
+                    @inbounds for u in 1:bj.ntot
+                        u == bj.root_idx && continue
+                        z[sp.offset + k] = (log(max(r_vec[u], 1e-300)) - μ) / σ
+                        k += 1
+                    end
                 end
             else
                 to_unconstrained!(z, sp.offset, sp.bijector, val)
@@ -1292,43 +1438,20 @@ end
 function unpack_unconstrained!(p::ContinuousBlockLogDensity, z::AbstractVector{Float64})::Float64
     p.z_work_valid = false
     lj = 0.0
+    has_ncp = false
+    # Pass 1: unpack all trees and non-NCP continuous parameters first so both hyperparameters
+    # and tree branch lengths are fresh before decoding any NCP branch-rate nodes.
     for (si, sp) in enumerate(p.specs)
         nd = p.spec_nodes[si]
         if sp.kind == :continuous
             if p.ncp_br_mask[si]
-                for dnd in p.ncp_anc_dets[si]
-                    dnd.value = dnd.fn(p.dag)
-                    dnd.dirty = false
-                end
-                br_prior = nd.dist_fn(p.dag)
-                (br_prior isa BranchRatePrior{<:LogNormal}) || return -Inf
-                d_ln = br_prior.dist
-                μ = Float64(d_ln.μ)
-                σ = Float64(d_ln.σ)
-                (isfinite(μ) && isfinite(σ) && σ > 0.0) || return -Inf
-                bj = sp.bijector::BranchRateBijector
-                r_vec = Vector{Float64}(undef, bj.ntot)
-                r_vec[bj.root_idx] = 1.0
-                log_σ = log(σ)
-                k = 0
-                @inbounds for u in 1:bj.ntot
-                    u == bj.root_idx && continue
-                    zu = z[sp.offset + k]
-                    log_ru = clamp(μ + σ * zu, -40.0, 20.0)
-                    r_vec[u] = exp(log_ru)
-                    if p.include_jacobian
-                        lj += log_σ + log_ru
-                    end
-                    k += 1
-                end
-                set_value!(p.dag, sp.name, r_vec)
-                nd.last_dist = br_prior
-            else
-                val = to_constrained(sp.bijector, z, sp.offset)
-                set_value!(p.dag, sp.name, val)
-                if p.include_jacobian
-                    lj += logabsdetjac(sp.bijector, z, sp.offset)
-                end
+                has_ncp = true
+                continue
+            end
+            val = to_constrained(sp.bijector, z, sp.offset)
+            set_value!(p.dag, sp.name, val)
+            if p.include_jacobian
+                lj += logabsdetjac(sp.bijector, z, sp.offset)
             end
         elseif sp.kind == :timetree_heights
             tr = nd.value::TimeTree
@@ -1352,6 +1475,51 @@ function unpack_unconstrained!(p::ContinuousBlockLogDensity, z::AbstractVector{F
             end
             mark_all_dirty!(tr)
             mark_node_dirty!(p.dag, sp.name)
+        end
+    end
+    # Pass 2: decode NCP branch-rate specs in topological order
+    if has_ncp
+        for (si, sp) in enumerate(p.specs)
+            p.ncp_br_mask[si] || continue
+            nd = p.spec_nodes[si]
+            for dnd in p.ncp_anc_dets[si]
+                dnd.value = dnd.fn(p.dag)
+                dnd.dirty = false
+            end
+            bj = sp.bijector::BranchRateBijector
+            if p.ncp_br_kind[si] === :abm
+                abm_prior = nd.dist_fn(p.dag)
+                abm_prior isa AutocorrelatedBMClockPrior || return -Inf
+                r_vec = Vector{Float64}(undef, bj.ntot)
+                lj_br, _ = _abm_ncp_decode!(r_vec, abm_prior, bj, z, sp.offset)
+                isfinite(lj_br) || return -Inf
+                p.include_jacobian && (lj += lj_br)
+                set_value!(p.dag, sp.name, r_vec)
+                nd.last_dist = abm_prior
+            else
+                br_prior = nd.dist_fn(p.dag)
+                (br_prior isa BranchRatePrior{<:LogNormal}) || return -Inf
+                d_ln = br_prior.dist
+                μ = Float64(d_ln.μ)
+                σ = Float64(d_ln.σ)
+                (isfinite(μ) && isfinite(σ) && σ > 0.0) || return -Inf
+                r_vec = Vector{Float64}(undef, bj.ntot)
+                r_vec[bj.root_idx] = 1.0
+                log_σ = log(σ)
+                k = 0
+                @inbounds for u in 1:bj.ntot
+                    u == bj.root_idx && continue
+                    zu = z[sp.offset + k]
+                    log_ru = clamp(μ + σ * zu, -40.0, 20.0)
+                    r_vec[u] = exp(log_ru)
+                    if p.include_jacobian
+                        lj += log_σ + log_ru
+                    end
+                    k += 1
+                end
+                set_value!(p.dag, sp.name, r_vec)
+                nd.last_dist = br_prior
+            end
         end
     end
     return lj
@@ -1516,38 +1684,52 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
                 end
                 br_sp = p.specs[nsi]
                 br_nd = p.spec_nodes[nsi]
-                br_prior = br_nd.dist_fn(dag)
-                (br_prior isa BranchRatePrior{<:LogNormal}) || return -Inf
-                d_ln = br_prior.dist
-                μ = Float64(d_ln.μ)
-                σ = Float64(d_ln.σ)
-                (isfinite(μ) && isfinite(σ) && σ > 0.0) || return -Inf
                 bj = br_sp.bijector::BranchRateBijector
                 r_buf = p.ncp_r_bufs[nsi]
-                r_buf[bj.root_idx] = 1.0
-                log_σ = log(σ)
-                lj_br = 0.0
-                clamped_here = false
-                k = 0
-                @inbounds for u in 1:bj.ntot
-                    u == bj.root_idx && continue
-                    raw = μ + σ * z_vec[br_sp.offset + k]
-                    if raw < -40.0 || raw > 20.0
-                        clamped_here = true
-                        log_ru = clamp(raw, -40.0, 20.0)
-                    else
-                        log_ru = raw
+                if p.ncp_br_kind[nsi] === :abm
+                    abm_prior = br_nd.dist_fn(dag)
+                    abm_prior isa AutocorrelatedBMClockPrior || return -Inf
+                    lj_br, clamped_here = _abm_ncp_decode!(r_buf, abm_prior, bj, z_vec, br_sp.offset)
+                    isfinite(lj_br) || return -Inf
+                    br_nd.value = r_buf
+                    if clamped_here
+                        any_ncp_clamped = true
+                        p.include_jacobian && (s_val += lj_br)
+                    elseif p.include_jacobian && !p.include_prior
+                        s_val += lj_br
                     end
-                    r_buf[u] = exp(log_ru)
-                    lj_br += log_σ + log_ru
-                    k += 1
-                end
-                br_nd.value = r_buf
-                if clamped_here
-                    any_ncp_clamped = true
-                    p.include_jacobian && (s_val += lj_br)
-                elseif p.include_jacobian && !p.include_prior
-                    s_val += lj_br
+                else
+                    br_prior = br_nd.dist_fn(dag)
+                    (br_prior isa BranchRatePrior{<:LogNormal}) || return -Inf
+                    d_ln = br_prior.dist
+                    μ = Float64(d_ln.μ)
+                    σ = Float64(d_ln.σ)
+                    (isfinite(μ) && isfinite(σ) && σ > 0.0) || return -Inf
+                    r_buf[bj.root_idx] = 1.0
+                    log_σ = log(σ)
+                    lj_br = 0.0
+                    clamped_here = false
+                    k = 0
+                    @inbounds for u in 1:bj.ntot
+                        u == bj.root_idx && continue
+                        raw = μ + σ * z_vec[br_sp.offset + k]
+                        if raw < -40.0 || raw > 20.0
+                            clamped_here = true
+                            log_ru = clamp(raw, -40.0, 20.0)
+                        else
+                            log_ru = raw
+                        end
+                        r_buf[u] = exp(log_ru)
+                        lj_br += log_σ + log_ru
+                        k += 1
+                    end
+                    br_nd.value = r_buf
+                    if clamped_here
+                        any_ncp_clamped = true
+                        p.include_jacobian && (s_val += lj_br)
+                    elseif p.include_jacobian && !p.include_prior
+                        s_val += lj_br
+                    end
                 end
             end
         end
@@ -1768,6 +1950,79 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
                     end
                 else
                     tree_logpdf_and_height_gradient!(total_gh, sp_nd.last_dist, tr)
+                end
+            end
+
+            # Exact O(N) height-gradient contribution from any dependent AutocorrelatedBMClockPrior
+            # (both centered prior branch-length dependence and NCP tree-structured rate dependence!)
+            for pnd in p.spec_dep_priors[si]
+                pnd.last_dist isa AutocorrelatedBMClockPrior || continue
+                abm_p = pnd.last_dist::AutocorrelatedBMClockPrior
+                r_vec = pnd.value::Vector{Float64}
+                r_tr = root_node(tr)
+                σ = Float64(ForwardDiff.value(abm_p.sigma))
+                rr = Float64(ForwardDiff.value(abm_p.root_rate))
+                c_drift = abm_p.log_mean_drift ? (0.5 * σ * σ) : 0.0
+                nsi = get(p.ncp_br_node_to_spec_idx, pnd.name, 0)
+                if nsi != 0 && p.ncp_br_kind[nsi] === :abm
+                    sp_abm = p.specs[nsi]
+                    g_r_abm = zeros(Float64, ntot)
+                    if beta != 0.0
+                        for ci in p.spec_dep_ctmc_idxs[nsi]
+                            cnd = p.clamped_ctmcs[ci]
+                            dist_c = cnd.last_dist::PhyloCTMC
+                            gs_c = p.ctmc_branch_grads[ci]
+                            clk_c = dist_c.clock
+                            if clk_c isa AutocorrelatedBMClock
+                                @inbounds for u in 1:ntot
+                                    u == r_tr && continue
+                                    contrib = 0.5 * beta * tr.branch_length[u] * gs_c[u]
+                                    g_r_abm[u] += contrib
+                                    par = tr.parent[u]
+                                    (par != 0 && par != r_tr) && (g_r_abm[par] += contrib)
+                                end
+                            elseif clk_c isa UncorrelatedRelaxedClock
+                                @inbounds for u in 1:ntot
+                                    u == r_tr && continue
+                                    g_r_abm[u] += beta * tr.branch_length[u] * gs_c[u]
+                                end
+                            end
+                        end
+                    end
+                    pre = _abm_preorder_nonroot(tr)
+                    acc_logr = zeros(Float64, ntot)
+                    bias = (p.include_jacobian ? 1.0 : 0.0) - (p.include_prior ? 1.0 : 0.0)
+                    @inbounds for u in 1:ntot
+                        u == r_tr && continue
+                        acc_logr[u] = r_vec[u] * g_r_abm[u] + bias
+                    end
+                    @inbounds for idx in length(pre):-1:1
+                        u = pre[idx]
+                        par = tr.parent[u]
+                        par != r_tr && (acc_logr[par] += acc_logr[u])
+                    end
+                    @inbounds for u in 1:ntot
+                        u == r_tr && continue
+                        dt = Float64(tr.branch_length[u])
+                        par = tr.parent[u]
+                        slot = u < r_tr ? (u - 1) : (u - 2)
+                        zu = z_work[sp_abm.offset + slot]
+                        d_dt = acc_logr[u] * (σ * zu / (2.0 * sqrt(dt)) - c_drift) + bias * (0.5 / dt)
+                        total_gh[par] += d_dt
+                        total_gh[u] -= d_dt
+                    end
+                elseif p.include_prior
+                    inv_2sig2 = 0.5 / (σ * σ)
+                    @inbounds for u in 1:ntot
+                        u == r_tr && continue
+                        dt = Float64(tr.branch_length[u])
+                        par = tr.parent[u]
+                        rp = (par == r_tr) ? rr : r_vec[par]
+                        a = log(r_vec[u]) - log(rp)
+                        d_dt = -0.5 / dt + (a * a) * inv_2sig2 / (dt * dt) - (c_drift * c_drift) * inv_2sig2
+                        total_gh[par] += d_dt
+                        total_gh[u] -= d_dt
+                    end
                 end
             end
 

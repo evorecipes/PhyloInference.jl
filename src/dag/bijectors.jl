@@ -357,6 +357,8 @@ function default_bijector(d::Distribution)
         return SimplexBijector(length(d))
     elseif d isa BranchRatePrior
         return BranchRateBijector(d.ntot, d.root_idx)
+    elseif d isa AutocorrelatedBMClockPrior
+        return BranchRateBijector(ntotal_nodes(d.tree), root_node(d.tree))
     elseif d isa Distributions.Product
         if all(di -> minimum(di) == 0.0 && isinf(maximum(di)), d.v)
             return PositiveVectorBijector(length(d))

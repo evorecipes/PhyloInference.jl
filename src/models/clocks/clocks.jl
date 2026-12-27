@@ -274,3 +274,84 @@ function clock_logprior(c::AutocorrelatedBMClock{T}, tree::AbstractPhyloTree) wh
     end
     return lp
 end
+
+"""
+    AutocorrelatedBMClockPrior(tree, root_rate, sigma; log_mean_drift = false)
+
+Thorne–Kishino geometric Brownian motion multivariate prior over the `ntotal_nodes(tree)`
+node-rate vector `branch_rates` (skipping the unused `root_node(tree)` slot, where `root_rate`
+anchors the diffusion):
+`log(r_u) | log(r_p) ~ Normal(log(r_p) - drift, sigma^2 * t_u)`.
+
+Supports automatic tree-structured non-centered parameterization (NCP) and exact \$O(N)\$
+reverse-mode gradients w.r.t. branch increments, `(root_rate, sigma)`, and all internal
+node heights inside `ContinuousBlockLogDensity` and `NUTSOperator`.
+"""
+struct AutocorrelatedBMClockPrior{TR<:AbstractPhyloTree, T<:Real} <: ContinuousMultivariateDistribution
+    tree::TR
+    root_rate::T
+    sigma::T
+    log_mean_drift::Bool
+    function AutocorrelatedBMClockPrior(
+        tree::TR,
+        root_rate::Real,
+        sigma::Real;
+        log_mean_drift::Bool = false
+    ) where {TR<:AbstractPhyloTree}
+        T = promote_type(Float64, typeof(root_rate), typeof(sigma))
+        return new{TR, T}(tree, T(root_rate), T(sigma), log_mean_drift)
+    end
+end
+
+Base.length(p::AutocorrelatedBMClockPrior) = ntotal_nodes(p.tree)
+
+function Distributions._logpdf(p::AutocorrelatedBMClockPrior{TR, T}, x::AbstractVector{<:Real}) where {TR, T}
+    tr = p.tree
+    r = root_node(tr)
+    ntot = ntotal_nodes(tr)
+    length(x) == ntot || return float(promote_type(T, eltype(x)))(-Inf)
+    ForwardDiff.value(p.root_rate) > 0.0 && ForwardDiff.value(p.sigma) > 0.0 ||
+        return float(promote_type(T, eltype(x)))(-Inf)
+    RT = promote_type(Float64, T, eltype(x))
+    sig2 = RT(p.sigma) * RT(p.sigma)
+    log2pi = RT(log(2.0 * pi))
+    lp = zero(RT)
+    @inbounds for u in 1:ntot
+        u == r && continue
+        dt = RT(tr.branch_length[u])
+        ForwardDiff.value(dt) > 0.0 || return RT(-Inf)
+        par = tr.parent[u]
+        rp = (par == r) ? RT(p.root_rate) : RT(x[par])
+        ru = RT(x[u])
+        (ForwardDiff.value(rp) > 0.0 && ForwardDiff.value(ru) > 0.0) || return RT(-Inf)
+        v = sig2 * dt
+        drift = p.log_mean_drift ? (RT(0.5) * v) : zero(RT)
+        diff = log(ru) - (log(rp) - drift)
+        lp += -log(ru) - RT(0.5) * (log2pi + log(v)) - (diff * diff) / (2 * v)
+    end
+    return lp
+end
+
+function Distributions._rand!(rng::AbstractRNG, p::AutocorrelatedBMClockPrior, x::AbstractVector{Float64})
+    tr = p.tree
+    r = root_node(tr)
+    rr = Float64(ForwardDiff.value(p.root_rate))
+    sig = Float64(ForwardDiff.value(p.sigma))
+    x[r] = 1.0
+    stack = Int[]
+    for ch in tr.children[r]
+        push!(stack, ch)
+    end
+    while !isempty(stack)
+        u = pop!(stack)
+        par = tr.parent[u]
+        rp = (par == r) ? rr : x[par]
+        dt = max(Float64(tr.branch_length[u]), 1e-12)
+        drift = p.log_mean_drift ? (0.5 * sig * sig * dt) : 0.0
+        x[u] = exp(clamp(log(max(rp, 1e-300)) - drift + sig * sqrt(dt) * randn(rng), -30.0, 15.0))
+        for ch in tr.children[u]
+            push!(stack, ch)
+        end
+    end
+    return x
+end

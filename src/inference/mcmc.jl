@@ -693,8 +693,63 @@ function sample_mcmc(
     mgp_scan::Symbol = :random,
     mgp_separate_free_moves::Bool = true,
     _force_deterministic::Bool = false,
+    n_chains::Int = 1,
+    parallel::Bool = true,
+    chain_seeds::Union{Nothing, AbstractVector{<:Integer}} = nothing,
+    init_fn::Union{Nothing, Function} = nothing,
     rng::AbstractRNG = Random.default_rng()
 )
+    if n_chains > 1
+        chain_seeds !== nothing && length(chain_seeds) != n_chains &&
+            throw(DimensionMismatch("chain_seeds length ($(length(chain_seeds))) must equal n_chains ($n_chains)"))
+        seeds = chain_seeds === nothing ? UInt64[rand(rng, UInt64) for _ in 1:n_chains] : UInt64[UInt64(s) for s in chain_seeds]
+        function _run_single_chain(c::Int)
+            rng_c = MersenneTwister(seeds[c])
+            dag_c = deepcopy(dag)
+            # Clear cached likelihood buffers so each thread owns an independent cache
+            for nd in dag_c.clamped_nodes
+                nd.cache = nothing
+            end
+            if init_fn !== nothing
+                init_fn(dag_c, c, rng_c)
+            end
+            evaluate!(dag_c; force_full = true)
+            ops_c = operators === nothing ? nothing : deepcopy(operators)
+            ckpt_c = checkpoint_file === nothing ? nothing : "$(checkpoint_file).chain$(c)"
+            res_c  = resume_from === nothing ? nothing : "$(resume_from).chain$(c)"
+            return sample_mcmc(
+                dag_c;
+                n_iter = n_iter,
+                burnin = burnin,
+                thin = thin,
+                continuous_sampler = continuous_sampler,
+                include_topology = include_topology,
+                operators = ops_c,
+                nuts_max_depth = nuts_max_depth,
+                recenter_lorentz = recenter_lorentz,
+                ignore_data = ignore_data,
+                verify_cache = verify_cache,
+                verify_tol = verify_tol,
+                checkpoint_file = ckpt_c,
+                checkpoint_every = checkpoint_every,
+                resume_from = res_c,
+                stopping_rules = stopping_rules,
+                mgp_mode = mgp_mode,
+                mgp_K = mgp_K,
+                mgp_scan = mgp_scan,
+                mgp_separate_free_moves = mgp_separate_free_moves,
+                _force_deterministic = _force_deterministic,
+                n_chains = 1,
+                rng = rng_c
+            )
+        end
+        if parallel && Threads.nthreads() > 1
+            tasks = [Threads.@spawn _run_single_chain(c) for c in 1:n_chains]
+            return PhyloPosterior[fetch(t)::PhyloPosterior for t in tasks]
+        else
+            return PhyloPosterior[_run_single_chain(c) for c in 1:n_chains]
+        end
+    end
     # Seamless routing for dual-fidelity / pseudo-marginal MGP tree priors
     if !_force_deterministic
         evaluate!(dag)
@@ -863,4 +918,54 @@ function sample_mcmc(
             dag.likelihood_beta = old_beta
         end
     end
+end
+
+"""
+    multi_chain_summary(posts::AbstractVector{<:PhyloPosterior}) -> Dict{Symbol, NamedTuple}
+
+Compute pooled posterior summaries (`mean`, `sd`, `q025`, `med`, `q975`, pooled bulk `ess`,
+and split `rhat` via `MCMCDiagnosticTools`) across multiple independent [`PhyloPosterior`](@ref)
+chains for every scalar continuous parameter, `TimeTree` root height, and `:logjoint`.
+"""
+function multi_chain_summary(posts::AbstractVector{<:PhyloPosterior})
+    isempty(posts) && throw(ArgumentError("posts must be non-empty"))
+    k = length(posts)
+    out = Dict{Symbol, NamedTuple}()
+
+    function _summarize_vec_chains(chains::Vector{Vector{Float64}})
+        n = minimum(length.(chains))
+        n >= 4 || return (mean = NaN, sd = NaN, q025 = NaN, med = NaN, q975 = NaN, ess = 0.0, rhat = NaN)
+        mat = Matrix{Float64}(undef, n, k)
+        for c in 1:k
+            mat[:, c] .= chains[c][1:n]
+        end
+        all_v = vec(mat)
+        qs = quantile(all_v, [0.025, 0.5, 0.975])
+        e = std(all_v) > 1e-15 ? Float64(MCMCDiagnosticTools.ess(mat)) : 0.0
+        r = (k >= 2 && std(all_v) > 1e-15) ? Float64(MCMCDiagnosticTools.rhat(mat)) : NaN
+        return (
+            mean = mean(all_v),
+            sd = std(all_v),
+            q025 = qs[1],
+            med = qs[2],
+            q975 = qs[3],
+            ess = isfinite(e) ? max(e, 0.0) : 0.0,
+            rhat = isfinite(r) ? r : NaN
+        )
+    end
+
+    for name in sort!(collect(keys(posts[1].params)); by = string)
+        vals1 = posts[1].params[name]
+        (!isempty(vals1) && vals1[1] isa Real) || continue
+        chains = Vector{Float64}[Float64.(p.params[name]) for p in posts]
+        out[name] = _summarize_vec_chains(chains)
+    end
+    for tname in sort!(collect(keys(posts[1].trees)); by = string)
+        trs1 = posts[1].trees[tname]
+        (!isempty(trs1) && trs1[1] isa TimeTree) || continue
+        chains = Vector{Float64}[Float64[root_height(tr) for tr in p.trees[tname]] for p in posts]
+        out[Symbol("$(tname).root_height")] = _summarize_vec_chains(chains)
+    end
+    out[:logjoint] = _summarize_vec_chains(Vector{Float64}[Float64.(p.logjoint) for p in posts])
+    return out
 end

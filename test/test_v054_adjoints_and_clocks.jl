@@ -293,4 +293,80 @@ using PhyloInference
         ops_mh = default_operators(dag; include_topology = true, continuous_sampler = :MH)
         @test any(o -> o isa HeightCutoffUpDownOperator, ops_mh)
     end
+
+    @testset "5. AutocorrelatedBMClockPrior Tree-Structured NCP & Centered O(N) Reverse Gradients" begin
+        tr = _make_test_tree(8; seed = 95)
+        aln = simulate_alignment(tr, HKY85(3.5, [0.25, 0.25, 0.25, 0.25]), 200;
+                                 clock = StrictClock(0.08), rng = MersenneTwister(95))
+        ntot = ntotal_nodes(tr)
+        r_idx = root_node(tr)
+        init_r = fill(0.08, ntot); init_r[r_idx] = 1.0
+
+        for drift in (false, true)
+            dag_abm = @phylomodel begin
+                kappa    ~ LogNormal(log(3.5), 0.5)
+                root_r   ~ LogNormal(log(0.08), 0.5)
+                sigma    ~ LogNormal(log(0.25), 0.4)
+                Ne       ~ LogNormal(log(2.0), 0.5)
+                tree     ~ ConstantCoalescentPrior(Ne) => copy(tr)
+                br_rates ~ AutocorrelatedBMClockPrior(tree, root_r, sigma; log_mean_drift = drift) => copy(init_r)
+                seq      ~ PhyloCTMC(tree, HKY85(kappa, [0.25, 0.25, 0.25, 0.25]);
+                                     clock = AutocorrelatedBMClock(root_r, br_rates, sigma; log_mean_drift = drift))
+            end
+            set_value!(dag_abm, :kappa, 3.5); set_value!(dag_abm, :root_r, 0.08)
+            set_value!(dag_abm, :sigma, 0.25); set_value!(dag_abm, :Ne, 2.0)
+            clamp!(dag_abm, :seq, aln)
+            evaluate!(dag_abm; force_full = true)
+
+            for use_ncp in (true, false), inc_jac in (true, false)
+                ldp = compile_continuous_block(dag_abm; include_trees = true, include_jacobian = inc_jac, ncp_branch_rates = use_ncp)
+                @test any(ldp.ncp_br_mask) == use_ncp
+                if use_ncp
+                    @test :abm in ldp.ncp_br_kind
+                end
+                z = pack_unconstrained(ldp)
+                _, g = LogDensityProblems.logdensity_and_gradient(ldp, z)
+                g_fd = similar(z)
+                for i in eachindex(z)
+                    zp = copy(z); zp[i] += 1e-6
+                    zm = copy(z); zm[i] -= 1e-6
+                    g_fd[i] = (LogDensityProblems.logdensity(ldp, zp) - LogDensityProblems.logdensity(ldp, zm)) / 2e-6
+                end
+                @test maximum(abs.(g .- g_fd) ./ max.(1.0, abs.(g_fd))) < 1e-5
+            end
+        end
+
+        # Live NCP dense-core NUTS on AutocorrelatedBMClockPrior + parallel multi-chain sample_mcmc
+        dag_mc = @phylomodel begin
+            kappa    ~ LogNormal(log(3.5), 0.5)
+            root_r   ~ LogNormal(log(0.08), 0.5)
+            sigma    ~ LogNormal(log(0.25), 0.4)
+            Ne       ~ LogNormal(log(2.0), 0.5)
+            tree     ~ ConstantCoalescentPrior(Ne) => copy(tr)
+            br_rates ~ AutocorrelatedBMClockPrior(tree, root_r, sigma; log_mean_drift = true) => copy(init_r)
+            seq      ~ PhyloCTMC(tree, HKY85(kappa, [0.25, 0.25, 0.25, 0.25]);
+                                 clock = AutocorrelatedBMClock(root_r, br_rates, sigma; log_mean_drift = true))
+        end
+        set_value!(dag_mc, :kappa, 3.5); set_value!(dag_mc, :root_r, 0.08)
+        set_value!(dag_mc, :sigma, 0.25); set_value!(dag_mc, :Ne, 2.0)
+        clamp!(dag_mc, :seq, aln)
+        evaluate!(dag_mc; force_full = true)
+
+        op = NUTSOperator(max_depth = 3, step_size = 0.02, target_accept = 0.8,
+                          adapt_mass = true, dense_core = true, ncp_branch_rates = true, weight = 10.0)
+        posts = sample_mcmc(
+            dag_mc;
+            operators = [op],
+            n_iter = 40, burnin = 15, thin = 1,
+            n_chains = 3, parallel = true,
+            chain_seeds = [101, 202, 303],
+            init_fn = (d, c, _) -> set_value!(d, :sigma, 0.15 + 0.1 * c)
+        )
+        @test posts isa Vector{PhyloPosterior}
+        @test length(posts) == 3
+        @test all(p -> length(p.params[:sigma]) == 25 && all(isfinite, p.logjoint), posts)
+        ms = multi_chain_summary(posts)
+        @test haskey(ms, :root_r) && haskey(ms, :sigma) && haskey(ms, Symbol("tree.root_height")) && haskey(ms, :logjoint)
+        @test isfinite(ms[:sigma].rhat) && ms[:sigma].ess > 0.0
+    end
 end
