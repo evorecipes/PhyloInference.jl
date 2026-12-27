@@ -976,6 +976,7 @@ struct _MTBDPrior{T<:Real} <: PhyloInference.AbstractTreePrior
     tip_states::Union{Nothing, Vector{Int}}
     oriented::Bool
     condition_survival::Bool
+    condition_crown_survival::Bool
     contemporaneous_tol::Float64
 end
 
@@ -996,6 +997,7 @@ struct _SkylineMTBDPrior{T<:Real} <: PhyloInference.AbstractTreePrior
     tip_states::Union{Nothing, Vector{Int}}
     oriented::Bool
     condition_survival::Bool
+    condition_crown_survival::Bool
     contemporaneous_tol::Float64
     transition_width::Float64
 end
@@ -1052,8 +1054,13 @@ function PhyloInference.MTBDPrior(
     tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
     oriented::Bool = false,
     condition_survival::Bool = false,
+    condition_crown_survival::Bool = false,
     contemporaneous_tol::Float64 = 1e-9
 )
+    if condition_crown_survival
+        condition_survival && throw(ArgumentError("Specify at most one of condition_survival and condition_crown_survival"))
+        origin === nothing || throw(ArgumentError("condition_crown_survival requires origin === nothing (crown tree)"))
+    end
     m = length(states)
     size(lambda) == (m, m) || throw(DimensionMismatch("lambda must be $m × $m"))
     size(Q) == (m, m) || throw(DimensionMismatch("Q must be $m × $m"))
@@ -1078,6 +1085,7 @@ function PhyloInference.MTBDPrior(
         tip_states === nothing ? nothing : Int.(collect(tip_states)),
         oriented,
         condition_survival,
+        condition_crown_survival,
         Float64(contemporaneous_tol)
     )
 end
@@ -1095,9 +1103,14 @@ function PhyloInference.MTBDPrior(
     tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
     oriented::Bool = false,
     condition_survival::Bool = false,
+    condition_crown_survival::Bool = false,
     contemporaneous_tol::Float64 = 1e-9,
     transition_width::Real = 0.0
 )
+    if condition_crown_survival
+        condition_survival && throw(ArgumentError("Specify at most one of condition_survival and condition_crown_survival"))
+        origin === nothing || throw(ArgumentError("condition_crown_survival requires origin === nothing (crown tree)"))
+    end
     m = length(states)
     K = length(lambdas)
     K >= 1 || throw(ArgumentError("lambdas must contain at least 1 epoch"))
@@ -1137,6 +1150,7 @@ function PhyloInference.MTBDPrior(
         tip_states === nothing ? nothing : Int.(collect(tip_states)),
         oriented,
         condition_survival,
+        condition_crown_survival,
         Float64(contemporaneous_tol),
         tw_f
     )
@@ -1148,6 +1162,7 @@ function PhyloInference.MTBDPrior(
     tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
     oriented::Bool = false,
     condition_survival::Bool = false,
+    condition_crown_survival::Bool = false,
     contemporaneous_tol::Float64 = 1e-9
 )
     return PhyloInference.MTBDPrior(
@@ -1158,6 +1173,7 @@ function PhyloInference.MTBDPrior(
         tip_states = tip_states,
         oriented = oriented,
         condition_survival = condition_survival,
+        condition_crown_survival = condition_crown_survival,
         contemporaneous_tol = contemporaneous_tol
     )
 end
@@ -1173,6 +1189,7 @@ function PhyloInference.tree_logpdf(p::_MTBDPrior{T}, tree::PhyloInference.TimeT
             root_prior = p.root_prior,
             oriented = p.oriented,
             condition_survival = p.condition_survival,
+            condition_crown_survival = p.condition_crown_survival,
             contemporaneous_tol = p.contemporaneous_tol,
             use_rho_at_tips = true
         )
@@ -1185,6 +1202,7 @@ function PhyloInference.tree_logpdf(p::_MTBDPrior{T}, tree::PhyloInference.TimeT
             origin = p.origin,
             oriented = p.oriented,
             condition_survival = p.condition_survival,
+            condition_crown_survival = p.condition_crown_survival,
             contemporaneous_tol = p.contemporaneous_tol,
             use_rho_at_tips = true
         )
@@ -1212,6 +1230,7 @@ function PhyloInference.tree_logpdf_and_height_gradient!(
             root_prior = rpf,
             oriented = p.oriented,
             condition_survival = p.condition_survival,
+            condition_crown_survival = p.condition_crown_survival,
             contemporaneous_tol = p.contemporaneous_tol,
             use_rho_at_tips = true
         )
@@ -1224,6 +1243,7 @@ function PhyloInference.tree_logpdf_and_height_gradient!(
             origin = Float64(ForwardDiff.value(p.origin)),
             oriented = p.oriented,
             condition_survival = p.condition_survival,
+            condition_crown_survival = p.condition_crown_survival,
             contemporaneous_tol = p.contemporaneous_tol,
             use_rho_at_tips = true
         )
@@ -1241,6 +1261,7 @@ function PhyloInference.tree_logpdf(p::_SkylineMTBDPrior{T}, tree::PhyloInferenc
         origin = p.origin,
         oriented = p.oriented,
         condition_survival = p.condition_survival,
+        condition_crown_survival = p.condition_crown_survival,
         contemporaneous_tol = p.contemporaneous_tol,
         use_rho_at_tips = true,
         transition_width = p.transition_width
@@ -1270,6 +1291,7 @@ function PhyloInference.tree_logpdf_and_height_gradient!(
         origin = origf,
         oriented = p.oriented,
         condition_survival = p.condition_survival,
+        condition_crown_survival = p.condition_crown_survival,
         contemporaneous_tol = p.contemporaneous_tol,
         use_rho_at_tips = true,
         transition_width = p.transition_width
@@ -1298,6 +1320,7 @@ function PhyloInference.tree_logpdf_and_full_adjoint!(
         origin = origf,
         oriented = p.oriented,
         condition_survival = p.condition_survival,
+        condition_crown_survival = p.condition_crown_survival,
         contemporaneous_tol = p.contemporaneous_tol,
         use_rho_at_tips = true
     )
@@ -1349,6 +1372,7 @@ function PhyloInference.tree_logpdf_and_full_adjoint!(
         origin = origf,
         oriented = p.oriented,
         condition_survival = p.condition_survival,
+        condition_crown_survival = p.condition_crown_survival,
         contemporaneous_tol = p.contemporaneous_tol,
         use_rho_at_tips = true,
         transition_width = p.transition_width
@@ -3002,6 +3026,67 @@ function PhyloInference.tree_logpdf_and_full_adjoint!(
         end
     end
     return ll, adj
+end
+
+# ------------------------------------------------------------------------------
+# ReactionNetworkCoalescentPrior: Symbolic Catalyst.jl -> ODEStructuredCoalescentPrior
+# with Automatic Single-Pass Discrete Reverse-Mode RK4 + SC Full Adjoint!
+# ------------------------------------------------------------------------------
+
+const _RXN_ODE_COMPILE_CACHE = IdDict{Any, Phylodynamics.CompiledReactionNetworkODE}()
+
+function PhyloInference.ReactionNetworkCoalescentPrior(
+    compiled::Phylodynamics.CompiledReactionNetworkODE,
+    u0,
+    params;
+    t0::Real = 0.0,
+    t1::Union{Nothing, Real} = nothing,
+    tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
+    sample_states::Union{Nothing, AbstractMatrix{<:Real}} = nothing,
+    nsteps::Int = 200,
+    likelihood::Symbol = :PL2,
+    min_substeps::Int = 4,
+    step_size_res::Real = 2.0,
+    min_y::Real = 1e-6,
+    time_of_origin_boundary_condition::Bool = false
+)
+    return PhyloInference.ODEStructuredCoalescentPrior(
+        compiled.ode_rhs!, u0, compiled.fgy_fn, params;
+        t0 = t0, t1 = t1, m = compiled.m, demes = compiled.demes,
+        tip_states = tip_states, sample_states = sample_states,
+        nsteps = nsteps, likelihood = likelihood, min_substeps = min_substeps,
+        step_size_res = step_size_res, min_y = min_y,
+        time_of_origin_boundary_condition = time_of_origin_boundary_condition
+    )
+end
+
+function PhyloInference.ReactionNetworkCoalescentPrior(
+    rs,
+    infected_species::AbstractVector,
+    u0,
+    params;
+    t0::Real = 0.0,
+    t1::Union{Nothing, Real} = nothing,
+    tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
+    sample_states::Union{Nothing, AbstractMatrix{<:Real}} = nothing,
+    nsteps::Int = 200,
+    likelihood::Symbol = :PL2,
+    min_substeps::Int = 4,
+    step_size_res::Real = 2.0,
+    min_y::Real = 1e-6,
+    time_of_origin_boundary_condition::Bool = false
+)
+    key = (rs, Tuple(infected_species))
+    compiled = get!(_RXN_ODE_COMPILE_CACHE, key) do
+        Phylodynamics.compile_reaction_network_ode(rs, infected_species)
+    end
+    return PhyloInference.ReactionNetworkCoalescentPrior(
+        compiled, u0, params;
+        t0 = t0, t1 = t1, tip_states = tip_states, sample_states = sample_states,
+        nsteps = nsteps, likelihood = likelihood, min_substeps = min_substeps,
+        step_size_res = step_size_res, min_y = min_y,
+        time_of_origin_boundary_condition = time_of_origin_boundary_condition
+    )
 end
 
 function PhyloInference.tree_prior_adjoint_surrogate(

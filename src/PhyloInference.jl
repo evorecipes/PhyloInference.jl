@@ -412,6 +412,8 @@ export AbstractAlphabet,
        continuous_nodes,
        observed_nodes,
        ContinuousBlockLogDensity,
+       BranchRateBijector,
+       IdentityVectorBijector,
        compile_continuous_block,
        pack_unconstrained,
        unpack_unconstrained!,
@@ -538,6 +540,7 @@ export AbstractAlphabet,
        MTBDPrior,
        MomentCoalescentPrior,
        InfectionAgeCoalescentPrior,
+       ReactionNetworkCoalescentPrior,
        warmstart_phylodynamics,
        posterior_branch_jumps,
        structural_tree_ppc,
@@ -584,6 +587,9 @@ function MomentCoalescentPrior end
 
 """Differentiable continuum infection-age PDE structured coalescent tree prior (requires `using Phylodynamics`)."""
 function InfectionAgeCoalescentPrior end
+
+"""Single-pass reverse-mode full-adjoint structured coalescent prior compiled from any `Catalyst.ReactionSystem` or `CompiledReactionNetworkODE` (requires `using Phylodynamics`)."""
+function ReactionNetworkCoalescentPrior end
 
 """Unified phylodynamic warm-start pipeline wrapping `treedater_date` / `lsd_date` / `sc_laplace_warmstart` / `run_mif2` / `phylandml` (requires `using Phylodynamics`)."""
 function warmstart_phylodynamics end

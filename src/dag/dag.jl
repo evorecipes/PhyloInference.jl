@@ -874,19 +874,99 @@ function _accumulate_height_grad_from_clock!(
     ntot = ntotal_nodes(tr)
     r = root_node(tr)
     rates = clock isa LocalClock ? effective_branch_rates(clock, tr) : nothing
+    is_abm = clock isa AutocorrelatedBMClock
     @inbounds for u in (tr.ntips + 1):ntot
         g = 0.0
         for c in tr.children[u]
-            rc = rates === nothing ? branch_rate(clock, c) : rates[c]
+            rc = rates !== nothing ? rates[c] : (is_abm ? Float64(branch_rate(clock, c, tr)) : branch_rate(clock, c))
             g += rc * gs[c]
         end
         if u != r
-            ru = rates === nothing ? branch_rate(clock, u) : rates[u]
+            ru = rates !== nothing ? rates[u] : (is_abm ? Float64(branch_rate(clock, u, tr)) : branch_rate(clock, u))
             g -= ru * gs[u]
         end
         total_gh[u] += beta * g
     end
     return total_gh
+end
+
+# Exact O(N) analytical gradient for BranchRatePrior feeding UncorrelatedRelaxedClock / AutocorrelatedBMClock
+function _try_branch_rate_analytical_grad!(
+    grad::Vector{Float64},
+    p::ContinuousBlockLogDensity,
+    sp::_BlockParamSpec,
+    sp_nd::StochasticNode,
+    dep_cidxs::Vector{Int},
+    dep_priors::Vector{StochasticNode},
+    beta::Float64
+)::Bool
+    (sp.bijector isa BranchRateBijector && isempty(dep_priors)) || return false
+    br_prior = sp_nd.last_dist
+    br_prior isa BranchRatePrior || return false
+    r_vec = sp_nd.value::Vector{Float64}
+    bj = sp.bijector::BranchRateBijector
+    ntot = bj.ntot
+    r_idx = bj.root_idx
+    length(r_vec) == ntot || return false
+
+    # Verify every dependent CTMC uses r_vec directly in an UncorrelatedRelaxedClock or AutocorrelatedBMClock
+    for ci in dep_cidxs
+        cnd = p.clamped_ctmcs[ci]
+        clk = (cnd.last_dist::PhyloCTMC).clock
+        if clk isa UncorrelatedRelaxedClock
+            clk.branch_rates === r_vec || return false
+        elseif clk isa AutocorrelatedBMClock
+            clk.branch_rates === r_vec || return false
+        else
+            return false
+        end
+    end
+
+    # Accumulate exact ∂logL / ∂r_u across all dependent CTMC nodes in O(N)
+    g_r = p.tree_grad_buf
+    length(g_r) < ntot && resize!(g_r, ntot)
+    @inbounds for u in 1:ntot; g_r[u] = 0.0; end
+
+    if beta != 0.0
+        for ci in dep_cidxs
+            cnd = p.clamped_ctmcs[ci]
+            dist = cnd.last_dist::PhyloCTMC
+            tr = dist.tree
+            gs = p.ctmc_branch_grads[ci]
+            clk = dist.clock
+            if clk isa UncorrelatedRelaxedClock
+                @inbounds for u in 1:ntot
+                    u == r_idx && continue
+                    g_r[u] += beta * tr.branch_length[u] * gs[u]
+                end
+            elseif clk isa AutocorrelatedBMClock
+                # subs[u] = 0.5 * (r_p + r_u) * branch_length[u]
+                r_tr = root_node(tr)
+                @inbounds for u in 1:ntot
+                    u == r_tr && continue
+                    contrib = 0.5 * beta * tr.branch_length[u] * gs[u]
+                    g_r[u] += contrib
+                    par = tr.parent[u]
+                    (par != 0 && par != r_tr) && (g_r[par] += contrib)
+                end
+            end
+        end
+    end
+
+    # Exact prior derivative ∂logpdf(br_prior.dist, r_u) / ∂r_u + log-transform chain rule
+    d_uni = br_prior.dist
+    inc_p = p.include_prior
+    inc_j = p.include_jacobian
+    k = 0
+    @inbounds for u in 1:ntot
+        u == r_idx && continue
+        ru = r_vec[u]
+        gp = inc_p ? ForwardDiff.derivative(x -> logpdf(d_uni, x), ru) : 0.0
+        gz = ru * (g_r[u] + gp) + (inc_j ? 1.0 : 0.0)
+        grad[sp.offset + k] = isfinite(gz) ? gz : 0.0
+        k += 1
+    end
+    return true
 end
 
 """
@@ -1420,6 +1500,9 @@ function LogDensityProblems.logdensity_and_gradient(p::ContinuousBlockLogDensity
             dep_dets = p.spec_dep_dets[si]
 
             if !dep_mix
+                if _try_branch_rate_analytical_grad!(grad, p, sp, sp_nd, dep_cidxs, dep_priors, beta)
+                    continue
+                end
                 for j in 0:(sp.dim - 1)
                     idx = sp.offset + j
                     orig = z_work[idx]

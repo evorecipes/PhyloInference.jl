@@ -21,6 +21,14 @@ function _collect_symbols(ex, out::Set{Symbol})
         elseif ex.head == :kw
             # Keyword argument `key = val`: inspect `val` only
             _collect_symbols(ex.args[2], out)
+        elseif ex.head == :tuple
+            for a in ex.args
+                if a isa Expr && a.head == :(=)
+                    _collect_symbols(a.args[2], out)
+                else
+                    _collect_symbols(a, out)
+                end
+            end
         elseif ex.head == :parameters
             for a in ex.args
                 _collect_symbols(a, out)
@@ -49,6 +57,12 @@ function _rewrite_dag_refs(ex, dag_sym::Symbol, defined::Set{Symbol})
             return Expr(:call, new_args...)
         elseif ex.head == :kw
             return Expr(:kw, ex.args[1], _rewrite_dag_refs(ex.args[2], dag_sym, defined))
+        elseif ex.head == :tuple
+            return Expr(:tuple, [
+                (a isa Expr && a.head == :(=)) ? Expr(:(=), a.args[1], _rewrite_dag_refs(a.args[2], dag_sym, defined)) :
+                _rewrite_dag_refs(a, dag_sym, defined)
+                for a in ex.args
+            ]...)
         elseif ex.head == :.
             return Expr(:., _rewrite_dag_refs(ex.args[1], dag_sym, defined), ex.args[2])
         else

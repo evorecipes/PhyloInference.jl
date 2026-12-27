@@ -89,6 +89,77 @@ function logabsdetjac(bj::PositiveVectorBijector, z::AbstractVector{T}, off::Int
 end
 
 # ------------------------------------------------------------------------------
+# Identity Vector Bijector & Relaxed-Clock BranchRateBijector (skips root_idx)
+# ------------------------------------------------------------------------------
+
+struct IdentityVectorBijector <: AbstractBijector
+    k::Int
+end
+unconstrained_dim(bj::IdentityVectorBijector) = bj.k
+function to_constrained(bj::IdentityVectorBijector, z::AbstractVector{T}, off::Int) where {T<:Real}
+    Tf = typeof(float(zero(T)))
+    x = Vector{Tf}(undef, bj.k)
+    @inbounds for i in 1:bj.k
+        x[i] = Tf(z[off + i - 1])
+    end
+    return x
+end
+function to_unconstrained!(z::AbstractVector{Float64}, off::Int, bj::IdentityVectorBijector, x::AbstractVector{<:Real})
+    @inbounds for i in 1:bj.k
+        z[off + i - 1] = Float64(x[i])
+    end
+    return off + bj.k
+end
+logabsdetjac(::IdentityVectorBijector, ::AbstractVector{T}, ::Int) where {T<:Real} = zero(float(zero(T)))
+
+"""
+    BranchRateBijector(ntot::Int, root_idx::Int)
+
+Smooth positive log-bijector mapping `R^{ntot - 1} <-> (0, ∞)^{ntot}` that skips
+the unused `root_idx` slot (fixing `x[root_idx] = 1.0`), eliminating ghost
+zero-gradient dimensions for relaxed-clock HMC/NUTS (`BranchRatePrior`).
+"""
+struct BranchRateBijector <: AbstractBijector
+    ntot::Int
+    root_idx::Int
+end
+unconstrained_dim(bj::BranchRateBijector) = bj.ntot - 1
+
+function to_constrained(bj::BranchRateBijector, z::AbstractVector{T}, off::Int) where {T<:Real}
+    Tf = typeof(float(zero(T)))
+    x = Vector{Tf}(undef, bj.ntot)
+    k = 0
+    @inbounds for u in 1:bj.ntot
+        if u == bj.root_idx
+            x[u] = one(Tf)
+        else
+            x[u] = exp(clamp(z[off + k], -30.0, 30.0))
+            k += 1
+        end
+    end
+    return x
+end
+
+function to_unconstrained!(z::AbstractVector{Float64}, off::Int, bj::BranchRateBijector, x::AbstractVector{<:Real})
+    k = 0
+    @inbounds for u in 1:bj.ntot
+        u == bj.root_idx && continue
+        z[off + k] = log(max(Float64(x[u]), 1e-14))
+        k += 1
+    end
+    return off + bj.ntot - 1
+end
+
+function logabsdetjac(bj::BranchRateBijector, z::AbstractVector{T}, off::Int) where {T<:Real}
+    s = zero(float(zero(T)))
+    n = bj.ntot - 1
+    @inbounds for i in 0:(n - 1)
+        s += clamp(z[off + i], -30.0, 30.0)
+    end
+    return s
+end
+
+# ------------------------------------------------------------------------------
 # Simplex Bijector (Stan Stick-Breaking Transform: R^{K-1} <-> Δ^{K-1})
 # ------------------------------------------------------------------------------
 
@@ -284,6 +355,14 @@ end
 function default_bijector(d::Distribution)
     if d isa Dirichlet
         return SimplexBijector(length(d))
+    elseif d isa BranchRatePrior
+        return BranchRateBijector(d.ntot, d.root_idx)
+    elseif d isa Distributions.Product
+        if all(di -> minimum(di) == 0.0 && isinf(maximum(di)), d.v)
+            return PositiveVectorBijector(length(d))
+        else
+            return IdentityVectorBijector(length(d))
+        end
     elseif d isa Beta
         return LogitBijector(0.0, 1.0)
     elseif d isa Uniform

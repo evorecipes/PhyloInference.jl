@@ -164,9 +164,13 @@ function _extract_core_indices(ldp::ContinuousBlockLogDensity, max_core::Int)::V
         if sp.kind == :timetree_heights
             # Root height coordinate is always sp.offset (invariant to non-root topology moves)
             push!(core, sp.offset)
-        else
-            for j in 0:(sp.dim - 1)
-                push!(core, sp.offset + j)
+        elseif sp.kind == :continuous && !(sp.bijector isa BranchRateBijector) && sp.dim <= max_core
+            # Keep scalar/low-dim hyperparameters (mean_rate, clock_sd, kappa, epidemic params) in dense core,
+            # while high-dim per-branch relaxed-clock rate vectors stay diagonal!
+            if length(core) + sp.dim <= max_core
+                for j in 0:(sp.dim - 1)
+                    push!(core, sp.offset + j)
+                end
             end
         end
     end

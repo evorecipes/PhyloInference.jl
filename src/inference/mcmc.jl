@@ -117,9 +117,76 @@ function default_operators(
         end
     end
 
-    # Detect relaxed clock branch_rates vector nodes and coalescent pop-size nodes
+    # Helper: detect positive scalar rate nodes feeding StrictClock on tree `tn`
+    # (works for both deterministic `clk := StrictClock(rate)` and inline `PhyloCTMC(...; clock = StrictClock(rate))`)
+    function _strict_clock_rate_nodes_for_tree(tn::Symbol)::Vector{Symbol}
+        found = Symbol[]
+        tr_ctmcs = StochasticNode[]
+        for dname in dag.descendants[tn]
+            dnd = dag.nodes[dname]
+            if dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC && dnd.last_dist.clock isa StrictClock
+                push!(tr_ctmcs, dnd)
+            end
+        end
+        isempty(tr_ctmcs) && return found
+        for cn in c_names
+            cnd = dag.nodes[cn]::StochasticNode
+            (cnd.value isa Real && Float64(cnd.value) > 0.0) || continue
+            matched = false
+            for dname in dag.descendants[cn]
+                if dag[dname] isa StrictClock
+                    # Verify this StrictClock feeds one of tn's PhyloCTMCs
+                    for ctmc_nd in tr_ctmcs
+                        if dname in ctmc_nd.parents || ctmc_nd.name in dag.descendants[dname]
+                            matched = true
+                            break
+                        end
+                    end
+                    matched && break
+                end
+            end
+            if !matched
+                # Check inline StrictClock(rate) inside PhyloCTMC
+                for ctmc_nd in tr_ctmcs
+                    if cn in ctmc_nd.parents || ctmc_nd.name in dag.descendants[cn]
+                        r0 = (ctmc_nd.last_dist::PhyloCTMC).clock.rate
+                        old_v = cnd.value
+                        try
+                            cnd.value = old_v * 1.001
+                            # Refresh intermediate deterministic nodes between cn and ctmc_nd
+                            saved_dets = Tuple{DeterministicNode, Any}[]
+                            for dname in dag.descendants[cn]
+                                dnd = dag.nodes[dname]
+                                if dnd isa DeterministicNode
+                                    push!(saved_dets, (dnd, dnd.value))
+                                    dnd.value = dnd.fn(dag)
+                                end
+                            end
+                            r1 = (ctmc_nd.dist_fn(dag)::PhyloCTMC).clock.rate
+                            for (dnd, ov) in saved_dets
+                                dnd.value = ov
+                            end
+                            if abs(r1 - r0) > 1e-12 * max(1.0, abs(r0))
+                                matched = true
+                            end
+                        catch
+                        finally
+                            cnd.value = old_v
+                        end
+                        matched && break
+                    end
+                end
+            end
+            matched && push!(found, cn)
+        end
+        return found
+    end
+
+    # Detect relaxed clock branch_rates vector nodes and coalescent pop-size / migration nodes
     relaxed_rate_nodes = Dict{Symbol, Symbol}()
     pop_size_nodes = Dict{Symbol, Symbol}()
+    sc_ne_up_nodes = Dict{Symbol, Vector{Symbol}}()
+    sc_mig_down_nodes = Dict{Symbol, Vector{Symbol}}()
     for tn in t_names
         tnd = dag.nodes[tn]::StochasticNode
         if tnd.last_dist isa ConstantCoalescentPrior
@@ -129,12 +196,40 @@ function default_operators(
                     break
                 end
             end
+        elseif tnd.last_dist isa IslandStructuredCoalescentPrior
+            # Classify positive scalar parents of IslandStructuredCoalescentPrior into Ne (scale up) vs M (scale down)
+            ne_ups = Symbol[]
+            mig_downs = Symbol[]
+            p0 = tnd.last_dist::IslandStructuredCoalescentPrior
+            for p in tnd.parents
+                (p in c_names && dag[p] isa Real && Float64(dag[p]) > 0.0) || continue
+                pnd = dag.nodes[p]::StochasticNode
+                old_v = pnd.value
+                try
+                    pnd.value = old_v * 1.001
+                    p1 = tnd.dist_fn(dag)::IslandStructuredCoalescentPrior
+                    if any(i -> abs(p1.Ne[i] - p0.Ne[i]) > 1e-12 * max(1.0, abs(p0.Ne[i])), eachindex(p0.Ne))
+                        push!(ne_ups, p)
+                    elseif any(i -> abs(p1.M[i] - p0.M[i]) > 1e-12 * max(1.0, abs(p0.M[i])), eachindex(p0.M))
+                        push!(mig_downs, p)
+                    end
+                catch
+                finally
+                    pnd.value = old_v
+                end
+            end
+            !isempty(ne_ups) && (sc_ne_up_nodes[tn] = ne_ups)
+            !isempty(mig_downs) && (sc_mig_down_nodes[tn] = mig_downs)
         end
         for dname in dag.descendants[tn]
             dnd = dag.nodes[dname]
             if dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC && dnd.last_dist.clock isa UncorrelatedRelaxedClock
                 for p in dnd.parents
-                    if dag[p] isa UncorrelatedRelaxedClock
+                    if p in c_names && dag[p] isa AbstractVector{<:Real} && length(dag[p]) == ntotal_nodes(dag[tn]) &&
+                       (dag.nodes[p].last_dist isa BranchRatePrior || dag[p] == dnd.last_dist.clock.branch_rates)
+                        relaxed_rate_nodes[tn] = p
+                        break
+                    elseif dag[p] isa UncorrelatedRelaxedClock
                         for cp in dag.nodes[p].parents
                             if cp in c_names && dag[cp] isa AbstractVector{<:Real} && length(dag[cp]) == ntotal_nodes(dag[tn])
                                 relaxed_rate_nodes[tn] = cp
@@ -269,16 +364,14 @@ function default_operators(
         end
         for tn in t_names
             if dag[tn] isa TimeTree
-                for cn in c_names
-                    for dname in dag.descendants[cn]
-                        if dag[dname] isa StrictClock
-                            if use_bactrian
-                                push!(ops, BactrianUpDownOperator(tn, cn; pop_name=get(pop_size_nodes, tn, nothing), delta=0.12, weight=6.0))
-                            else
-                                push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=6.0))
-                            end
-                            break
-                        end
+                for cn in _strict_clock_rate_nodes_for_tree(tn)
+                    if use_bactrian
+                        downs_u = vcat(Symbol[cn], get(sc_mig_down_nodes, tn, Symbol[]))
+                        ups_u = vcat(pop_size_nodes === nothing ? Symbol[] : (haskey(pop_size_nodes, tn) ? Symbol[pop_size_nodes[tn]] : Symbol[]),
+                                     get(sc_ne_up_nodes, tn, Symbol[]))
+                        push!(ops, BactrianUpDownOperator(tn, downs_u, ups_u; delta=0.12, weight=6.0))
+                    else
+                        push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=6.0))
                     end
                 end
             end
@@ -310,16 +403,14 @@ function default_operators(
         end
         for tn in t_names
             if dag[tn] isa TimeTree
-                for cn in c_names
-                    for dname in dag.descendants[cn]
-                        if dag[dname] isa StrictClock
-                            if use_bactrian
-                                push!(ops, BactrianUpDownOperator(tn, cn; pop_name=get(pop_size_nodes, tn, nothing), delta=0.12, weight=14.0))
-                            else
-                                push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=14.0))
-                            end
-                            break
-                        end
+                for cn in _strict_clock_rate_nodes_for_tree(tn)
+                    if use_bactrian
+                        downs_u = vcat(Symbol[cn], get(sc_mig_down_nodes, tn, Symbol[]))
+                        ups_u = vcat(haskey(pop_size_nodes, tn) ? Symbol[pop_size_nodes[tn]] : Symbol[],
+                                     get(sc_ne_up_nodes, tn, Symbol[]))
+                        push!(ops, BactrianUpDownOperator(tn, downs_u, ups_u; delta=0.12, weight=14.0))
+                    else
+                        push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=14.0))
                     end
                 end
             end
@@ -394,20 +485,17 @@ function default_operators(
                 # avoids shifting unscaled epochs < h_cut_tn which halved MedESS/s in K4).
                 sg_log_ups = (log_ne_nm !== nothing && !isempty(sg_above_epochs)) ? Symbol[log_ne_nm] : Symbol[]
                 sg_log_idx = (log_ne_nm !== nothing && !isempty(sg_above_epochs)) ? Dict{Symbol, Vector{Int}}(log_ne_nm => sg_above_epochs) : Dict{Symbol, Vector{Int}}()
-                for cn in c_names
-                    for dname in dag.descendants[cn]
-                        if dag[dname] isa StrictClock
-                            if use_bactrian
-                                push!(ops, BactrianUpDownOperator(tn, cn; pop_name=pop_nm, delta=0.12, weight=6.0))
-                                if is_hetero
-                                    ups_h = pop_nm === nothing ? Symbol[] : Symbol[pop_nm]
-                                    push!(ops, HeightCutoffUpDownOperator(tn, Symbol[cn], ups_h; log_up_names=sg_log_ups, log_up_indices=sg_log_idx, delta=0.15, weight=8.0))
-                                end
-                            else
-                                push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=5.0))
-                            end
-                            break
+                for cn in _strict_clock_rate_nodes_for_tree(tn)
+                    if use_bactrian
+                        downs_all = vcat(Symbol[cn], get(sc_mig_down_nodes, tn, Symbol[]))
+                        ups_all = vcat(pop_nm === nothing ? Symbol[] : Symbol[pop_nm],
+                                       get(sc_ne_up_nodes, tn, Symbol[]))
+                        push!(ops, BactrianUpDownOperator(tn, downs_all, ups_all; delta=0.12, weight=6.0))
+                        if is_hetero
+                            push!(ops, HeightCutoffUpDownOperator(tn, downs_all, ups_all; log_up_names=sg_log_ups, log_up_indices=sg_log_idx, delta=0.15, weight=8.0))
                         end
+                    else
+                        push!(ops, UpDownOperator(tn, cn; delta=0.12, weight=5.0))
                     end
                 end
                 if haskey(relaxed_rate_nodes, tn) && use_bactrian

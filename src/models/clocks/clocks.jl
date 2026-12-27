@@ -110,11 +110,12 @@ struct BranchRatePrior{D<:UnivariateDistribution} <: ContinuousMultivariateDistr
 end
 Base.length(p::BranchRatePrior) = p.ntot
 function Distributions._logpdf(p::BranchRatePrior, x::AbstractVector{<:Real})
-    s = 0.0
+    T = promote_type(Float64, eltype(x), typeof(first(params(p.dist))))
+    s = zero(T)
     @inbounds for u in 1:p.ntot
         u == p.root_idx && continue
         xu = x[u]
-        xu > 0.0 || return -Inf
+        ForwardDiff.value(xu) > 0.0 || return T(-Inf)
         s += logpdf(p.dist, xu)
     end
     return s

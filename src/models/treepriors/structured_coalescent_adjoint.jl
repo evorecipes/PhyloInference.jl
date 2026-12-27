@@ -1001,3 +1001,414 @@ function tree_prior_adjoint_surrogate(adj::IslandSCAdjoint, p::IslandStructuredC
     end
     return s
 end
+
+# ------------------------------------------------------------------------------
+# Single-Pass Full Adjoint (Heights + ODE Params + u0) for ODEStructuredCoalescentPrior
+#
+# Pulls trajectory sensitivities (traj_F_bar, traj_G_bar, traj_Y_bar) from
+# `structured_coalescent_reverse_adjoint!` back through the fixed-step RK4
+# forward compartmental ODE via an exact discrete reverse-mode RK4 adjoint!
+#
+# Works for ANY compartmental ODE `ode_rhs!(du, u, p, t)` and `fgy_fn(u, p, t)`
+# (including compiled Catalyst.jl reaction networks!) and ANY `params` container
+# (`NamedTuple`, `Vector`, `Tuple`, custom struct) and `u0` (Vector or `u0(params)`).
+# ------------------------------------------------------------------------------
+
+struct ODESCAdjoint
+    t0::Float64
+    t1::Float64
+    nsteps::Int
+    d::Int
+    m::Int
+    U_tape::Matrix{Float64}        # d × (nsteps + 1): state u at each grid node
+    U2_tape::Matrix{Float64}       # d × nsteps: RK4 stage-2 state u + (dt/2)k1
+    U3_tape::Matrix{Float64}       # d × nsteps: RK4 stage-3 state u + (dt/2)k2
+    U4_tape::Matrix{Float64}       # d × nsteps: RK4 stage-4 state u + dt*k3
+    K1_bar::Matrix{Float64}        # d × nsteps: adjoints w.r.t. RK4 stage-1 rhs
+    K2_bar::Matrix{Float64}        # d × nsteps: adjoints w.r.t. RK4 stage-2 rhs
+    K3_bar::Matrix{Float64}        # d × nsteps: adjoints w.r.t. RK4 stage-3 rhs
+    K4_bar::Matrix{Float64}        # d × nsteps: adjoints w.r.t. RK4 stage-4 rhs
+    u0_bar::Vector{Float64}        # d: exact ∂logL / ∂u0
+    traj_F_bar::Vector{Matrix{Float64}}
+    traj_G_bar::Vector{Matrix{Float64}}
+    traj_Y_bar::Vector{Vector{Float64}}
+end
+
+@inline function _strip_dual_params(x::Real)
+    return Float64(ForwardDiff.value(x))
+end
+@inline function _strip_dual_params(x::AbstractVector{<:Real})
+    return Float64[Float64(ForwardDiff.value(v)) for v in x]
+end
+@inline function _strip_dual_params(x::AbstractMatrix{<:Real})
+    return Float64[Float64(ForwardDiff.value(v)) for v in x]
+end
+@inline function _strip_dual_params(x::Tuple)
+    return map(_strip_dual_params, x)
+end
+@inline function _strip_dual_params(x::NamedTuple{K}) where {K}
+    return NamedTuple{K}(map(_strip_dual_params, values(x)))
+end
+@inline _strip_dual_params(x) = x
+
+function _solve_demographic_ode_with_tape(
+    ode_rhs!::F1,
+    u0_f::Vector{Float64},
+    t0::Float64,
+    t1::Float64,
+    fgy_fn::F2,
+    params_f;
+    m::Int,
+    demes::Vector{String},
+    nsteps::Int
+) where {F1, F2}
+    d = length(u0_f)
+    dt = (t1 - t0) / nsteps
+    half_dt = 0.5 * dt
+    sixth_dt = dt / 6.0
+    K = nsteps + 1
+
+    u = copy(u0_f)
+    k1 = Vector{Float64}(undef, d)
+    k2 = Vector{Float64}(undef, d)
+    k3 = Vector{Float64}(undef, d)
+    k4 = Vector{Float64}(undef, d)
+    utmp = Vector{Float64}(undef, d)
+
+    U_tape = Matrix{Float64}(undef, d, K)
+    U2_tape = Matrix{Float64}(undef, d, nsteps)
+    U3_tape = Matrix{Float64}(undef, d, nsteps)
+    U4_tape = Matrix{Float64}(undef, d, nsteps)
+
+    heights = Vector{Float64}(undef, K)
+    Fs = Vector{Matrix{Float64}}(undef, K)
+    Gs = Vector{Matrix{Float64}}(undef, K)
+    Ys = Vector{Vector{Float64}}(undef, K)
+
+    @inline function _rec!(fwd_idx::Int, u_cur::Vector{Float64}, t_cur::Float64)
+        bwd_idx = K - fwd_idx + 1
+        heights[bwd_idx] = max(0.0, t1 - t_cur)
+        @inbounds for i in 1:d
+            U_tape[i, fwd_idx] = u_cur[i]
+        end
+        F_raw, G_raw, Y_raw = fgy_fn(u_cur, params_f, t_cur)
+        F_mat = Matrix{Float64}(undef, m, m)
+        G_mat = Matrix{Float64}(undef, m, m)
+        Y_vec = Vector{Float64}(undef, m)
+        @inbounds for j in 1:m
+            Y_vec[j] = Float64(Y_raw[j])
+            for i in 1:m
+                F_mat[i, j] = Float64(F_raw[i, j])
+                G_mat[i, j] = Float64(G_raw[i, j])
+            end
+        end
+        Fs[bwd_idx] = F_mat
+        Gs[bwd_idx] = G_mat
+        Ys[bwd_idx] = Y_vec
+        return nothing
+    end
+
+    _rec!(1, u, t0)
+
+    for step in 1:nsteps
+        t_cur = t0 + (step - 1) * dt
+        t_mid = t_cur + half_dt
+        t_nxt = t0 + step * dt
+
+        ode_rhs!(k1, u, params_f, t_cur)
+        @inbounds for i in 1:d
+            v2 = u[i] + half_dt * k1[i]
+            utmp[i] = v2
+            U2_tape[i, step] = v2
+        end
+        ode_rhs!(k2, utmp, params_f, t_mid)
+        @inbounds for i in 1:d
+            v3 = u[i] + half_dt * k2[i]
+            utmp[i] = v3
+            U3_tape[i, step] = v3
+        end
+        ode_rhs!(k3, utmp, params_f, t_mid)
+        @inbounds for i in 1:d
+            v4 = u[i] + dt * k3[i]
+            utmp[i] = v4
+            U4_tape[i, step] = v4
+        end
+        ode_rhs!(k4, utmp, params_f, t_nxt)
+
+        @inbounds for i in 1:d
+            u[i] = u[i] + sixth_dt * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i])
+        end
+        _rec!(step + 1, u, t_nxt)
+    end
+    heights[1] = 0.0
+    traj = DemographicTrajectory{Float64}(heights, Fs, Gs, Ys, demes, false)
+    return traj, U_tape, U2_tape, U3_tape, U4_tape
+end
+
+supports_tree_prior_adjoint(p::ODEStructuredCoalescentPrior) =
+    (p.likelihood === :PL2 || p.likelihood === :PL1 || p.likelihood === :MASCOT || p.likelihood === :SC)
+
+function tree_logpdf_and_full_adjoint!(
+    grad_h::AbstractVector{Float64},
+    p::ODEStructuredCoalescentPrior,
+    tree::TimeTree
+)
+    is_valid_timetree(tree) || return -Inf, nothing
+    t_end = Float64(p.t1 === nothing ? tree.max_tip_date : p.t1)
+    t_start = Float64(p.t0 < t_end ? p.t0 : (t_end - max(root_height(tree) * 1.25, 1.0)))
+    t_end > t_start || return -Inf, nothing
+
+    params_f = _strip_dual_params(p.params)
+    u0_raw = p.u0 isa Function ? p.u0(params_f) : p.u0
+    u0_f = Float64[Float64(ForwardDiff.value(v)) for v in u0_raw]
+    d = length(u0_f)
+    m = p.m
+    nsteps = p.nsteps
+    K = nsteps + 1
+
+    traj, U_tape, U2_tape, U3_tape, U4_tape = _solve_demographic_ode_with_tape(
+        p.ode_rhs!, u0_f, t_start, t_end, p.fgy_fn, params_f;
+        m = m, demes = p.demes, nsteps = nsteps
+    )
+    S = _sc_sample_states(p, tree, m)
+    traj_F_bar = Matrix{Float64}[zeros(Float64, m, m) for _ in 1:K]
+    traj_G_bar = Matrix{Float64}[zeros(Float64, m, m) for _ in 1:K]
+    traj_Y_bar = Vector{Float64}[zeros(Float64, m) for _ in 1:K]
+
+    r_idx = root_node(tree)
+    g_root_before = grad_h[r_idx]
+    ll = structured_coalescent_reverse_adjoint!(
+        grad_h, tree, S, traj;
+        likelihood = _sc_likelihood(p),
+        min_substeps = _sc_min_substeps(p),
+        step_size_res = _sc_step_size_res(p),
+        min_y = _sc_min_y(p),
+        time_of_origin_boundary_condition = _sc_origin_bc(p),
+        enforce_pop_bound = _sc_enforce_pop_bound(p),
+        traj_F_bar = traj_F_bar,
+        traj_G_bar = traj_G_bar,
+        traj_Y_bar = traj_Y_bar
+    )
+    isfinite(ll) || return -Inf, nothing
+
+    # Handle dynamic t_start = t_end - max(1.25 * h_root, 1.0) root-height dependence when p.t0 >= t_end
+    if p.t0 >= t_end && root_height(tree) > 0.8
+        eps_r = 1e-5
+        tr_p = copy(tree); tr_p.node_heights[r_idx] += eps_r; sync_branch_lengths!(tr_p)
+        tr_m = copy(tree); tr_m.node_heights[r_idx] -= eps_r; sync_branch_lengths!(tr_m)
+        p_f_tmp = ODEStructuredCoalescentPrior(
+            p.ode_rhs!, u0_f, p.fgy_fn, params_f;
+            t0 = p.t0, t1 = p.t1, m = m, demes = p.demes,
+            tip_states = p.tip_states, sample_states = p.sample_states,
+            nsteps = nsteps, likelihood = p.likelihood, min_substeps = p.min_substeps,
+            step_size_res = p.step_size_res, min_y = p.min_y,
+            time_of_origin_boundary_condition = p.time_of_origin_boundary_condition
+        )
+        lp_r = tree_logpdf(p_f_tmp, tr_p)
+        lm_r = tree_logpdf(p_f_tmp, tr_m)
+        if isfinite(lp_r) && isfinite(lm_r)
+            grad_h[r_idx] = g_root_before + (lp_r - lm_r) / (2.0 * eps_r)
+        end
+    end
+
+    # Discrete reverse-mode RK4 adjoint sweep (exact pullback of traj_{F,G,Y}_bar into u0_bar & K{1..4}_bar)
+    dt = (t_end - t_start) / nsteps
+    half_dt = 0.5 * dt
+    sixth_dt = dt / 6.0
+    third_dt = dt / 3.0
+
+    K1_bar = Matrix{Float64}(undef, d, nsteps)
+    K2_bar = Matrix{Float64}(undef, d, nsteps)
+    K3_bar = Matrix{Float64}(undef, d, nsteps)
+    K4_bar = Matrix{Float64}(undef, d, nsteps)
+    u_bar = zeros(Float64, d)
+
+    ode_rhs! = p.ode_rhs!
+    fgy_fn = p.fgy_fn
+    u_stage = Vector{Float64}(undef, d)
+    k1b = Vector{Float64}(undef, d)
+    k2b = Vector{Float64}(undef, d)
+    k3b = Vector{Float64}(undef, d)
+    k4b = Vector{Float64}(undef, d)
+    g_fgy_u = Vector{Float64}(undef, d)
+    g_rhs_u = Vector{Float64}(undef, d)
+
+    # Helper: accumulate ∂/∂u ⟨(Fb, Gb, Yb), fgy_fn(u, params_f, t_cur)⟩ into u_bar
+    function _acc_fgy_u_bar!(ub::Vector{Float64}, u_pt::Vector{Float64}, t_cur::Float64, bwd_idx::Int)
+        Fb = traj_F_bar[bwd_idx]
+        Gb = traj_G_bar[bwd_idx]
+        Yb = traj_Y_bar[bwd_idx]
+        # Skip zero-bar grid points cleanly
+        any_nz = false
+        @inbounds for i in 1:m
+            Yb[i] != 0.0 && (any_nz = true; break)
+            for j in 1:m
+                (Fb[i, j] != 0.0 || Gb[i, j] != 0.0) && (any_nz = true; break)
+            end
+            any_nz && break
+        end
+        any_nz || return nothing
+        f_fgy = uv -> begin
+            F_r, G_r, Y_r = fgy_fn(uv, params_f, t_cur)
+            acc = zero(eltype(uv))
+            @inbounds for j in 1:m
+                acc += Yb[j] * Y_r[j]
+                for i in 1:m
+                    acc += Fb[i, j] * F_r[i, j] + Gb[i, j] * G_r[i, j]
+                end
+            end
+            return acc
+        end
+        ForwardDiff.gradient!(g_fgy_u, f_fgy, u_pt)
+        @inbounds for i in 1:d
+            ub[i] += g_fgy_u[i]
+        end
+        return nothing
+    end
+
+    # Helper: compute v' * J_u(u_pt, t_cur) via a single scalar ForwardDiff.gradient (d-dim!)
+    function _rhs_vjp_u!(out::Vector{Float64}, u_pt::Vector{Float64}, v_bar::Vector{Float64}, t_cur::Float64)
+        f_rhs = uv -> begin
+            du_v = Vector{eltype(uv)}(undef, d)
+            ode_rhs!(du_v, uv, params_f, t_cur)
+            acc = zero(eltype(uv))
+            @inbounds for i in 1:d
+                acc += v_bar[i] * du_v[i]
+            end
+            return acc
+        end
+        ForwardDiff.gradient!(out, f_rhs, u_pt)
+        return out
+    end
+
+    # Terminal grid point fwd_idx = K (t = t_end, bwd_idx = 1)
+    @inbounds for i in 1:d; u_stage[i] = U_tape[i, K]; end
+    _acc_fgy_u_bar!(u_bar, u_stage, t_end, 1)
+
+    for step in nsteps:-1:1
+        t_cur = t_start + (step - 1) * dt
+        t_mid = t_cur + half_dt
+        t_nxt = t_start + step * dt
+
+        # Stage 4 reverse
+        @inbounds for i in 1:d
+            k4b[i] = sixth_dt * u_bar[i]
+            K4_bar[i, step] = k4b[i]
+            u_stage[i] = U4_tape[i, step]
+        end
+        _rhs_vjp_u!(g_rhs_u, u_stage, k4b, t_nxt)
+        u4_bar = copy(g_rhs_u)
+
+        # Stage 3 reverse
+        @inbounds for i in 1:d
+            k3b[i] = third_dt * u_bar[i] + dt * u4_bar[i]
+            K3_bar[i, step] = k3b[i]
+            u_stage[i] = U3_tape[i, step]
+        end
+        _rhs_vjp_u!(g_rhs_u, u_stage, k3b, t_mid)
+        u3_bar = copy(g_rhs_u)
+
+        # Stage 2 reverse
+        @inbounds for i in 1:d
+            k2b[i] = third_dt * u_bar[i] + half_dt * u3_bar[i]
+            K2_bar[i, step] = k2b[i]
+            u_stage[i] = U2_tape[i, step]
+        end
+        _rhs_vjp_u!(g_rhs_u, u_stage, k2b, t_mid)
+        u2_bar = copy(g_rhs_u)
+
+        # Stage 1 reverse
+        @inbounds for i in 1:d
+            k1b[i] = sixth_dt * u_bar[i] + half_dt * u2_bar[i]
+            K1_bar[i, step] = k1b[i]
+            u_stage[i] = U_tape[i, step]
+        end
+        _rhs_vjp_u!(g_rhs_u, u_stage, k1b, t_cur)
+
+        # Combine state adjoints entering step `step` (fwd_idx = step, bwd_idx = K - step + 1)
+        @inbounds for i in 1:d
+            u_bar[i] += g_rhs_u[i] + u2_bar[i] + u3_bar[i] + u4_bar[i]
+        end
+        _acc_fgy_u_bar!(u_bar, u_stage, t_cur, K - step + 1)
+    end
+
+    adj = ODESCAdjoint(
+        t_start, t_end, nsteps, d, m,
+        U_tape, U2_tape, U3_tape, U4_tape,
+        K1_bar, K2_bar, K3_bar, K4_bar,
+        u_bar, traj_F_bar, traj_G_bar, traj_Y_bar
+    )
+    return ll, adj
+end
+
+function tree_prior_adjoint_surrogate(adj::ODESCAdjoint, p::ODEStructuredCoalescentPrior)
+    params_p = p.params
+    u0_raw = p.u0 isa Function ? p.u0(params_p) : p.u0
+    T = promote_type(Float64, _param_eltype(params_p), _param_eltype(u0_raw))
+    d = adj.d
+    m = adj.m
+    nsteps = adj.nsteps
+    K = nsteps + 1
+    dt = (adj.t1 - adj.t0) / nsteps
+    half_dt = 0.5 * dt
+
+    s = zero(T)
+    # 1. Initial-condition sensitivity ⟨u0_bar, u0⟩
+    @inbounds for i in 1:d
+        s += adj.u0_bar[i] * T(u0_raw[i])
+    end
+
+    # 2. Direct parameter sensitivity in fgy_fn(u_tape, params, t_j)
+    fgy_fn = p.fgy_fn
+    u_pt = Vector{Float64}(undef, d)
+    for fwd_idx in 1:K
+        bwd_idx = K - fwd_idx + 1
+        Fb = adj.traj_F_bar[bwd_idx]
+        Gb = adj.traj_G_bar[bwd_idx]
+        Yb = adj.traj_Y_bar[bwd_idx]
+        any_nz = false
+        @inbounds for i in 1:m
+            Yb[i] != 0.0 && (any_nz = true; break)
+            for j in 1:m
+                (Fb[i, j] != 0.0 || Gb[i, j] != 0.0) && (any_nz = true; break)
+            end
+            any_nz && break
+        end
+        any_nz || continue
+        @inbounds for i in 1:d; u_pt[i] = adj.U_tape[i, fwd_idx]; end
+        t_cur = adj.t0 + (fwd_idx - 1) * dt
+        F_r, G_r, Y_r = fgy_fn(u_pt, params_p, t_cur)
+        @inbounds for j in 1:m
+            s += Yb[j] * T(Y_r[j])
+            for i in 1:m
+                s += Fb[i, j] * T(F_r[i, j]) + Gb[i, j] * T(G_r[i, j])
+            end
+        end
+    end
+
+    # 3. Direct parameter sensitivity in RK4 stage RHS evaluations ⟨k_r_bar, ode_rhs(u_r, params, t_r)⟩
+    ode_rhs! = p.ode_rhs!
+    du_buf = Vector{T}(undef, d)
+    for step in 1:nsteps
+        t_cur = adj.t0 + (step - 1) * dt
+        t_mid = t_cur + half_dt
+        t_nxt = adj.t0 + step * dt
+
+        @inbounds for i in 1:d; u_pt[i] = adj.U_tape[i, step]; end
+        ode_rhs!(du_buf, u_pt, params_p, t_cur)
+        @inbounds for i in 1:d; s += adj.K1_bar[i, step] * du_buf[i]; end
+
+        @inbounds for i in 1:d; u_pt[i] = adj.U2_tape[i, step]; end
+        ode_rhs!(du_buf, u_pt, params_p, t_mid)
+        @inbounds for i in 1:d; s += adj.K2_bar[i, step] * du_buf[i]; end
+
+        @inbounds for i in 1:d; u_pt[i] = adj.U3_tape[i, step]; end
+        ode_rhs!(du_buf, u_pt, params_p, t_mid)
+        @inbounds for i in 1:d; s += adj.K3_bar[i, step] * du_buf[i]; end
+
+        @inbounds for i in 1:d; u_pt[i] = adj.U4_tape[i, step]; end
+        ode_rhs!(du_buf, u_pt, params_p, t_nxt)
+        @inbounds for i in 1:d; s += adj.K4_bar[i, step] * du_buf[i]; end
+    end
+    return s
+end

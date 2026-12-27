@@ -31,4 +31,5 @@ using PhyloInference
     include("test_revbayes_mirror.jl")
     include("test_revbayes_sbc.jl")
     include("test_delayed_acceptance.jl")
+    include("test_v054_adjoints_and_clocks.jl")
 end
