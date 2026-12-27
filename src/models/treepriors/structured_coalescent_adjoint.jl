@@ -445,7 +445,8 @@ function structured_coalescent_reverse_adjoint!(
     finite_sample_F::Bool = false,
     traj_F_bar::Union{Nothing, Vector{Matrix{Float64}}} = nothing,
     traj_G_bar::Union{Nothing, Vector{Matrix{Float64}}} = nothing,
-    traj_Y_bar::Union{Nothing, Vector{Vector{Float64}}} = nothing
+    traj_Y_bar::Union{Nothing, Vector{Vector{Float64}}} = nothing,
+    sample_states_bar::Union{Nothing, Matrix{Float64}} = nothing
 )::Float64
     likelihood in (:PL2, :PL1, :MASCOT, :SC) ||
         throw(ArgumentError("structured_coalescent_reverse_adjoint! supports :PL2, :PL1, :MASCOT, :SC (got :$likelihood)"))
@@ -684,6 +685,9 @@ function structured_coalescent_reverse_adjoint!(
         if u <= nt
             col_t = tip_cols[idx_e]
             @inbounds for k in 1:m
+                if sample_states_bar !== nothing
+                    sample_states_bar[u, k] += P_bar[k, col_t]
+                end
                 P_bar[k, col_t] = 0.0
             end
         else

@@ -997,6 +997,7 @@ struct _SkylineMTBDPrior{T<:Real} <: PhyloInference.AbstractTreePrior
     oriented::Bool
     condition_survival::Bool
     contemporaneous_tol::Float64
+    transition_width::Float64
 end
 
 PhyloInference.supports_ad_params(::_SkylineMTBDPrior) = true
@@ -1094,7 +1095,8 @@ function PhyloInference.MTBDPrior(
     tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
     oriented::Bool = false,
     condition_survival::Bool = false,
-    contemporaneous_tol::Float64 = 1e-9
+    contemporaneous_tol::Float64 = 1e-9,
+    transition_width::Real = 0.0
 )
     m = length(states)
     K = length(lambdas)
@@ -1125,6 +1127,8 @@ function PhyloInference.MTBDPrior(
     ct_f = Float64[Float64(ForwardDiff.value(c)) for c in change_times]
     rhov = rho === nothing ? zeros(T, m) : Vector{T}(collect(rho))
     rpv = root_prior === nothing ? fill(T(1.0 / m), m) : Vector{T}(collect(root_prior))
+    tw_f = Float64(ForwardDiff.value(transition_width))
+    (isfinite(tw_f) && tw_f >= 0.0) || throw(ArgumentError("transition_width must be finite and >= 0 (got $transition_width)"))
     return _SkylineMTBDPrior{T}(
         String.(collect(states)),
         lamT, QT, muT, psiT, ct_f,
@@ -1133,7 +1137,8 @@ function PhyloInference.MTBDPrior(
         tip_states === nothing ? nothing : Int.(collect(tip_states)),
         oriented,
         condition_survival,
-        Float64(contemporaneous_tol)
+        Float64(contemporaneous_tol),
+        tw_f
     )
 end
 
@@ -1237,7 +1242,8 @@ function PhyloInference.tree_logpdf(p::_SkylineMTBDPrior{T}, tree::PhyloInferenc
         oriented = p.oriented,
         condition_survival = p.condition_survival,
         contemporaneous_tol = p.contemporaneous_tol,
-        use_rho_at_tips = true
+        use_rho_at_tips = true,
+        transition_width = p.transition_width
     )
 end
 
@@ -1265,7 +1271,8 @@ function PhyloInference.tree_logpdf_and_height_gradient!(
         oriented = p.oriented,
         condition_survival = p.condition_survival,
         contemporaneous_tol = p.contemporaneous_tol,
-        use_rho_at_tips = true
+        use_rho_at_tips = true,
+        transition_width = p.transition_width
     )
 end
 
@@ -1343,7 +1350,8 @@ function PhyloInference.tree_logpdf_and_full_adjoint!(
         oriented = p.oriented,
         condition_survival = p.condition_survival,
         contemporaneous_tol = p.contemporaneous_tol,
-        use_rho_at_tips = true
+        use_rho_at_tips = true,
+        transition_width = p.transition_width
     )
 end
 
@@ -2790,6 +2798,7 @@ end
 
 PhyloInference.supports_ad_params(::_InfectionAgeCoalescentPrior) = true
 PhyloInference.supports_tree_hmc(::_InfectionAgeCoalescentPrior) = true
+PhyloInference.supports_tree_prior_adjoint(::_InfectionAgeCoalescentPrior) = true
 
 """
     InfectionAgeCoalescentPrior(kernel::InfectionAgeKernel, beta0::Real, N_pop::Real;
@@ -2924,6 +2933,96 @@ function PhyloInference.tree_logpdf_and_height_gradient!(
         end
     end
     return ll
+end
+
+function PhyloInference.tree_logpdf_and_full_adjoint!(
+    grad_h::AbstractVector{Float64},
+    p::_InfectionAgeCoalescentPrior,
+    tree::PhyloInference.TimeTree
+)
+    PhyloInference.is_valid_timetree(tree) || return -Inf, nothing
+    t_end = tree.max_tip_date
+    t_start = p.t0 < t_end ? p.t0 : (t_end - max(PhyloInference.root_height(tree) * 1.25, 1.0))
+    beta0_f = Float64(ForwardDiff.value(p.beta0))
+    Npop_f = Float64(ForwardDiff.value(p.N_pop))
+    I0_f = Float64(ForwardDiff.value(p.I0))
+    mu_f = Float64(ForwardDiff.value(p.mu_nat))
+    Lam_f = Float64(ForwardDiff.value(p.Lambda_dem))
+    samp_f = Float64(ForwardDiff.value(p.seasonal_amp))
+    (isfinite(beta0_f) && beta0_f > 0.0 && isfinite(Npop_f) && Npop_f > 0.0 && isfinite(I0_f) && I0_f > 0.0) ||
+        return -Inf, nothing
+
+    tfgy, tape = Phylodynamics.solve_infection_age_tfgy_tape(
+        p.kernel, beta0_f, Npop_f, I0_f, (t_start, t_end);
+        h = p.h, n_age_bins = p.n_age_bins, res = p.res,
+        mu_nat = mu_f, Lambda_dem = Lam_f, sis = p.sis,
+        seasonal_amp = samp_f, seasonal_omega = p.seasonal_omega,
+        seed_mode = p.seed_mode
+    )
+    traj = PhyloInference.to_demographic_trajectory(tfgy)
+    nt = PhyloInference.ntips(tree)
+    m = p.n_age_bins
+    tip_times = Float64[tree.max_tip_date - tree.node_heights[i] for i in 1:nt]
+    S = Phylodynamics._glct_tip_sample_states(tfgy, tip_times)
+
+    K_grid = length(traj.heights)
+    bar_Fs = Matrix{Float64}[zeros(Float64, m, m) for _ in 1:K_grid]
+    bar_Gs = Matrix{Float64}[zeros(Float64, m, m) for _ in 1:K_grid]
+    bar_Ys = Vector{Float64}[zeros(Float64, m) for _ in 1:K_grid]
+    bar_S = zeros(Float64, nt, m)
+
+    r_idx = PhyloInference.root_node(tree)
+    g_root_before = grad_h[r_idx]
+    ll = PhyloInference.structured_coalescent_reverse_adjoint!(
+        grad_h, tree, S, traj;
+        likelihood = p.likelihood,
+        min_substeps = p.min_substeps,
+        time_of_origin_boundary_condition = p.time_of_origin_boundary_condition,
+        finite_sample_F = p.finite_sample_F,
+        traj_F_bar = bar_Fs,
+        traj_G_bar = bar_Gs,
+        traj_Y_bar = bar_Ys,
+        sample_states_bar = bar_S
+    )
+    isfinite(ll) || return -Inf, nothing
+
+    if m > 1
+        Phylodynamics._glct_tip_sample_states_vjp!(bar_Ys, tfgy, tip_times, bar_S)
+    end
+    adj = Phylodynamics.solve_infection_age_tfgy_vjp(tape, bar_Fs, bar_Gs, bar_Ys)
+
+    if p.t0 >= tree.max_tip_date && PhyloInference.root_height(tree) > 0.8
+        eps_r = 1e-5
+        tr_p = copy(tree); tr_p.node_heights[r_idx] += eps_r; PhyloInference.sync_branch_lengths!(tr_p)
+        tr_m = copy(tree); tr_m.node_heights[r_idx] -= eps_r; PhyloInference.sync_branch_lengths!(tr_m)
+        lp_r = PhyloInference.tree_logpdf(p, tr_p)
+        lm_r = PhyloInference.tree_logpdf(p, tr_m)
+        if isfinite(lp_r) && isfinite(lm_r)
+            grad_h[r_idx] = g_root_before + (lp_r - lm_r) / (2.0 * eps_r)
+        end
+    end
+    return ll, adj
+end
+
+function PhyloInference.tree_prior_adjoint_surrogate(
+    adj::Phylodynamics.InfectionAgeAdjointGrad,
+    p::_InfectionAgeCoalescentPrior{K, T}
+) where {K, T<:Real}
+    s = adj.bar_beta0 * p.beta0 + adj.bar_N_pop * p.N_pop + adj.bar_I0 * p.I0 +
+        adj.bar_mu_nat * p.mu_nat + adj.bar_Lambda_dem * p.Lambda_dem +
+        adj.bar_seasonal_amp * p.seasonal_amp
+    s1 = p.kernel.survival(0.5 * adj.dt_eff)
+    b1 = p.kernel.beta_rel(0.5 * adj.dt_eff)
+    if !(s1 isa Float64) || !(b1 isa Float64)
+        S_surv_d, b_rel_d = Phylodynamics._eval_kernel_uniform_grid(p.kernel, adj.M, adj.dt_eff)
+        TK = promote_type(typeof(s), eltype(S_surv_d), eltype(b_rel_d))
+        acc = TK(s)
+        @inbounds for k in 1:adj.M
+            acc += adj.bar_S_surv[k] * S_surv_d[k] + adj.bar_b_rel[k] * b_rel_d[k]
+        end
+        return acc
+    end
+    return s
 end
 
 end # module PhyloInferencePhylodynamicsExt

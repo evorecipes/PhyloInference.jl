@@ -821,4 +821,78 @@ end
         g_fd_mt = _central_fd_grad(z -> LDP.logdensity(ldp_mt, z), z_mt)
         @test maximum(abs.(g_mt .- g_fd_mt)) < 1e-4
     end
+
+    @testset "16. Smooth Skyline MTBD & InfectionAge Single-Pass Full Adjoint in ContinuousBlockLogDensity" begin
+        LDP = PhyloInference.LogDensityProblems
+        tr8_nt = read_newick(
+            "(((A:0.8,B:1.2):0.7,(C:1.1,D:1.5):0.5):0.9,((E:0.9,F:1.4):0.63,(G:1.0,H:1.7):0.4):0.8);";
+            rooted = true
+        )
+        tr8_nt.max_tip_date = 6.0
+        tr8_nt.tip_dates .= [6.0 - tr8_nt.node_heights[i] for i in 1:ntips(tr8_nt)]
+        aln8 = simulate_alignment(tr8_nt, HKY85(3.0, [0.25, 0.25, 0.25, 0.25]), 150; clock = StrictClock(0.05), rng = MersenneTwister(9921))
+
+        # 16a. Smooth Skyline MTBDPrior (transition_width = 0.15) with an internal node ON change_times[1]
+        h_on_ct = sort(tr8_nt.node_heights[(ntips(tr8_nt)+1):end])[3]
+        t_root8 = root_height(tr8_nt)
+        dag_sm = @phylomodel begin
+            kappa ~ LogNormal(log(3.0), 0.5)
+            rate ~ LogNormal(log(0.05), 0.5)
+            orig ~ LogNormal(log(t_root8 + 0.5), 0.3)
+            l1a ~ LogNormal(log(1.5), 0.4); l1b ~ LogNormal(log(1.2), 0.4)
+            l2a ~ LogNormal(log(2.2), 0.4); l2b ~ LogNormal(log(1.8), 0.4)
+            q12 ~ LogNormal(log(0.2), 0.4); q21 ~ LogNormal(log(0.15), 0.4)
+            tree ~ MTBDPrior(
+                ["A", "B"],
+                [Diagonal([l1a, l1b]), Diagonal([l2a, l2b])],
+                [0.0 q12; q21 0.0],
+                [0.6, 0.7], [0.25, 0.3];
+                change_times = [h_on_ct], transition_width = 0.15,
+                origin = orig, tip_states = tip_st8, condition_survival = true
+            ) => copy(tr8_nt)
+            seq ~ PhyloCTMC(tree, HKY85(kappa, [0.25, 0.25, 0.25, 0.25]); clock = StrictClock(rate))
+        end
+        set_value!(dag_sm, :kappa, 2.8); set_value!(dag_sm, :rate, 0.048); set_value!(dag_sm, :orig, t_root8 + 0.5)
+        set_value!(dag_sm, :l1a, 1.5); set_value!(dag_sm, :l1b, 1.2)
+        set_value!(dag_sm, :l2a, 2.2); set_value!(dag_sm, :l2b, 1.8)
+        set_value!(dag_sm, :q12, 0.2); set_value!(dag_sm, :q21, 0.15)
+        clamp!(dag_sm, :seq, aln8); evaluate!(dag_sm; force_full = true)
+        ldp_sm = compile_continuous_block(dag_sm; include_trees = true)
+        z_sm = pack_unconstrained(ldp_sm)
+        lp_sm, g_sm = LDP.logdensity_and_gradient(ldp_sm, z_sm)
+        @test isfinite(lp_sm)
+        @test ldp_sm.tree_prior_adjoints[1] isa Phylodynamics.MTBDAdjointGrad
+        g_fd_sm = _central_fd_grad(z -> LDP.logdensity(ldp_sm, z), z_sm)
+        @test maximum(abs.(g_sm .- g_fd_sm)) < 1e-4
+
+        # 16b. InfectionAgeCoalescentPrior single-pass full adjoint (1-bin & 4-bin, Gamma & LogNormal)
+        # Use incommensurate PDE step h = 0.0173 so internal node heights do not sit on exact grid knots
+        t0_ia = tr8_nt.max_tip_date - (t_root8 + 0.513)
+        mean_dur_ia = 0.35
+        for (kfn, nb) in ((Phylodynamics.kernel_gamma, 1), (Phylodynamics.kernel_gamma, 4), (Phylodynamics.kernel_lognormal, 3))
+            dag_ia = @phylomodel begin
+                kappa ~ LogNormal(log(3.0), 0.5)
+                rate ~ LogNormal(log(0.05), 0.5)
+                R0 ~ Truncated(LogNormal(log(1.6), 0.3), 1.05, 4.0)
+                cv2 ~ Truncated(LogNormal(log(0.5), 0.5), 0.12, 2.0)
+                Npop ~ LogNormal(log(1.0e4), 1.0)
+                tree ~ InfectionAgeCoalescentPrior(
+                    kfn(mean_dur_ia, cv2), R0 / mean_dur_ia, Npop;
+                    I0 = 1.0, t0 = t0_ia, h = 0.0173, n_age_bins = nb, res = 83,
+                    likelihood = :SC, min_substeps = 2
+                ) => copy(tr8_nt)
+                seq ~ PhyloCTMC(tree, HKY85(kappa, [0.25, 0.25, 0.25, 0.25]); clock = StrictClock(rate))
+            end
+            set_value!(dag_ia, :kappa, 2.9); set_value!(dag_ia, :rate, 0.048)
+            set_value!(dag_ia, :R0, 1.55); set_value!(dag_ia, :cv2, 0.45); set_value!(dag_ia, :Npop, 1.2e4)
+            clamp!(dag_ia, :seq, aln8); evaluate!(dag_ia; force_full = true)
+            ldp_ia = compile_continuous_block(dag_ia; include_trees = true)
+            z_ia = pack_unconstrained(ldp_ia)
+            lp_ia, g_ia = LDP.logdensity_and_gradient(ldp_ia, z_ia)
+            @test isfinite(lp_ia)
+            @test ldp_ia.tree_prior_adjoints[1] isa Phylodynamics.InfectionAgeAdjointGrad
+            g_fd_ia = _central_fd_grad(z -> LDP.logdensity(ldp_ia, z), z_ia)
+            @test maximum(abs.(g_ia .- g_fd_ia)) / max(1.0, maximum(abs.(g_fd_ia))) < 1e-4
+        end
+    end
 end
