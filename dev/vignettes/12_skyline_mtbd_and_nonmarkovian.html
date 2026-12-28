@@ -2539,8 +2539,8 @@ window.Quarto = {
 <div class="cell-output cell-output-stdout">
 <pre><code>Skyline MTBD loglik parity |Δll|       : 9.06e-11
 25-param reverse adjoint vs ForwardDiff: 2.65e-10 (max rel error)
-Uncached param-miss eval               : 1.695 ms
-2-slot LRU cached 1-node MH eval       : 0.054 ms (31.1× speedup)</code></pre>
+Uncached param-miss eval               : 1.254 ms
+2-slot LRU cached 1-node MH eval       : 0.039 ms (31.9× speedup)</code></pre>
 </div>
 </div>
 </section>
@@ -2623,8 +2623,8 @@ Uncached param-miss eval               : 1.695 ms
 <span id="cb5-72"><a href="#cb5-72" aria-hidden="true" tabindex="-1"></a><span class="pp">@printf</span>(<span class="st">&quot;Dense-Core NUTS  | %.2f s | Min ESS/s = %5.2f | Med ESS/s = %5.2f (core_L = %s)</span><span class="sc">\n</span><span class="st">&quot;</span>,</span>
 <span id="cb5-73"><a href="#cb5-73" aria-hidden="true" tabindex="-1"></a>        res_dense.wall_s, res_dense.min_ess_s, res_dense.med_ess_s, <span class="fu">string</span>(<span class="fu">size</span>(res_dense.op.core_L)))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <div class="cell-output cell-output-stdout">
-<pre><code>Diagonal NUTS    | 7.97 s | Min ESS/s =  0.18 | Med ESS/s =  1.33
-Dense-Core NUTS  | 8.23 s | Min ESS/s =  1.35 | Med ESS/s =  3.40 (core_L = (9, 9))</code></pre>
+<pre><code>Diagonal NUTS    | 5.47 s | Min ESS/s =  0.26 | Med ESS/s =  1.94
+Dense-Core NUTS  | 5.65 s | Min ESS/s =  1.96 | Med ESS/s =  4.94 (core_L = (9, 9))</code></pre>
 </div>
 </div>
 <div id="8" class="cell" data-execution_count="1">
