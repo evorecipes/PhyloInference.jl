@@ -227,6 +227,7 @@ mutable struct NUTSOperator <: AbstractPhyloOperator
     next_adapt_n::Int
     topo_hash::UInt64
     topo_changed_in_window::Bool
+    topo_changed_ever::Bool
     da::DualAveragingState
     adapt::Bool
     weight::Float64
@@ -254,7 +255,7 @@ function NUTSOperator(;
         step_size, Float64[], 0, Float64[], Float64[], adapt_mass,
         dense_core, max_core_dim, ncp_branch_rates,
         Int[], Matrix{Float64}(undef, 0, 0), Matrix{Float64}(undef, 0, 0), Matrix{Float64}(undef, 0, 0),
-        25, UInt64(0), false,
+        25, UInt64(0), false, false,
         DualAveragingState(step_size; target_accept=target_accept),
         true, weight, OperatorStats()
     )
@@ -404,14 +405,37 @@ function _update_block_metric!(op::NUTSOperator, ldp::ContinuousBlockLogDensity)
     adapt_internal_heights = !op.topo_changed_in_window
 
     # 1. Regularized diagonal variances
-    @inbounds for sp in ldp.specs
+    @inbounds for (si, sp) in enumerate(ldp.specs)
+        is_ncp_br = ldp.ncp_br_mask[si]
+        nt_br = 0
+        r_br = 0
+        if is_ncp_br && sp.bijector isa BranchRateBijector
+            bj_br = sp.bijector::BranchRateBijector
+            r_br = bj_br.root_idx
+            nt_br = r_br - 1 # APE convention: tips 1:ntips, root = ntips + 1, internals > ntips + 1
+        end
         for j in 0:(sp.dim - 1)
             i = sp.offset + j
             if sp.kind == :timetree_heights && j > 0 && !adapt_internal_heights
                 continue
             end
+            if is_ncp_br && !adapt_internal_heights
+                # Under topology moves, internal branch-rate slots can swap clades or root slots;
+                # keep internal NCP slots at unit prior variance while gently adapting tip slots.
+                u_slot = (j + 1) < r_br ? (j + 1) : (j + 2)
+                if u_slot > nt_br
+                    op.inv_mass[i] = 1.0
+                    continue
+                end
+                sample_var = op.welford_m2[i] / (n - 1)
+                reg_var = (n / (n + 10.0)) * sample_var + (10.0 / (n + 10.0)) * 1.0
+                op.inv_mass[i] = clamp(reg_var, 1e-2, 4.0)
+                updated = true
+                continue
+            end
             sample_var = op.welford_m2[i] / (n - 1)
-            reg_var = (n / (n + 5.0)) * sample_var + (5.0 / (n + 5.0)) * 0.1
+            prior_var = is_ncp_br ? 1.0 : 0.1
+            reg_var = (n / (n + 5.0)) * sample_var + (5.0 / (n + 5.0)) * prior_var
             op.inv_mass[i] = clamp(reg_var, 1e-4, 25.0)
             updated = true
         end
@@ -482,8 +506,9 @@ function step_operator!(op::NUTSOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
         op.next_adapt_n = 25
         op.topo_hash = th
         op.topo_changed_in_window = false
-    elseif op.adapt && th != op.topo_hash
-        op.topo_changed_in_window = true
+    elseif th != op.topo_hash
+        op.topo_changed_ever = true
+        op.adapt && (op.topo_changed_in_window = true)
         op.topo_hash = th
     end
 
@@ -502,6 +527,12 @@ function step_operator!(op::NUTSOperator, dag::ModelDAG, rng::AbstractRNG)::Bool
     p0 = _sample_momentum(rng, metric)
     H0 = -lp0 + _kinetic(p0, metric)
     eps = op.adapt ? exp(op.da.log_eps) : exp(op.da.log_eps_bar)
+    # Reversible multi-scale mixture for joint-topology NUTS after burn-in:
+    # 0.85 * K(eps) + 0.15 * K(0.25*eps) preserves exact detailed balance while
+    # preventing stalls if a topology move transiently creates a tight branch!
+    if !op.adapt && op.topo_changed_ever && rand(rng) < 0.15
+        eps *= 0.25
+    end
 
     accepted = false
     accept_stat = 0.0

@@ -152,6 +152,7 @@ function step_operator!(op::BactrianVectorScaleOperator, dag::ModelDAG, rng::Abs
             dnds = dag.descendant_nodes[op.name]
             can_incr = (p_idx != 0)
             n_ctmc = 0
+            has_abm_clock = false
             if can_incr
                 @inbounds for dnd in dnds
                     if dnd isa DeterministicNode
@@ -159,6 +160,9 @@ function step_operator!(op::BactrianVectorScaleOperator, dag::ModelDAG, rng::Abs
                     elseif dnd isa StochasticNode && dnd.clamped && dnd.last_dist isa PhyloCTMC &&
                            dnd.last_dist.tree === tr && dnd.cache !== nothing
                         n_ctmc += 1
+                        if dnd.last_dist.clock isa AutocorrelatedBMClock
+                            has_abm_clock = true
+                        end
                     else
                         can_incr = false
                         break
@@ -194,7 +198,10 @@ function step_operator!(op::BactrianVectorScaleOperator, dag::ModelDAG, rng::Abs
                 rnd.dirty = false
 
                 saved_pre_dirty = _snapshot_tree_dirty(tr)
-                mark_dirty_to_root!(tr, p_idx)
+                # Under AutocorrelatedBMClock, mutating internal node idx's rate also modifies
+                # its two child branch effective rates 0.5*(r_idx + r_c), so mark from idx upward!
+                dirty_start = (has_abm_clock && idx > ntips(tr)) ? idx : p_idx
+                mark_dirty_to_root!(tr, dirty_start)
                 saved_dirty = n_ctmc >= 2 ? copy(tr.dirty) : nothing
                 delta_ll = 0.0
                 ll_ok = true

@@ -3110,4 +3110,595 @@ function PhyloInference.tree_prior_adjoint_surrogate(
     return s
 end
 
+# ------------------------------------------------------------------------------
+# 11. ReactionNetworkMTBDPrior: Single-Pass Discrete RK4 + Event-Slab Semigroup
+#     Reverse-Mode Full Adjoint for Nonlinear Compartmental MTBD Inference!
+# ------------------------------------------------------------------------------
+
+struct _ReactionNetworkMTBDPrior{F1, F2, U, P, T<:Real} <: PhyloInference.AbstractTreePrior
+    ode_rhs!::F1
+    fgyd_fn::F2
+    u0::U
+    params::P
+    psi::Vector{T}
+    mu::Union{Nothing, Vector{T}}
+    rho::Vector{T}
+    root_prior::Vector{T}
+    origin::Union{Nothing, T}
+    m::Int
+    demes::Vector{String}
+    tip_states::Union{Nothing, Vector{Int}}
+    t0::Float64
+    t1::Union{Nothing, Float64}
+    nsteps::Int
+    oriented::Bool
+    condition_survival::Bool
+    condition_crown_survival::Bool
+    contemporaneous_tol::Float64
+    use_rho_at_tips::Bool
+    min_y::Float64
+end
+
+struct _ReactionNetworkMTBDAdjoint
+    t0::Float64
+    t1::Float64
+    nsteps::Int
+    d::Int
+    m::Int
+    U_tape::Matrix{Float64}
+    U2_tape::Matrix{Float64}
+    U3_tape::Matrix{Float64}
+    U4_tape::Matrix{Float64}
+    K1_bar::Matrix{Float64}
+    K2_bar::Matrix{Float64}
+    K3_bar::Matrix{Float64}
+    K4_bar::Matrix{Float64}
+    u0_bar::Vector{Float64}
+    nl_grad::Phylodynamics.NLMTBDAdjointGrad
+end
+
+PhyloInference.supports_ad_params(::_ReactionNetworkMTBDPrior) = true
+PhyloInference.supports_tree_hmc(::_ReactionNetworkMTBDPrior) = true
+PhyloInference.supports_tree_prior_adjoint(::_ReactionNetworkMTBDPrior) = true
+
+"""
+    ReactionNetworkMTBDPrior(rs, infected_species, u0, params, psi;
+                             mu = nothing, rho = nothing, root_prior = nothing,
+                             origin = nothing, t0 = 0.0, t1 = nothing,
+                             tip_states = nothing, nsteps = 150,
+                             oriented = false, condition_survival = false,
+                             condition_crown_survival = false,
+                             contemporaneous_tol = 1e-9, use_rho_at_tips = true,
+                             min_y = 1e-6)
+    ReactionNetworkMTBDPrior(compiled::CompiledReactionNetworkODE, u0, params, psi; ...)
+
+Single-pass `Float64` reverse-mode full-adjoint nonlinear compartmental MTBD tree prior
+compiled directly from any `Catalyst.@reaction_network` (or `CompiledReactionNetworkODE`).
+Couples a discrete 4-stage RK4 ODE reverse sweep with the Event-Slab Semigroup
+time-inhomogeneous MTBD reverse adjoint to differentiate through nonlinear `(F, G, Y, D)`
+trajectories into all reaction-rate parameters, initial conditions `u0`, sampling rates
+`psi`/`rho`, `root_prior`, `origin`, and internal node heights in ONE pass.
+
+When `mu === nothing` (default), per-lineage natural removal rates `μ_i(s) = D_i(s)/Y_i(s)`
+are extracted automatically from the reaction network's `:removal` reactions.
+"""
+function PhyloInference.ReactionNetworkMTBDPrior(
+    compiled::Phylodynamics.CompiledReactionNetworkODE,
+    u0,
+    params,
+    psi::AbstractVector{<:Real};
+    mu::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    rho::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    root_prior::Union{Nothing, AbstractVector{<:Real}} = nothing,
+    origin::Union{Nothing, Real} = nothing,
+    t0::Real = 0.0,
+    t1::Union{Nothing, Real} = nothing,
+    tip_states::Union{Nothing, AbstractVector{Int}} = nothing,
+    nsteps::Int = 150,
+    oriented::Bool = false,
+    condition_survival::Bool = false,
+    condition_crown_survival::Bool = false,
+    contemporaneous_tol::Real = 1e-9,
+    use_rho_at_tips::Bool = true,
+    min_y::Real = 1e-6
+)
+    m = compiled.m
+    length(psi) == m || throw(DimensionMismatch("psi must have length $m (got $(length(psi)))"))
+    mu !== nothing && (length(mu) == m || throw(DimensionMismatch("mu must have length $m")))
+    rho !== nothing && (length(rho) == m || throw(DimensionMismatch("rho must have length $m")))
+    root_prior !== nothing && (length(root_prior) == m || throw(DimensionMismatch("root_prior must have length $m")))
+
+    T = promote_type(Float64, eltype(psi))
+    mu !== nothing && (T = promote_type(T, eltype(mu)))
+    rho !== nothing && (T = promote_type(T, eltype(rho)))
+    root_prior !== nothing && (T = promote_type(T, eltype(root_prior)))
+    origin !== nothing && (T = promote_type(T, typeof(origin)))
+
+    psi_v = Vector{T}(collect(psi))
+    mu_v = mu === nothing ? nothing : Vector{T}(collect(mu))
+    rho_v = rho === nothing ? zeros(T, m) : Vector{T}(collect(rho))
+    rp_v = root_prior === nothing ? fill(T(1.0 / m), m) : Vector{T}(collect(root_prior))
+    orig_v = origin === nothing ? nothing : T(origin)
+    ts_v = tip_states === nothing ? nothing : Int.(collect(tip_states))
+    t1_v = t1 === nothing ? nothing : Float64(t1)
+
+    return _ReactionNetworkMTBDPrior(
+        compiled.ode_rhs!, compiled.fgyd_fn, u0, params,
+        psi_v, mu_v, rho_v, rp_v, orig_v,
+        m, copy(compiled.demes), ts_v,
+        Float64(t0), t1_v, nsteps,
+        oriented, condition_survival, condition_crown_survival,
+        Float64(contemporaneous_tol), use_rho_at_tips, Float64(min_y)
+    )
+end
+
+function PhyloInference.ReactionNetworkMTBDPrior(
+    rs,
+    infected_species::AbstractVector,
+    u0,
+    params,
+    psi::AbstractVector{<:Real};
+    kwargs...
+)
+    key = (rs, Tuple(infected_species))
+    compiled = get!(_RXN_ODE_COMPILE_CACHE, key) do
+        Phylodynamics.compile_reaction_network_ode(rs, infected_species)
+    end
+    return PhyloInference.ReactionNetworkMTBDPrior(compiled, u0, params, psi; kwargs...)
+end
+
+function _solve_fgyd_ode_generic(
+    ode_rhs!::F1,
+    fgyd_fn::F2,
+    u0_raw,
+    t0::Float64,
+    t1::Float64,
+    params;
+    m::Int,
+    nsteps::Int
+) where {F1, F2}
+    T = promote_type(Float64, PhyloInference._param_eltype(params), PhyloInference._param_eltype(u0_raw))
+    d = length(u0_raw)
+    dt = (t1 - t0) / nsteps
+    half_dt = T(0.5 * dt)
+    sixth_dt = T(dt / 6.0)
+    dt_T = T(dt)
+    K = nsteps + 1
+
+    u = T[T(v) for v in u0_raw]
+    k1 = Vector{T}(undef, d); k2 = Vector{T}(undef, d)
+    k3 = Vector{T}(undef, d); k4 = Vector{T}(undef, d)
+    utmp = Vector{T}(undef, d)
+
+    heights_grid = Vector{Float64}(undef, K)
+    Fs = Vector{Matrix{T}}(undef, K)
+    Gs = Vector{Matrix{T}}(undef, K)
+    Ys = Vector{Vector{T}}(undef, K)
+    Ds = Vector{Vector{T}}(undef, K)
+
+    @inline function _rec!(fwd_idx::Int, u_cur, t_cur::Float64)
+        bwd_idx = K - fwd_idx + 1
+        heights_grid[bwd_idx] = max(0.0, t1 - t_cur)
+        F_r, G_r, Y_r, D_r = fgyd_fn(u_cur, params, t_cur)
+        F_mat = Matrix{T}(undef, m, m); G_mat = Matrix{T}(undef, m, m)
+        Y_vec = Vector{T}(undef, m); D_vec = Vector{T}(undef, m)
+        @inbounds for j in 1:m
+            Y_vec[j] = T(Y_r[j]); D_vec[j] = T(D_r[j])
+            for i in 1:m
+                F_mat[i, j] = T(F_r[i, j]); G_mat[i, j] = T(G_r[i, j])
+            end
+        end
+        Fs[bwd_idx] = F_mat; Gs[bwd_idx] = G_mat; Ys[bwd_idx] = Y_vec; Ds[bwd_idx] = D_vec
+        return nothing
+    end
+
+    _rec!(1, u, t0)
+    for step in 1:nsteps
+        t_cur = t0 + (step - 1) * dt
+        t_mid = t_cur + 0.5 * dt
+        t_nxt = t0 + step * dt
+        ode_rhs!(k1, u, params, t_cur)
+        @inbounds for i in 1:d; utmp[i] = u[i] + half_dt * k1[i]; end
+        ode_rhs!(k2, utmp, params, t_mid)
+        @inbounds for i in 1:d; utmp[i] = u[i] + half_dt * k2[i]; end
+        ode_rhs!(k3, utmp, params, t_mid)
+        @inbounds for i in 1:d; utmp[i] = u[i] + dt_T * k3[i]; end
+        ode_rhs!(k4, utmp, params, t_nxt)
+        @inbounds for i in 1:d
+            u[i] = u[i] + sixth_dt * (k1[i] + T(2.0) * k2[i] + T(2.0) * k3[i] + k4[i])
+        end
+        _rec!(step + 1, u, t_nxt)
+    end
+    heights_grid[1] = 0.0
+    return heights_grid, Fs, Gs, Ys, Ds
+end
+
+function _solve_fgyd_ode_with_tape(
+    ode_rhs!::F1,
+    fgyd_fn::F2,
+    u0_f::Vector{Float64},
+    t0::Float64,
+    t1::Float64,
+    params_f;
+    m::Int,
+    nsteps::Int
+) where {F1, F2}
+    d = length(u0_f)
+    dt = (t1 - t0) / nsteps
+    half_dt = 0.5 * dt
+    sixth_dt = dt / 6.0
+    K = nsteps + 1
+
+    u = copy(u0_f)
+    k1 = Vector{Float64}(undef, d); k2 = Vector{Float64}(undef, d)
+    k3 = Vector{Float64}(undef, d); k4 = Vector{Float64}(undef, d)
+    utmp = Vector{Float64}(undef, d)
+
+    U_tape = Matrix{Float64}(undef, d, K)
+    U2_tape = Matrix{Float64}(undef, d, nsteps)
+    U3_tape = Matrix{Float64}(undef, d, nsteps)
+    U4_tape = Matrix{Float64}(undef, d, nsteps)
+
+    heights_grid = Vector{Float64}(undef, K)
+    Fs = Vector{Matrix{Float64}}(undef, K)
+    Gs = Vector{Matrix{Float64}}(undef, K)
+    Ys = Vector{Vector{Float64}}(undef, K)
+    Ds = Vector{Vector{Float64}}(undef, K)
+
+    @inline function _rec!(fwd_idx::Int, u_cur::Vector{Float64}, t_cur::Float64)
+        bwd_idx = K - fwd_idx + 1
+        heights_grid[bwd_idx] = max(0.0, t1 - t_cur)
+        @inbounds for i in 1:d; U_tape[i, fwd_idx] = u_cur[i]; end
+        F_r, G_r, Y_r, D_r = fgyd_fn(u_cur, params_f, t_cur)
+        F_mat = Matrix{Float64}(undef, m, m); G_mat = Matrix{Float64}(undef, m, m)
+        Y_vec = Vector{Float64}(undef, m); D_vec = Vector{Float64}(undef, m)
+        @inbounds for j in 1:m
+            Y_vec[j] = Float64(Y_r[j]); D_vec[j] = Float64(D_r[j])
+            for i in 1:m
+                F_mat[i, j] = Float64(F_r[i, j]); G_mat[i, j] = Float64(G_r[i, j])
+            end
+        end
+        Fs[bwd_idx] = F_mat; Gs[bwd_idx] = G_mat; Ys[bwd_idx] = Y_vec; Ds[bwd_idx] = D_vec
+        return nothing
+    end
+
+    _rec!(1, u, t0)
+    for step in 1:nsteps
+        t_cur = t0 + (step - 1) * dt
+        t_mid = t_cur + half_dt
+        t_nxt = t0 + step * dt
+        ode_rhs!(k1, u, params_f, t_cur)
+        @inbounds for i in 1:d
+            v2 = u[i] + half_dt * k1[i]; utmp[i] = v2; U2_tape[i, step] = v2
+        end
+        ode_rhs!(k2, utmp, params_f, t_mid)
+        @inbounds for i in 1:d
+            v3 = u[i] + half_dt * k2[i]; utmp[i] = v3; U3_tape[i, step] = v3
+        end
+        ode_rhs!(k3, utmp, params_f, t_mid)
+        @inbounds for i in 1:d
+            v4 = u[i] + dt * k3[i]; utmp[i] = v4; U4_tape[i, step] = v4
+        end
+        ode_rhs!(k4, utmp, params_f, t_nxt)
+        @inbounds for i in 1:d
+            u[i] = u[i] + sixth_dt * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i])
+        end
+        _rec!(step + 1, u, t_nxt)
+    end
+    heights_grid[1] = 0.0
+    return heights_grid, Fs, Gs, Ys, Ds, U_tape, U2_tape, U3_tape, U4_tape
+end
+
+function PhyloInference.tree_logpdf(p::_ReactionNetworkMTBDPrior, tree::PhyloInference.TimeTree)
+    u0_raw = p.u0 isa Function ? p.u0(p.params) : p.u0
+    T = promote_type(Float64, PhyloInference._param_eltype(p.params), PhyloInference._param_eltype(u0_raw), eltype(p.psi))
+    PhyloInference.is_valid_timetree(tree) || return T(-Inf)
+    t_end = Float64(p.t1 === nothing ? tree.max_tip_date : p.t1)
+    t_start = Float64(p.t0 < t_end ? p.t0 : (t_end - max(PhyloInference.root_height(tree) * 1.25, 1.0)))
+    t_end > t_start || return T(-Inf)
+
+    heights_grid, Fs, Gs, Ys, Ds = _solve_fgyd_ode_generic(
+        p.ode_rhs!, p.fgyd_fn, u0_raw, t_start, t_end, p.params;
+        m = p.m, nsteps = p.nsteps
+    )
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.demes, 1)
+    return Phylodynamics.nlmtbd_tfgy_loglik_arrays(
+        tree.parent, tree.children, tree.node_heights, t_states,
+        heights_grid, Fs, Gs, Ys, p.psi;
+        Ds = p.mu === nothing ? Ds : nothing,
+        mu = p.mu,
+        rho = p.rho,
+        root_prior = p.root_prior,
+        origin = p.origin,
+        oriented = p.oriented,
+        condition_survival = p.condition_survival,
+        condition_crown_survival = p.condition_crown_survival,
+        contemporaneous_tol = p.contemporaneous_tol,
+        use_rho_at_tips = p.use_rho_at_tips,
+        min_y = p.min_y
+    )
+end
+
+function PhyloInference.tree_logpdf_and_full_adjoint!(
+    grad_h::AbstractVector{Float64},
+    p::_ReactionNetworkMTBDPrior,
+    tree::PhyloInference.TimeTree
+)
+    PhyloInference.is_valid_timetree(tree) || return -Inf, nothing
+    t_end = Float64(p.t1 === nothing ? tree.max_tip_date : p.t1)
+    t_start = Float64(p.t0 < t_end ? p.t0 : (t_end - max(PhyloInference.root_height(tree) * 1.25, 1.0)))
+    t_end > t_start || return -Inf, nothing
+
+    params_f = PhyloInference._strip_dual_params(p.params)
+    u0_raw = p.u0 isa Function ? p.u0(params_f) : p.u0
+    u0_f = Float64[Float64(ForwardDiff.value(v)) for v in u0_raw]
+    psi_f = Float64[Float64(ForwardDiff.value(v)) for v in p.psi]
+    mu_f = p.mu === nothing ? nothing : Float64[Float64(ForwardDiff.value(v)) for v in p.mu]
+    rho_f = Float64[Float64(ForwardDiff.value(v)) for v in p.rho]
+    rp_f = Float64[Float64(ForwardDiff.value(v)) for v in p.root_prior]
+    orig_f = p.origin === nothing ? nothing : Float64(ForwardDiff.value(p.origin))
+
+    d = length(u0_f)
+    m = p.m
+    nsteps = p.nsteps
+    K = nsteps + 1
+
+    heights_grid, Fs, Gs, Ys, Ds, U_tape, U2_tape, U3_tape, U4_tape = _solve_fgyd_ode_with_tape(
+        p.ode_rhs!, p.fgyd_fn, u0_f, t_start, t_end, params_f;
+        m = m, nsteps = nsteps
+    )
+    t_states = _resolve_tip_states_from_timetree(tree, p.tip_states, p.demes, 1)
+
+    r_idx = PhyloInference.root_node(tree)
+    g_root_before = grad_h[r_idx]
+    ll, nl_grad = Phylodynamics.nlmtbd_tfgy_loglik_and_full_grad!(
+        grad_h, tree.parent, tree.children, tree.node_heights, t_states,
+        heights_grid, Fs, Gs, Ys, psi_f;
+        Ds = mu_f === nothing ? Ds : nothing,
+        mu = mu_f,
+        rho = rho_f,
+        root_prior = rp_f,
+        origin = orig_f,
+        oriented = p.oriented,
+        condition_survival = p.condition_survival,
+        condition_crown_survival = p.condition_crown_survival,
+        contemporaneous_tol = p.contemporaneous_tol,
+        use_rho_at_tips = p.use_rho_at_tips,
+        min_y = p.min_y
+    )
+    (isfinite(ll) && nl_grad !== nothing) || return -Inf, nothing
+
+    if p.t0 >= t_end && PhyloInference.root_height(tree) > 0.8
+        eps_r = 1e-5
+        tr_p = copy(tree); tr_p.node_heights[r_idx] += eps_r; PhyloInference.sync_branch_lengths!(tr_p)
+        tr_m = copy(tree); tr_m.node_heights[r_idx] -= eps_r; PhyloInference.sync_branch_lengths!(tr_m)
+        p_tmp = _ReactionNetworkMTBDPrior(
+            p.ode_rhs!, p.fgyd_fn, u0_f, params_f, psi_f, mu_f, rho_f, rp_f, orig_f,
+            m, p.demes, p.tip_states, p.t0, p.t1, nsteps,
+            p.oriented, p.condition_survival, p.condition_crown_survival,
+            p.contemporaneous_tol, p.use_rho_at_tips, p.min_y
+        )
+        lp_r = PhyloInference.tree_logpdf(p_tmp, tr_p)
+        lm_r = PhyloInference.tree_logpdf(p_tmp, tr_m)
+        if isfinite(lp_r) && isfinite(lm_r)
+            grad_h[r_idx] = g_root_before + (lp_r - lm_r) / (2.0 * eps_r)
+        end
+    end
+
+    # Discrete reverse-mode RK4 adjoint sweep pulling (traj_F_bar, traj_G_bar, traj_Y_bar, traj_D_bar)
+    # back into u0_bar and RK4 stage sensitivities K1_bar..K4_bar!
+    dt = (t_end - t_start) / nsteps
+    half_dt = 0.5 * dt
+    sixth_dt = dt / 6.0
+    third_dt = dt / 3.0
+
+    K1_bar = Matrix{Float64}(undef, d, nsteps)
+    K2_bar = Matrix{Float64}(undef, d, nsteps)
+    K3_bar = Matrix{Float64}(undef, d, nsteps)
+    K4_bar = Matrix{Float64}(undef, d, nsteps)
+    u_bar = zeros(Float64, d)
+
+    ode_rhs! = p.ode_rhs!
+    fgyd_fn = p.fgyd_fn
+    use_D = (mu_f === nothing)
+    traj_F_bar = nl_grad.traj_F_bar
+    traj_G_bar = nl_grad.traj_G_bar
+    traj_Y_bar = nl_grad.traj_Y_bar
+    traj_D_bar = nl_grad.traj_D_bar
+
+    u_stage = Vector{Float64}(undef, d)
+    k1b = Vector{Float64}(undef, d); k2b = Vector{Float64}(undef, d)
+    k3b = Vector{Float64}(undef, d); k4b = Vector{Float64}(undef, d)
+    g_fgyd_u = Vector{Float64}(undef, d)
+    g_rhs_u = Vector{Float64}(undef, d)
+
+    function _acc_fgyd_u_bar!(ub::Vector{Float64}, u_pt::Vector{Float64}, t_cur::Float64, bwd_idx::Int)
+        Fb = traj_F_bar[bwd_idx]; Gb = traj_G_bar[bwd_idx]
+        Yb = traj_Y_bar[bwd_idx]; Db = traj_D_bar[bwd_idx]
+        any_nz = false
+        @inbounds for i in 1:m
+            (Yb[i] != 0.0 || (use_D && Db[i] != 0.0)) && (any_nz = true; break)
+            for j in 1:m
+                (Fb[i, j] != 0.0 || Gb[i, j] != 0.0) && (any_nz = true; break)
+            end
+            any_nz && break
+        end
+        any_nz || return nothing
+        f_fgyd = uv -> begin
+            F_r, G_r, Y_r, D_r = fgyd_fn(uv, params_f, t_cur)
+            acc = zero(eltype(uv))
+            @inbounds for j in 1:m
+                acc += Yb[j] * Y_r[j]
+                use_D && (acc += Db[j] * D_r[j])
+                for i in 1:m
+                    acc += Fb[i, j] * F_r[i, j] + Gb[i, j] * G_r[i, j]
+                end
+            end
+            return acc
+        end
+        ForwardDiff.gradient!(g_fgyd_u, f_fgyd, u_pt)
+        @inbounds for i in 1:d; ub[i] += g_fgyd_u[i]; end
+        return nothing
+    end
+
+    function _rhs_vjp_u!(out::Vector{Float64}, u_pt::Vector{Float64}, v_bar::Vector{Float64}, t_cur::Float64)
+        f_rhs = uv -> begin
+            du_v = Vector{eltype(uv)}(undef, d)
+            ode_rhs!(du_v, uv, params_f, t_cur)
+            acc = zero(eltype(uv))
+            @inbounds for i in 1:d; acc += v_bar[i] * du_v[i]; end
+            return acc
+        end
+        ForwardDiff.gradient!(out, f_rhs, u_pt)
+        return out
+    end
+
+    @inbounds for i in 1:d; u_stage[i] = U_tape[i, K]; end
+    _acc_fgyd_u_bar!(u_bar, u_stage, t_end, 1)
+
+    for step in nsteps:-1:1
+        t_cur = t_start + (step - 1) * dt
+        t_mid = t_cur + half_dt
+        t_nxt = t_start + step * dt
+
+        @inbounds for i in 1:d
+            k4b[i] = sixth_dt * u_bar[i]; K4_bar[i, step] = k4b[i]; u_stage[i] = U4_tape[i, step]
+        end
+        _rhs_vjp_u!(g_rhs_u, u_stage, k4b, t_nxt)
+        u4_bar = copy(g_rhs_u)
+
+        @inbounds for i in 1:d
+            k3b[i] = third_dt * u_bar[i] + dt * u4_bar[i]; K3_bar[i, step] = k3b[i]; u_stage[i] = U3_tape[i, step]
+        end
+        _rhs_vjp_u!(g_rhs_u, u_stage, k3b, t_mid)
+        u3_bar = copy(g_rhs_u)
+
+        @inbounds for i in 1:d
+            k2b[i] = third_dt * u_bar[i] + half_dt * u3_bar[i]; K2_bar[i, step] = k2b[i]; u_stage[i] = U2_tape[i, step]
+        end
+        _rhs_vjp_u!(g_rhs_u, u_stage, k2b, t_mid)
+        u2_bar = copy(g_rhs_u)
+
+        @inbounds for i in 1:d
+            k1b[i] = sixth_dt * u_bar[i] + half_dt * u2_bar[i]; K1_bar[i, step] = k1b[i]; u_stage[i] = U_tape[i, step]
+        end
+        _rhs_vjp_u!(g_rhs_u, u_stage, k1b, t_cur)
+
+        @inbounds for i in 1:d
+            u_bar[i] += g_rhs_u[i] + u2_bar[i] + u3_bar[i] + u4_bar[i]
+        end
+        _acc_fgyd_u_bar!(u_bar, u_stage, t_cur, K - step + 1)
+    end
+
+    adj = _ReactionNetworkMTBDAdjoint(
+        t_start, t_end, nsteps, d, m,
+        U_tape, U2_tape, U3_tape, U4_tape,
+        K1_bar, K2_bar, K3_bar, K4_bar,
+        u_bar, nl_grad
+    )
+    return ll, adj
+end
+
+function PhyloInference.tree_logpdf_and_height_gradient!(
+    grad_h::AbstractVector{Float64},
+    p::_ReactionNetworkMTBDPrior,
+    tree::PhyloInference.TimeTree
+)::Float64
+    ll, _ = PhyloInference.tree_logpdf_and_full_adjoint!(grad_h, p, tree)
+    return ll
+end
+
+function PhyloInference.tree_prior_adjoint_surrogate(
+    adj::_ReactionNetworkMTBDAdjoint,
+    p::_ReactionNetworkMTBDPrior
+)
+    params_p = p.params
+    u0_raw = p.u0 isa Function ? p.u0(params_p) : p.u0
+    T = promote_type(
+        Float64,
+        PhyloInference._param_eltype(params_p),
+        PhyloInference._param_eltype(u0_raw),
+        eltype(p.psi),
+        eltype(p.rho),
+        eltype(p.root_prior)
+    )
+    p.mu !== nothing && (T = promote_type(T, eltype(p.mu)))
+    p.origin !== nothing && (T = promote_type(T, typeof(p.origin)))
+
+    d = adj.d; m = adj.m; nsteps = adj.nsteps; K = nsteps + 1
+    dt = (adj.t1 - adj.t0) / nsteps
+    half_dt = 0.5 * dt
+    nl = adj.nl_grad
+    use_D = (p.mu === nothing)
+
+    s = zero(T)
+    # 1. Initial condition sensitivity ⟨u0_bar, u0⟩
+    @inbounds for i in 1:d; s += adj.u0_bar[i] * T(u0_raw[i]); end
+
+    # 2. Direct parameter sensitivity in fgyd_fn(u_tape, params, t_j)
+    fgyd_fn = p.fgyd_fn
+    u_pt = Vector{Float64}(undef, d)
+    for fwd_idx in 1:K
+        bwd_idx = K - fwd_idx + 1
+        Fb = nl.traj_F_bar[bwd_idx]; Gb = nl.traj_G_bar[bwd_idx]
+        Yb = nl.traj_Y_bar[bwd_idx]; Db = nl.traj_D_bar[bwd_idx]
+        any_nz = false
+        @inbounds for i in 1:m
+            (Yb[i] != 0.0 || (use_D && Db[i] != 0.0)) && (any_nz = true; break)
+            for j in 1:m
+                (Fb[i, j] != 0.0 || Gb[i, j] != 0.0) && (any_nz = true; break)
+            end
+            any_nz && break
+        end
+        any_nz || continue
+        @inbounds for i in 1:d; u_pt[i] = adj.U_tape[i, fwd_idx]; end
+        t_cur = adj.t0 + (fwd_idx - 1) * dt
+        F_r, G_r, Y_r, D_r = fgyd_fn(u_pt, params_p, t_cur)
+        @inbounds for j in 1:m
+            s += Yb[j] * T(Y_r[j])
+            use_D && (s += Db[j] * T(D_r[j]))
+            for i in 1:m
+                s += Fb[i, j] * T(F_r[i, j]) + Gb[i, j] * T(G_r[i, j])
+            end
+        end
+    end
+
+    # 3. Direct parameter sensitivity in RK4 stage RHS evaluations
+    ode_rhs! = p.ode_rhs!
+    du_buf = Vector{T}(undef, d)
+    for step in 1:nsteps
+        t_cur = adj.t0 + (step - 1) * dt
+        t_mid = t_cur + half_dt
+        t_nxt = adj.t0 + step * dt
+
+        @inbounds for i in 1:d; u_pt[i] = adj.U_tape[i, step]; end
+        ode_rhs!(du_buf, u_pt, params_p, t_cur)
+        @inbounds for i in 1:d; s += adj.K1_bar[i, step] * du_buf[i]; end
+
+        @inbounds for i in 1:d; u_pt[i] = adj.U2_tape[i, step]; end
+        ode_rhs!(du_buf, u_pt, params_p, t_mid)
+        @inbounds for i in 1:d; s += adj.K2_bar[i, step] * du_buf[i]; end
+
+        @inbounds for i in 1:d; u_pt[i] = adj.U3_tape[i, step]; end
+        ode_rhs!(du_buf, u_pt, params_p, t_mid)
+        @inbounds for i in 1:d; s += adj.K3_bar[i, step] * du_buf[i]; end
+
+        @inbounds for i in 1:d; u_pt[i] = adj.U4_tape[i, step]; end
+        ode_rhs!(du_buf, u_pt, params_p, t_nxt)
+        @inbounds for i in 1:d; s += adj.K4_bar[i, step] * du_buf[i]; end
+    end
+
+    # 4. Direct MTBD sampling / removal / root-prior / origin sensitivities
+    @inbounds for i in 1:m
+        s += nl.g_psi[i] * T(p.psi[i])
+        s += nl.g_rho[i] * T(p.rho[i])
+        s += nl.g_root_prior[i] * T(p.root_prior[i])
+        p.mu !== nothing && (s += nl.g_mu[i] * T(p.mu[i]))
+    end
+    if p.origin !== nothing
+        s += nl.g_origin * T(p.origin)
+    end
+    return s
+end
+
 end # module PhyloInferencePhylodynamicsExt

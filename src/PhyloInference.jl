@@ -543,6 +543,7 @@ export AbstractAlphabet,
        MomentCoalescentPrior,
        InfectionAgeCoalescentPrior,
        ReactionNetworkCoalescentPrior,
+       ReactionNetworkMTBDPrior,
        warmstart_phylodynamics,
        posterior_branch_jumps,
        structural_tree_ppc,
@@ -592,6 +593,9 @@ function InfectionAgeCoalescentPrior end
 
 """Single-pass reverse-mode full-adjoint structured coalescent prior compiled from any `Catalyst.ReactionSystem` or `CompiledReactionNetworkODE` (requires `using Phylodynamics`)."""
 function ReactionNetworkCoalescentPrior end
+
+"""Single-pass reverse-mode full-adjoint nonlinear compartmental MTBD tree prior compiled from any `Catalyst.ReactionSystem` or `CompiledReactionNetworkODE` (requires `using Phylodynamics`)."""
+function ReactionNetworkMTBDPrior end
 
 """Unified phylodynamic warm-start pipeline wrapping `treedater_date` / `lsd_date` / `sc_laplace_warmstart` / `run_mif2` / `phylandml` (requires `using Phylodynamics`)."""
 function warmstart_phylodynamics end

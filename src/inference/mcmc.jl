@@ -182,8 +182,9 @@ function default_operators(
         return found
     end
 
-    # Detect relaxed clock branch_rates vector nodes and coalescent pop-size / migration nodes
+    # Detect relaxed clock branch_rates vector nodes (UCLN/UCED and AutocorrelatedBMClock) and coalescent pop-size / migration nodes
     relaxed_rate_nodes = Dict{Symbol, Symbol}()
+    abm_rate_nodes = Dict{Symbol, Symbol}()
     pop_size_nodes = Dict{Symbol, Symbol}()
     sc_ne_up_nodes = Dict{Symbol, Vector{Symbol}}()
     sc_mig_down_nodes = Dict{Symbol, Vector{Symbol}}()
@@ -233,6 +234,21 @@ function default_operators(
                         for cp in dag.nodes[p].parents
                             if cp in c_names && dag[cp] isa AbstractVector{<:Real} && length(dag[cp]) == ntotal_nodes(dag[tn])
                                 relaxed_rate_nodes[tn] = cp
+                                break
+                            end
+                        end
+                    end
+                end
+            elseif dnd isa StochasticNode && dnd.last_dist isa PhyloCTMC && dnd.last_dist.clock isa AutocorrelatedBMClock
+                for p in dnd.parents
+                    if p in c_names && dag[p] isa AbstractVector{<:Real} && length(dag[p]) == ntotal_nodes(dag[tn]) &&
+                       (dag.nodes[p].last_dist isa AutocorrelatedBMClockPrior || dag[p] == dnd.last_dist.clock.branch_rates)
+                        abm_rate_nodes[tn] = p
+                        break
+                    elseif dag[p] isa AutocorrelatedBMClock
+                        for cp in dag.nodes[p].parents
+                            if cp in c_names && dag[cp] isa AbstractVector{<:Real} && length(dag[cp]) == ntotal_nodes(dag[tn])
+                                abm_rate_nodes[tn] = cp
                                 break
                             end
                         end
@@ -434,14 +450,30 @@ function default_operators(
                 push!(ops, BitFlipOperator(cn; min_active = max(dist.min_active, dist.prob === nothing ? dist.offset : 0), weight = max(6.0, Float64(dist.n_routes))))
             elseif nd.value isa AbstractVector{<:Real}
                 is_pos_vec = (dist isa BranchRatePrior) ||
+                             (dist isa AutocorrelatedBMClockPrior) ||
                              (dist isa Distributions.Product && all(d -> minimum(d) >= 0.0, dist.v))
-                skip_idx = dist isa BranchRatePrior ? dist.root_idx : 0
+                skip_idx = if dist isa BranchRatePrior
+                    dist.root_idx
+                elseif dist isa AutocorrelatedBMClockPrior
+                    root_node(dist.tree)
+                else
+                    0
+                end
                 tn_for_rate = nothing
                 for (tn, rname) in relaxed_rate_nodes
                     if rname == cn
                         tn_for_rate = tn
                         skip_idx == 0 && (skip_idx = root_node(dag[tn]))
                         break
+                    end
+                end
+                if tn_for_rate === nothing
+                    for (tn, rname) in abm_rate_nodes
+                        if rname == cn
+                            tn_for_rate = tn
+                            skip_idx == 0 && (skip_idx = root_node(dag[tn]))
+                            break
+                        end
                     end
                 end
                 if is_pos_vec
@@ -536,6 +568,22 @@ function default_operators(
                     end
                     if ucln_joint_hmc && mean_nm !== nothing && sd_nm !== nothing
                         push!(ops, UCLNJointHeightRateHMCOperator(tn, rn, mean_nm, sd_nm; n_leapfrog=ucln_joint_hmc_leapfrog, step_size=0.10, weight=ucln_joint_hmc_weight))
+                    end
+                elseif haskey(abm_rate_nodes, tn) && use_bactrian
+                    rn = abm_rate_nodes[tn]
+                    downs = Symbol[rn]
+                    for p in dag.nodes[rn].parents
+                        if p in c_names && dag[p] isa Real && minimum(dag.nodes[p].last_dist) == 0.0
+                            sname = lowercase(String(p))
+                            if occursin("root", sname) || occursin("mean", sname) || occursin("rate", sname)
+                                push!(downs, p)
+                            end
+                        end
+                    end
+                    ups = pop_nm === nothing ? Symbol[] : Symbol[pop_nm]
+                    push!(ops, BactrianUpDownOperator(tn, downs, ups; skip_vector_idx=Dict(rn => root_node(tr_tn)), delta=0.10, weight=6.0))
+                    if is_hetero
+                        push!(ops, HeightCutoffUpDownOperator(tn, downs, ups; skip_vector_idx=Dict(rn => root_node(tr_tn)), delta=0.15, weight=8.0))
                     end
                 end
                 # I4/J1: Auto-wire zero-pruning exact GMRF Gibbs + Laplace + NCP precision block for Skygrid

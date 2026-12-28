@@ -560,10 +560,12 @@ end
 @inline function _checkpoint_tree_local!(dag::ModelDAG, tree_name::Symbol)
     tnd = dag.nodes[tree_name]::StochasticNode
     tnd.saved_logp = tnd.logp
+    tnd.saved_last_dist = tnd.last_dist
     dnds = dag.descendant_nodes[tree_name]
     @inbounds for dnd in dnds
         if dnd isa StochasticNode
             dnd.saved_logp = dnd.logp
+            dnd.saved_last_dist = dnd.last_dist
             if dnd.cache !== nothing
                 checkpoint_cache!(dnd.cache)
             end
@@ -576,11 +578,13 @@ end
 @inline function _rollback_tree_local!(dag::ModelDAG, tree_name::Symbol)
     tnd = dag.nodes[tree_name]::StochasticNode
     tnd.logp = tnd.saved_logp
+    tnd.last_dist = tnd.saved_last_dist
     tnd.dirty = false
     dnds = dag.descendant_nodes[tree_name]
     @inbounds for dnd in dnds
         if dnd isa StochasticNode
             dnd.logp = dnd.saved_logp
+            dnd.last_dist = dnd.saved_last_dist
             dnd.dirty = false
             if dnd.cache !== nothing
                 rollback_cache!(dnd.cache)
